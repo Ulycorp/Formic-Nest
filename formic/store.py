@@ -319,7 +319,7 @@ def pull(model, con=None, token=None, force=False):
     info = model.info; repo = info["repo"]
     try:
         from huggingface_hub import hf_hub_download
-        from huggingface_hub.utils import GatedRepoError, RepositoryNotFoundError, HfHubHTTPError, EntryNotFoundError
+        from huggingface_hub.utils import GatedRepoError, RepositoryNotFoundError, HfHubHTTPError, EntryNotFoundError, LocalEntryNotFoundError
     except ImportError:
         raise StoreError("the download needs the huggingface_hub package: pip install huggingface_hub") from None
     need = (info.get("package_gb", 25) + info.get("largest_archive_gb", info.get("package_gb", 25))) * 1e9     # the package, plus the archive being unpacked
@@ -334,6 +334,8 @@ def pull(model, con=None, token=None, force=False):
     def fetch(name, optional=False):
         try:
             return hf_hub_download(repo, name, local_dir=dl, token=token)
+        except LocalEntryNotFoundError as ex:      # Hugging Face not reached (a kind of EntryNotFoundError: caught first)
+            raise StoreError(_cut_message(f"download of {name} from {repo} failed (Hugging Face not reached)", ex)) from None
         except EntryNotFoundError:
             if optional: return None
             raise StoreError(f"https://huggingface.co/{repo} has no file {name}: the repository is not in the layout `formic` expects") from None
@@ -388,7 +390,7 @@ def pull_drafter(model, con=None, token=None, force=False):
     repo = os.environ.get("FORMIC_DRAFTER_REPO") or spec["repo"]
     try:
         from huggingface_hub import hf_hub_download, get_hf_file_metadata, hf_hub_url
-        from huggingface_hub.utils import RepositoryNotFoundError, HfHubHTTPError, EntryNotFoundError
+        from huggingface_hub.utils import RepositoryNotFoundError, HfHubHTTPError, EntryNotFoundError, LocalEntryNotFoundError
     except ImportError:
         raise StoreError("the download needs the huggingface_hub package: pip install huggingface_hub") from None
     d = model.drafter_dir; _writable_dir(d); token = token or os.environ.get("HF_TOKEN") or None
@@ -398,6 +400,8 @@ def pull_drafter(model, con=None, token=None, force=False):
     for f in spec["files"]:
         try:
             path = hf_hub_download(repo, f, local_dir=d, token=token)
+        except LocalEntryNotFoundError as ex:
+            raise StoreError(_cut_message(f"download of {f} from {repo} failed (Hugging Face not reached)", ex)) from None
         except EntryNotFoundError:
             if f in ("LICENSE", "README.md"): continue
             raise StoreError(f"https://huggingface.co/{repo} has no file {f}: not a DFlash2 drafter") from None
