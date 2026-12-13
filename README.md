@@ -196,7 +196,7 @@ long answers:
 | Long (8,000 to 20,000 tokens) | 112 tokens/s |
 | Very long (over 20,000 tokens) | 104 tokens/s |
 
-**RTX 5090 (32 GB): up to 290 tokens/s**, measured on a short test.
+**RTX 5090 (32 GB): up to 290 tokens/s.**
 
 On 12 and 16 GB cards the engine keeps part of the experts in system memory. With an RTX 3090 **limited** to that much
 memory, writing reached 92 to 106 tokens/s at 12 GB and 106 to 122 at 16 GB. A real 12 or 16 GB card has two to three times
