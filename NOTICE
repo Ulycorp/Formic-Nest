@@ -1,0 +1,18 @@
+Formic Nest
+Copyright 2026 Ulycorp
+
+This software is distributed under the Apache License, Version 2.0 (see the file LICENSE).
+
+This repository contains no model weights. The engine runs Formic packages: "Formic V2 Flash", derived from
+Qwen/Qwen4-35B-A3B, and "Formic V1", derived from Qwen/Qwen3.8-27B (both Apache-2.0, Alibaba Cloud), and "Formic V1.5",
+derived from Inkling 2 Mini. These packages are distributed separately, each with its own notice.
+
+Third-party components are not redistributed in this repository; they are installed by pip from their own packages, under
+their own licences (numpy, tokenizers, Jinja2, Pillow, pypdfium2, huggingface_hub, and the NVIDIA NVRTC compiler).
+
+The optional DFlash2 drafter (RadixArk/Qwen4-35B-A3B-Dflash2, Apache-2.0) is not redistributed: it is downloaded from its
+own repository. Its execution in the engine (native/q4_dflash.inc, formic/q4/dflash.py) follows the model described by
+z-lab/dflash (MIT licence, Copyright (c) 2026 Z Lab).
+
+"Qwen" and "Alibaba Cloud" are names belonging to their owners. They are cited only to describe the origin of the models,
+as section 6 of the Apache License 2.0 allows. This project is neither endorsed nor supported by them.

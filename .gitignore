@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+.venv/
+*.egg-info/
+build/
+build_release/
+dist/
+cache/
+profiles/
+*.so
+*.dll
+*.dylib
+.env

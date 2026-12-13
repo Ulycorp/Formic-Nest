@@ -1,0 +1,229 @@
+# Formic-Nest
+
+**Formic Nest** is the inference engine of the **Formic** models. It runs them on your own computer and serves them behind
+an OpenAI-compatible API, so that your chat client, coding agent or script can use them like any other endpoint. Nothing is
+sent to a remote service: the only network access is downloading a model.
+
+- [What it is](#what-it-is)
+- [Models](#models)
+- [Requirements](#requirements)
+- [Installation](#installation)
+- [Using it](#using-it)
+- [The OpenAI-compatible API](#the-openai-compatible-api)
+- [How it works](#how-it-works)
+- [Speed](#speed)
+- [Options](#options)
+- [Current limits](#current-limits)
+
+## What it is
+
+The Formic models are open models compressed with **Lumen**, Ulycorp's quantization method. A compressed model is several
+times smaller than the original, which is what lets it fit on a consumer graphics card.
+
+Formic Nest is the program that runs those compressed weights. It reads them directly on the graphics card, without ever
+inflating them back to full size, and it decides by itself where each part of the model should live (graphics card, system
+memory or disk) according to the machine it runs on.
+
+It is one command line, `formic`:
+
+```bash
+formic serve      # an OpenAI-compatible server on your machine
+formic chat       # or talk to the model in the terminal
+```
+
+## Models
+
+| Model | Based on | Download | Quality, measured | Status |
+|---|---|---|---|---|
+| `formic-v2-flash` | Qwen4-35B-A3B (mixture of experts, about 3 billion active parameters per token), text and images | 24.6 GB | GPQA Diamond **86.9 %** (original: 86.9 %), MMMU-Pro **77.0 %** (original: 76 %) | default |
+| `formic-v1` | Qwen3.8-27B (dense), text and images | 9.97 GB | KL divergence 0.0596 from the original | available |
+| `formic-v1.5` | Inkling 2 Mini (mixture of experts), text and images | 8.86 GB | KL divergence 0.0584 from the original | experimental |
+
+GPQA Diamond: 198 questions, 2 passes, reasoning `xhigh`. MMMU-Pro: 10 options, 500 random questions, reasoning `xhigh`
+(the score of the original is the one published by Artificial Analysis, on 1,730 questions).
+
+> **The model weights are not published yet.** This repository contains the engine only. `formic pull` and the first
+> `formic serve` will work once the model repositories are public; until then they answer that the repository was not found.
+
+## Requirements
+
+| | Minimum | Recommended |
+|---|---|---|
+| Graphics card | NVIDIA, 12 GB | **NVIDIA, 24 GB or more** (RTX 3090 / 4090 / 5090, A5000...) |
+| Driver | a recent NVIDIA driver (tested: 576, 580 and 595) | |
+| System | Linux x86-64 (glibc 2.28 or later), or Windows through WSL 2 | |
+| Processor | x86-64 with AVX2 and FMA | |
+| System memory | 16 GB | 32 GB or more |
+| Free disk | 25 GB (V1, V1.5), 80 GB (V2 Flash) | 100 GB (V2 Flash) |
+| Software | Python 3.11 or later, `g++` 9 or later (to build the engine core) | |
+
+No CUDA toolkit is needed: the GPU kernels are compiled for your card when a model loads, with the NVRTC library that
+`pip` installs. Without an NVIDIA card the engine can run on the processor, which works but is very slow. **macOS is not
+supported yet**: the Apple Silicon code is in the sources but has not been validated on a Mac for Formic V2 Flash.
+
+## Installation
+
+On Linux, or inside WSL 2 on Windows:
+
+```bash
+sudo apt install -y g++ python3-venv git          # if you do not have them
+
+git clone https://github.com/Ulycorp/Formic-Nest.git
+cd Formic-Nest
+python3 -m venv .venv && source .venv/bin/activate
+
+sh native/build.sh        # compiles the engine core (about a minute)
+pip install -e .          # installs the `formic` command and its dependencies
+
+formic doctor             # checks your card, driver, memory and disk
+```
+
+`formic doctor` tells you whether everything is in place and what to expect from your machine.
+
+**Docker or a rented GPU server** work the same way: any Ubuntu image with access to the card. Give the container at least
+150 GB of disk for Formic V2 Flash.
+
+## Using it
+
+### 1. Get a model
+
+```bash
+formic pull formic-v2-flash     # download, check and prepare it (once)
+```
+
+The preparation builds a cache adapted to your card. It happens once and takes from a few minutes to about 40, depending on
+the processor and the disk. Everything is stored under `~/.cache/formic`; set `FORMIC_HOME` to use another disk.
+
+### 2. Tune the engine to your machine (recommended)
+
+```bash
+formic tune                     # 5 to 20 minutes, once
+```
+
+`tune` measures on your own hardware the settings that are the fastest, checks that they give the same answers, and saves
+them. `serve`, `chat` and `run` then apply them automatically. Use `formic tune --force` to measure again.
+
+### 3. Use it
+
+```bash
+formic serve                    # OpenAI-compatible API on http://127.0.0.1:8000/v1
+formic chat                     # chat in the terminal
+formic run "Explain RAID 5."    # one answer, then exit
+formic bench                    # writing and reading speed on your machine
+```
+
+### Choosing and switching models
+
+```bash
+formic list                     # the models: installed or not, which one is the default
+formic pull formic-v1           # install another one
+formic use formic-v1            # make it the default
+formic serve formic-v1.5        # or serve another one for this run only
+formic show formic-v1           # details: repository, sizes on disk, paths
+formic rm formic-v1             # delete it (--cache-only: only its cache)
+```
+
+While a server runs, a request whose `"model"` field names another installed model switches the server to it (about a
+minute). `formic serve --no-switch` keeps it on one model.
+
+## The OpenAI-compatible API
+
+Point any OpenAI-compatible client at your machine:
+
+| Setting | Value |
+|---|---|
+| Base URL | `http://127.0.0.1:8000/v1` |
+| API key | any text (none is required unless you set one) |
+| Model | `formic-v2-flash` |
+
+```bash
+curl http://127.0.0.1:8000/v1/chat/completions -H "Content-Type: application/json" \
+  -d '{"model": "formic-v2-flash", "messages": [{"role": "user", "content": "Hello!"}]}'
+```
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:8000/v1", api_key="local")
+reply = client.chat.completions.create(model="formic-v2-flash",
+                                       messages=[{"role": "user", "content": "Hello!"}])
+print(reply.choices[0].message.content)
+```
+
+Most agents and tools also read the `OPENAI_BASE_URL` and `OPENAI_API_KEY` environment variables.
+
+Served: `POST /v1/chat/completions` (streaming or not, tool calls, reasoning effort, images and PDF documents),
+`GET /v1/models`, `GET /health`. The server runs one generation at a time and queues the others; it keeps checkpoints of
+the conversation, so an agent that sends its growing history only pays for the new tokens. Details in
+[`docs/API.md`](docs/API.md).
+
+**To reach the server from another machine**, open it on the network and always set a key:
+
+```bash
+formic serve --host 0.0.0.0 --api-key choose-a-long-secret
+```
+
+## How it works
+
+A large model is mostly a very large table of numbers, and a graphics card has a limited amount of fast memory. Formic Nest
+deals with both.
+
+- **Compressed weights stay compressed.** The engine decodes them on the card while it computes, or keeps them in a compact
+  fixed-width form when there is room. It never rebuilds the full-size model.
+- **It places the model for your machine.** Formic V2 Flash is a *mixture of experts*: each layer has 256 small networks,
+  and only 8 are used for a given token. On a card too small for all of them, the most used experts stay on the card, the
+  others wait in system memory, and a **cache on the card** keeps those the current text actually needs.
+- **Draft tokens make writing faster.** A small block of the model guesses the next token. A guess is kept only if the
+  model would have written that token anyway, so the answer is the same with or without drafts.
+- **Exact by construction.** The GPU computation reproduces a reference computation on the processor bit for bit, which the
+  tests check. The one exception is `--fast-read`, an option that trades exactness for faster prompt reading.
+
+## Speed
+
+Formic V2 Flash with the default settings (random sampling, draft tokens on), one request at a time:
+
+| Card | Writing | Reading a prompt |
+|---|---|---|
+| RTX 5090, 32 GB | 166 to 196 tokens/s | 620 tokens/s (860 with `--fast-read`) |
+| RTX 3090, 24 GB | 112 to 133 tokens/s | 340 to 354 tokens/s (510 to 540 with `--fast-read`) |
+
+On 12 and 16 GB cards the engine keeps part of the experts in system memory. With an RTX 3090 **limited** to that much
+memory, writing reached 92 to 106 tokens/s at 12 GB and 106 to 122 at 16 GB. A real 12 or 16 GB card has two to three times
+less memory bandwidth than a 3090 and will be slower; these cards have not been measured yet. Run `formic bench` to get
+the figures of your own machine.
+
+## Options
+
+| Option | Effect |
+|---|---|
+| `--ctx N` | Context size in tokens (`65536` or `64k`). Default `auto`. A larger context leaves less room on the card for the experts. |
+| `--fast-read` | V2 Flash: faster prompt reading (about 1.4 times). Answers are then very close to, but not bit-identical to, the exact ones. |
+| `--host`, `--port`, `--api-key` | `serve`: where to listen, and the key required from clients. |
+| `--gpu N` | Use GPU number N (one server uses one GPU; see `docs/API.md` for several). |
+| `--vram-gb N` | Limit the graphics memory the model may use. |
+| `--cpu` | Run on the processor. |
+| `--no-mtp` | Turn the draft tokens off (slower, same answers). |
+| `--drafter` | V2 Flash, experimental: use a DFlash2 drafter instead of the built-in draft block. Slower on the cards measured so far. |
+| `-v` | Show the engine's log. |
+
+Problems and their fixes: [`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md).
+
+## Current limits
+
+- The model weights are not published yet (see [Models](#models)).
+- Formic V2 Flash does not yet serve `logprobs`, repetition / presence / frequency penalties, `logit_bias`, JSON-constrained
+  output, video or audio. Such a request is refused with a clear message.
+- macOS is not supported yet. Windows is supported through WSL 2.
+- One exactness check of the development suite fails with non-default GPU launch settings (a conversation restored from a
+  checkpoint and continued with another text did not match bit for bit). The default settings pass every check. It is being
+  investigated.
+
+## Licence
+
+The engine is released under the Apache License 2.0 (see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE)). Model weights are
+distributed separately under their own terms, given on each model's page: Formic V2 Flash derives from Qwen4-35B-A3B and
+Formic V1 from Qwen3.8-27B (both Apache 2.0); Formic V1.5 derives from Inkling 2 Mini. The optional DFlash2 drafter is a
+third-party model by RadixArk (Apache 2.0). NVRTC is installed by `pip` under NVIDIA's licence and is not redistributed
+here.
+
+Formic is developed by [Ulycorp](https://ulycorp.com).

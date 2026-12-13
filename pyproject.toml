@@ -1,0 +1,52 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "formic-nest"
+version = "0.4.0"
+description = "Formic Nest: run the Formic models (V2 Flash, V1, V1.5) on your own GPU, with an OpenAI-compatible server"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+authors = [{ name = "Ulycorp" }]
+keywords = ["llm", "inference", "quantization", "openai-compatible", "qwen", "formic"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: Microsoft :: Windows",
+    "Environment :: GPU :: NVIDIA CUDA",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+# numpy and tokenizers are pinned: the engine is validated token for token with these versions.
+dependencies = [
+    "numpy==2.3.5",
+    "tokenizers==0.23.3",
+    "jinja2==3.1.6",
+    "pillow>=11.3,<13",
+    "pypdfium2>=5.15,<6",
+    "huggingface_hub>=0.30",
+    # the CUDA kernels are compiled for the local GPU when a model loads; the NVIDIA driver comes from the system
+    "nvidia-cuda-nvrtc-cu12==12.9.86; (sys_platform == 'linux' or sys_platform == 'win32') and (platform_machine == 'x86_64' or platform_machine == 'AMD64')",
+]
+
+[project.optional-dependencies]
+test = ["pytest==9.1.1"]
+
+[project.urls]
+Homepage = "https://ulycorp.com"
+
+[project.scripts]
+formic = "formic.app:main"
+
+[tool.setuptools]
+packages = ["formic", "formic.api", "formic.q4", "formic.ink", "formic.conformance", "formic._codec"]
+
+[tool.setuptools.package-data]
+formic = ["*.dll", "*.so", "*.json"]
+"formic.q4" = ["*.json"]
+"formic._codec" = ["*.c", "*.so", "*.dll", "*.md"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

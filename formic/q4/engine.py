@@ -1,0 +1,442 @@
+"""Formic V2 (Qwen4-35B-A3B, package F14) on the Formic engine: one object that opens the package and its cache, places the
+model (CPU, or GPU with a placement of the experts fitted to the machine) and generates text -- greedy or sampled, with the
+exact MTP speculation (the output is that of the plain decode, token for token; sampled: same seed, same text).
+
+    from formic.q4.engine import Q4Engine
+    e = Q4Engine(paquet, cache, gpu=True)                      # placement chosen from the VRAM / RAM of the machine
+    ids, stats = e.generate(e.tok.apply_chat_template([{"role": "user", "content": "Bonjour"}]), max_new=256)
+"""
+import json, os, sys, time
+import numpy as np
+from . import native as q4n
+from . import placement as pl
+from .chat import Q4Tokenizer
+from .ple_table import PleTable
+
+
+def sample_logits(lg, temperature=1.0, top_p=1.0, top_k=0, min_p=0.0, rng=None, shortlist=1024):
+    """One token from softmax(lg / temperature) restricted by top-k, then the top-p nucleus, then min-p (tokens below min_p x
+    the best one dropped): the law of formic.ink.cli.sample. Fast path: the candidates are the `shortlist` best logits and
+    the normaliser is the exact sum over the vocabulary; it is used only when the kept set provably lies inside the shortlist
+    (else the full sort)."""
+    if temperature <= 0: return int(np.argmax(lg))
+    z = lg.astype(np.float64) / temperature; V = z.shape[0]; rng = rng or np.random.default_rng()
+    full = shortlist >= V
+    if not full:
+        cand = np.argpartition(-z, shortlist)[:shortlist]; zc = z[cand]
+        order = np.lexsort((cand, -zc)); idx = cand[order]; zz = zc[order]
+        w = np.exp(zz - zz[0]); total = float(np.exp(z - zz[0]).sum()); p = w / total
+        k = min(top_k, len(p)) if top_k > 0 else len(p)
+        if top_k > 0: p_k = p[:k] / p[:k].sum()
+        else: p_k = p
+        # the nucleus must end inside the shortlist: with top_k it does (k <= shortlist); without, the mass of the list must reach top_p
+        if (top_k > 0 and top_k <= shortlist) or (top_p < 1.0 and float(p.sum()) >= top_p + 1e-12): idx, p = idx[:k], p_k
+        else: full = True
+    if full:
+        order = np.lexsort((np.arange(V), -z)); idx = order; zz = z[order]; p = np.exp(zz - zz[0]); p /= p.sum()
+        if top_k > 0: idx, p = idx[:top_k], p[:top_k] / p[:top_k].sum()
+    if top_p < 1.0:
+        c = np.cumsum(p); keep = min(int(np.searchsorted(c, top_p) + 1), len(p)); idx, p = idx[:keep], p[:keep] / p[:keep].sum()
+    if min_p > 0:
+        keep = p >= min_p * p[0]; idx, p = idx[keep], p[keep] / p[keep].sum()
+    return int(idx[rng.choice(len(idx), p=p)])
+
+
+TOPK_DEVICE = 64                 # largest top_k served by the device selection (native/q4_gpu.inc: Q4_TOPK_MAX)
+
+
+def sample_topk(v, ix, temperature, top_p, min_p, u):
+    """One token from the K best logits (v decreasing, ix their ids) with the uniform u in [0, 1): the law of sample_logits
+    with top_k = len(v) -- softmax over the top-k, then the top-p nucleus, then min-p -- the token being read on the
+    cumulative probabilities at u. Two close distributions read at the same u give the same token most of the time: that
+    is what lets a draft drawn from the MTP block be accepted when the model is then sampled, not only when it is greedy."""
+    return sample_topk_p(v, ix, temperature, top_p, min_p, u)[0]
+
+
+def sample_topk_p(v, ix, temperature, top_p, min_p, u):
+    """sample_topk, and the probability of the token read (under the law it was read from)."""
+    z = v.astype(np.float64) / temperature; p = np.exp(z - z[0]); p /= p.sum(); idx = ix
+    if top_p < 1.0:
+        c = np.cumsum(p); keep = min(int(np.searchsorted(c, top_p) + 1), len(p)); idx, p = idx[:keep], p[:keep] / p[:keep].sum()
+    if min_p > 0:
+        keep = p >= min_p * p[0]; idx, p = idx[keep], p[keep] / p[keep].sum()
+    c = np.cumsum(p); c /= c[-1]; k = min(int(np.searchsorted(c, u, side="right")), len(idx) - 1)
+    return int(idx[k]), float(p[k])
+
+
+def _generation_topk(m, S, new_in, max_new, temperature, top_p, top_k, min_p, rng, depth, stop, on_token, draft_fn, cut, room, cancel=None, draft_min_prob=0.0, drafter=None):
+    """Sampled decoding with 0 < top_k <= TOPK_DEVICE: the engine returns the top_k best logits of each row (selected on the
+    device), the tokens are drawn here. Token i of the output is always sample_topk(its row, U[i]) with U[i] the i-th uniform
+    of the generator: the output does not depend on the drafts. The drafts are drawn from the MTP block's top-k with the
+    uniform of their position. draft_min_prob > 0 (adaptive depth): a further draft is chained only while the product of
+    the probabilities the MTP block gave to the drafts drawn so far stays above it -- a doubtful draft is not built on.
+    drafter (formic.q4.dflash.Drafter): the drafts come from it instead (up to `depth`, at most 7), each drawn from its selector
+    with the uniform of its position -- the same coupling, the same exactness."""
+    U = []
+    def draw_p(v, ix, i):
+        while len(U) <= i: U.append(float(rng.random()))
+        return sample_topk_p(v, ix, temperature, top_p, min_p, U[i])
+    def draw(v, ix, i): return draw_p(v, ix, i)[0]
+    def drafts(row0, toks, base):
+        """MTP entries of the rows whose next tokens are toks; then up to `depth` drafts of the tokens base, base + 1, ..."""
+        if drafter is not None:
+            if depth <= 0 or toks[-1] in stop or S.pos + 8 > S.max_ctx: return []
+            return drafter.drafts(S, toks[-1], lambda sc, ids, i: draw_p(sc, ids, base + i), n=depth, min_prob=draft_min_prob)
+        if not m.mtp_on: return []
+        if depth <= 0: S.spec_feed(row0, toks, 0); return []
+        t, joint = draw_p(*S.topk_feed(row0, toks, top_k), base); d = [t]
+        while len(d) < depth and S.mtp_n + 1 <= S.max_ctx and d[-1] not in stop and joint >= draft_min_prob:
+            t, p = draw_p(*S.topk_feed(-1, [d[-1]], top_k), base + len(d)); joint *= p; d.append(t)
+        if len(d) > 1: S.topk_unchain(len(d) - 1)
+        return d
+    out = []; fed = []; passes = drafted = accepted = 0
+    t0 = time.perf_counter()
+    v, ix, rows = S.topk_prefill(new_in, top_k); nxt = draw(v, ix, 0)
+    dr = drafts(rows - 1, [nxt], 1)
+    t_pre = time.perf_counter() - t0; out.append(nxt)
+    if on_token: on_token(nxt)
+    t1 = time.perf_counter()
+    while len(out) < max_new and out[-1] not in stop and room() > 0 and not (cancel and cancel()):
+        if draft_fn is not None: dr = list(draft_fn(out))
+        dr = cut(dr)[:min(room(), max(0, max_new - len(out)))]
+        base = len(out); V, IX = S.topk_verify([out[-1]] + dr, top_k); new = []; n_acc = 0
+        for i in range(len(dr) + 1):
+            t = draw(V[i], IX[i], base + i); new.append(t)
+            if i < len(dr) and t == dr[i]: n_acc += 1
+            else: break
+        S.commit(n_acc + 1); dr2 = drafts(0, new, base + len(new))
+        fed += [out[-1]] + dr[:n_acc]; passes += 1; drafted += len(dr); accepted += n_acc; dr = dr2
+        for t in new:
+            out.append(t)
+            if on_token: on_token(t)
+            if len(out) >= max_new or t in stop: break
+    dt = time.perf_counter() - t1
+    st = dict(prefill_tokens=len(new_in), prefill_s=t_pre, new_tokens=len(out), decode_s=dt, decode_tok_s=(len(out) - 1) / dt if dt > 0 and len(out) > 1 else 0.0,
+              passes=passes, drafted=drafted, accepted=accepted, tokens_per_pass=(len(out) - 1) / max(1, passes),
+              finish="stop" if out[-1] in stop else "cancelled" if (cancel and cancel()) else "length", sampler="top-k on the device")
+    return out, st, fed
+
+
+def run_generation(m, S, new_in, max_new, *args, **kw):
+    """_run_generation, a long prompt being read first by blocks: everything but its last token goes through feed_prompt (on
+    the GPU graph: native q4_gblock), then the generation starts from the last token. Same state, same tokens."""
+    n_feed = 0; t_feed = 0.0; new_in = list(new_in)
+    if len(new_in) > 24 and S.pos + len(new_in) + 2 <= S.max_ctx:
+        try: chunk = max(256, int(m.read_mode().get("block") or 0))      # slices at least as large as a block
+        except Exception: chunk = 256
+        t0 = time.perf_counter(); n_feed = feed_prompt(m, S, new_in[:-1], new_in[-1], cancel=kw.get("cancel"), chunk=chunk); t_feed = time.perf_counter() - t0
+        if n_feed < len(new_in) - 1:                           # cancelled while reading
+            return [], dict(prefill_tokens=n_feed, prefill_s=t_feed, new_tokens=0, decode_s=0.0, decode_tok_s=0.0, passes=0, drafted=0, accepted=0, tokens_per_pass=0.0, finish="cancelled"), []
+        new_in = new_in[-1:]
+    out, st, fed = _run_generation(m, S, new_in, max_new, *args, **kw)
+    st["prefill_tokens"] += n_feed; st["prefill_s"] += t_feed
+    return out, st, fed
+
+
+def _run_generation(m, S, new_in, max_new, temperature=0.0, top_p=1.0, top_k=0, min_p=0.0, seed=None, depth=1, stop=(), on_token=None, draft_fn=None, cancel=None, draft_min_prob=0.0, drafter=None):
+    """The decoding loop on a model and a state (formic.q4.native): feed new_in, then generate up to max_new tokens.
+    Greedy (temperature <= 0) or sampled; with the MTP block, `depth` drafts are verified per pass: a pass on [next token]
+    + drafts gives the logits of every position, the tokens are chosen row after row (argmax, or one draw of the generator
+    per row) and a draft is kept only if it is the token chosen for its position -- so the tokens, and the draws, are those
+    of the decode without drafts. draft_fn (tests): replaces the drafts, called with the tokens generated so far.
+    Returns (tokens, stats, the generated tokens that were fed to the state)."""
+    stop = set(stop or ()); depth = depth if (m.mtp_on or drafter is not None) else 0; greedy = temperature <= 0; rng = np.random.default_rng(seed)
+    out = []; fed = []; passes = drafted = accepted = 0
+    cut = lambda d: d[:next((i + 1 for i, t in enumerate(d) if t in stop), len(d))]        # nothing is fed after a stop token
+    room = lambda: max(0, S.max_ctx - S.pos - 2)
+    if not greedy and 0 < top_k <= TOPK_DEVICE and top_k <= m.vocab:
+        return _generation_topk(m, S, new_in, max_new, temperature, top_p, top_k, min_p, rng, depth, stop, on_token, draft_fn, cut, room, cancel, draft_min_prob, drafter)
+    t0 = time.perf_counter()
+    mdepth = 0 if drafter is not None else depth                      # MTP drafts only without the drafter
+    argmax_draw = lambda sc, ids, i: (int(ids[0]), 1.0)
+    def ddrafts(anchor):
+        if drafter is None or depth <= 0 or anchor in stop or S.pos + 8 > S.max_ctx: return None
+        return drafter.drafts(S, anchor, argmax_draw if greedy else (lambda sc, ids, i: (int(ids[0]), 1.0)), n=depth)
+    if greedy:
+        nxt, dr = S.spec_prefill(new_in, mdepth)
+    else:
+        lg, rows = S.spec_prefill_logits(new_in); nxt = sample_logits(lg, temperature, top_p, top_k, min_p, rng)
+        dr = S.spec_feed(rows - 1, [nxt], mdepth) if m.mtp_on else []
+    if drafter is not None: dr = ddrafts(nxt) or []
+    t_pre = time.perf_counter() - t0; out.append(nxt)
+    if on_token: on_token(nxt)
+    t1 = time.perf_counter()
+    while len(out) < max_new and out[-1] not in stop and room() > 0 and not (cancel and cancel()):
+        if draft_fn is not None: dr = list(draft_fn(out))
+        dr = cut(dr)[:min(room(), max(0, max_new - len(out)))]
+        if greedy:
+            new, dr2 = S.spec_step(out[-1], dr, mdepth); n_acc = len(new) - 1
+        else:
+            lg = S.verify([out[-1]] + dr); new = []; n_acc = 0
+            for i in range(len(dr) + 1):
+                t = sample_logits(lg[i], temperature, top_p, top_k, min_p, rng); new.append(t)
+                if i < len(dr) and t == dr[i]: n_acc += 1
+                else: break
+            S.commit(n_acc + 1); dr2 = S.spec_feed(0, new, mdepth) if m.mtp_on else []
+        if drafter is not None: dr2 = ddrafts(new[-1]) or []
+        fed += [out[-1]] + dr[:n_acc]; passes += 1; drafted += len(dr); accepted += n_acc; dr = dr2
+        for t in new:
+            out.append(t)
+            if on_token: on_token(t)
+            if len(out) >= max_new or t in stop: break
+    dt = time.perf_counter() - t1
+    st = dict(prefill_tokens=len(new_in), prefill_s=t_pre, new_tokens=len(out), decode_s=dt, decode_tok_s=(len(out) - 1) / dt if dt > 0 and len(out) > 1 else 0.0,
+              passes=passes, drafted=drafted, accepted=accepted, tokens_per_pass=(len(out) - 1) / max(1, passes),
+              finish="stop" if out[-1] in stop else "cancelled" if (cancel and cancel()) else "length")
+    return out, st, fed
+
+
+def feed_prompt(m, S, toks, next_tok, cancel=None, chunk=256, on_progress=None):
+    """Feed the tokens of a prompt whose continuation is known (next_tok follows toks[-1]) by slices, so that a long prompt can
+    be cancelled and reported on the way. Returns the number of tokens fed (all of them unless cancelled). On the GPU graph a
+    slice is read by blocks (native q4_gblock: layer by layer, the experts of a block decoded once for the tokens that share
+    them): keep the slices at least as large as the block (256 rows)."""
+    done = 0
+    while done < len(toks) and not (cancel and cancel()):
+        sl = toks[done:done + chunk]; nxt = toks[done + len(sl)] if done + len(sl) < len(toks) else next_tok
+        S.feed(sl, nxt if m.mtp_on else -1); done += len(sl)
+        if on_progress: on_progress(done, len(toks))
+    return done
+
+
+class Q4Engine:
+    def __init__(self, pkg, cache, gpu=False, plan="auto", threads=0, ctx=4096, mtp=True, layers=None, counts=None, vram_gb=0.0, od_gb=0.0,
+                 fixed_share=0.0, costs=None, device=0, ple_warm=None, log=None, vision=True, image_max_pixels=None, profile="auto", side_ctx=0, min_ctx=0,
+                 drafter=None):
+        """pkg: the package directory (coeur/, table_ple_4bits/, annexes/); cache: the directory written by
+        `python -m formic.q4.cli prepare`. plan: placement of the experts on the GPU -- auto (from the free VRAM and RAM), fx,
+        fv2, host, demand, auto-demand (formic.q4.placement). profile: "auto" applies the machine profile written by
+        `python -m formic.q4.cli tune` when there is one (kernel switches, MTP depth, costs of the planner; formic.q4.tune),
+        "off" ignores it, or the path of a profile file. costs: None = the profile's, else the defaults. side_ctx: positions
+        of a second, smaller decoding state the server keeps for a second conversation (formic.api.backend_q4): its VRAM is
+        set aside when the experts are placed; "auto" = a quarter of the context, at most 32 768 (none under 16 384).
+        min_ctx: with ctx "fit", the context is never smaller than this (a card too small for every expert gets a usable
+        context anyway: a few more experts go to host memory). drafter: directory of a DFlash2 drafter (formic.q4.dflash; GPU
+        only; or $FORMIC_Q4_DRAFTER): it proposes up to 7 drafts per pass instead of the MTP block."""
+        log = log or (lambda *a: None); t0 = time.perf_counter()
+        self.side_auto = side_ctx == "auto"; self.side_ctx = 0 if self.side_auto else int(side_ctx or 0)
+        self.pkg = pkg; self.cache = cache; self.layers = layers; auto_ctx = ctx in (None, 0, "0", "auto"); fit_ctx = ctx == "fit"
+        self.ctx = 4096 if (auto_ctx or fit_ctx) else int(ctx); self.ctx_fit = None
+        core = os.path.join(pkg, "coeur"); mdl = os.path.join(pkg, "annexes", "modele"); cfg = os.path.join(mdl, "config.json")
+        mdir = os.path.join(pkg, "annexes", "mtp") if (mtp and os.path.isdir(os.path.join(pkg, "annexes", "mtp"))) else None
+        self.m = q4n.Q4Model(core, cache, cfg, threads=threads, mtp_dir=mdir, layers=layers)
+        try: self.m.open_cache()
+        except RuntimeError as ex:
+            if mdir and "mtp." in str(ex):                        # the views of the cache are those of another MTP block
+                raise RuntimeError(f"the cache {cache} was built for another MTP block than the package's: run `formic prepare --rebuild` "
+                                   f"(only the views of the MTP block are rebuilt, about a minute) [{ex}]") from None
+            raise
+        if mdir: self._check_mtp_cache(mdir, cache)
+        T = PleTable(os.path.join(pkg, "table_ple_4bits"), cache_path=os.path.join(cache, "ple_codes_i8.bin")); T.open(); self.m.ple_open(T)
+        self.m.embed_cache()
+        self.tok = Q4Tokenizer(mdl); self.gen_cfg = {}; self.mm = None
+        vdir = os.path.join(pkg, "annexes", "vision")
+        if vision and os.path.isdir(vdir):                        # images and scanned PDF pages: the vision tower of the package (CPU)
+            from .multimodal import Multimodal
+            vc = (json.load(open(cfg, encoding="utf-8")).get("vision_config") or {})
+            nb = self.m.vision_open(vdir, int(vc.get("num_heads", 16)))
+            self.mm = Multimodal(self.m, self.tok, mdl, max_pixels=image_max_pixels, log=log)
+            log(f"tour de vision : {nb} blocs")
+        try: self.gen_cfg = json.load(open(os.path.join(mdl, "generation_config.json")))
+        except Exception: pass
+        try: tc = json.load(open(cfg, encoding="utf-8")); self.max_positions = int((tc.get("text_config") or tc).get("max_position_embeddings", 1 << 20))
+        except Exception: self.max_positions = 1 << 20
+        if self.side_auto and not (auto_ctx or fit_ctx): self.side_ctx = min(32768, self.ctx // 4) if self.ctx >= 16384 else 0
+        self.placement = None; self.gpu = bool(gpu); self.profile = None; self.depth_default = 1; self.min_prob_default = 0.0; self.fingerprint = None; self.fit_all = True
+        self.drafter = None; self._df_path = None; self._df_bytes = 0.0
+        if gpu:
+            from . import dflash
+            self._df_path = dflash.find(drafter)
+            if drafter and not self._df_path: raise ValueError(f"no DFlash2 drafter in {drafter} (config.json and model.safetensors expected)")
+            if self._df_path: self._df_bytes = dflash.vram_bytes(self._df_path)      # set aside before the experts are placed
+        if self.ctx > self.max_positions: raise ValueError(f"context of {self.ctx} positions: the model has {self.max_positions}")
+        if gpu:
+            from . import tune as tn
+            from .. import native as qn
+            name = self.m.gpu_init(device); mode = os.environ.get("FORMIC_Q4_PROFILE") or profile or "off"
+            try: self.fingerprint = tn.fingerprint(self.m, name)
+            except Exception: self.fingerprint = None
+            if mode != "off" and self.fingerprint is not None and not (mode == "auto" and layers is not None):   # a truncated graph (tests) takes a profile only when one is named
+                self.profile = tn.load_profile(self.fingerprint, None if mode == "auto" else mode)
+            for k in tn.SWITCH_ORDER: self.m.gpu_option(k, None)   # the switches are per process: nothing left of an engine loaded before
+            if self.profile:
+                done = tn.apply_switches(self.m, self.profile.get("switches")); self.depth_default = int(self.profile.get("depth", 1))
+                self.min_prob_default = float(self.profile.get("min_prob", 0.0))
+                if costs is None and self.profile.get("costs"): costs = tuple(self.profile["costs"])
+                log(f"machine profile {self.profile.get('id')} ({self.profile.get('date')}): {len(done)} settings, MTP depth {tn.depth_label(self.depth_default, self.min_prob_default)}"
+                    + (f", costs {list(costs)}" if self.profile.get("costs") else ""))
+            costs = tuple(costs) if costs is not None else tn.COSTS_DEFAULT; self.costs = costs
+            # ctx "fit": the largest context that keeps every expert in VRAM (F1X4, or F1XV -- 11 % smaller, read as directly --
+            # where needed): about twice the context of "auto" for a few percent of speed, and none of the slowdown of experts
+            # read from host memory. Computed for every load: the log tells what the context asked for costs.
+            try:
+                self.ctx_fit, side_fit = self._fit_positions(vram_gb)
+                if fit_ctx:
+                    self.ctx = self.ctx_fit
+                    if self.side_auto: self.side_ctx = side_fit
+                    floor = min(int(min_ctx or 0), self.max_positions)
+                    if self.ctx < floor:                      # a usable context on a small card, paid with experts in host memory
+                        self.ctx = floor
+                        if self.side_auto: self.side_ctx = 0
+                    log(f"context 'fit': {self.ctx} positions, " + ("every expert on the card" if self.fit_all and self.ctx == self.ctx_fit
+                                                                       else "the card cannot hold every expert with this context: part of them go to host memory")
+                        + (f"; second slot {self.side_ctx}" if self.side_ctx else ""))
+            except Exception as ex:
+                if fit_ctx: raise
+                self.ctx_fit = None
+            plan_arr, summary = pl.make_plan(self.m, plan, counts=counts, vram_bytes=(vram_gb * 1e9 - self.state_bytes() if vram_gb > 0 else None), fixed_share=fixed_share,
+                                             costs=costs, reserve_bytes=self.state_bytes())
+            self.m.set_ondemand(od_gb * 1e9 if od_gb > 0 else float(summary.get("od_bytes", 0.0)), 0.2e9 + self.kv_bytes() + self._df_bytes)
+            self.m.set_xcache(float(os.environ.get("FORMIC_Q4_XC_GB", 0)) * 1e9 or float(summary.get("xc_bytes", 0.0)))
+            self.device = self.m.gpu_graph(device=device, plan=plan_arr); self.placement = dict(summary, rapport=self.m.placement)
+            log(f"GPU: {self.device} | placement: {json.dumps(self.placement, default=float)}")
+            ex_ = summary.get("experts") or {}; out = {k: v for k, v in ex_.items() if k in (pl.TIERS[2], pl.TIERS[3], pl.TIERS[5])}
+            if pl.TIERS[5] in ex_:
+                xs = self.m.xc_stats()
+                log(f"expert cache: {ex_[pl.TIERS[5]]} experts kept in host memory ({xs['host_bytes'] / 1e9:.1f} GB), {int(xs['slots'])} slots on the card "
+                    f"({xs['slots'] * xs['slot_bytes'] / 1e9:.1f} GB): the experts the text uses are brought to the card as it goes")
+            if out and not auto_ctx:                          # the price of the context asked for, said at once
+                share = sum((summary.get("share_of_uses") or {}).get(k, 0.0) for k in out)
+                log(f"context of {self.ctx} positions: {sum(out.values())} experts off the card ({100 * share:.1f} % of the uses), writing and reading are slower"
+                    + (f"; a context of {self.ctx_fit} positions keeps them all on the card" if self.ctx_fit and self.ctx_fit < self.ctx and self.ctx_fit > 4096 else ""))
+            if auto_ctx:
+                # automatic context: the positions that fit in the VRAM left once the weights are placed (measured, not
+                # estimated), the plan having been made for the minimum context -- no speed is traded for context. A larger
+                # context is a choice: --ctx N, and the plan then moves experts out of their fastest format to make room.
+                fixed = 0.30e9 + 0.30e9                   # the rest of a decoding state, its snapshot, the buffers; a margin
+                total = int(max(4096, min(self.max_positions, (self.m.gpu_info()["free"] - fixed) // self.bytes_per_position())))
+                if self.side_auto and total >= 24576:     # the side state takes a fifth of the positions (at most 32 768) and its own buffers
+                    self.side_ctx = min(32768, total // 5); total -= self.side_ctx + int(0.25e9 // self.bytes_per_position())
+                self.ctx = total
+                log(f"automatic context: {self.ctx} positions ({self.bytes_per_position() / 1024:.1f} KB of VRAM per position)")
+        if gpu and self._df_path:
+            from . import dflash
+            self.drafter = dflash.Drafter.open(self.m, self._df_path); self.depth_default = dflash.BLOCK - 1; self.min_prob_default = dflash.MIN_PROB
+            log(f"drafter: {os.path.basename(self._df_path.rstrip('/'))} ({self.drafter.bytes / 1e9:.2f} GB on the card), up to {dflash.BLOCK - 1} drafts per pass")
+        if ple_warm or (ple_warm is None and self.free_ram() > 2.2 * T.rows_total * T.dim): self.m.ple_warm(True)
+        self.S = self.m.new_state(self.ctx); self.fed = []; self.load_s = time.perf_counter() - t0
+        if gpu: log(self.read_mode_text())
+
+    def read_mode_text(self):
+        """One line on how the prompts are read (the writing is exact in every mode)."""
+        r = self.m.read_mode()
+        if not r["block"]:
+            return "prompt reading: by passes of 8 tokens" + (" (experts are loaded on demand: no reading by blocks)" if r["on_demand"] else " (--read-block 0)")
+        if r["tensor_cores"]:
+            return (f"prompt reading: by blocks of {r['block']} tokens on the Tensor Cores (fast; very close to the exact reading, "
+                    f"not bit-identical; without --fast-read the reading is exact)")
+        return f"prompt reading: by blocks of {r['block']} tokens, exact"
+
+    # ---- helpers
+    def _check_mtp_cache(self, mdir, cache):
+        """The cache must have been built for the MTP block of the package (formic.q4.prepare stamps it). A cache without stamp
+        (built before the stamp existed) is checked on one matrix, bit for bit, and stamped when it matches."""
+        from .prepare import mtp_identity, mtp_stamp, MTP_STAMP
+        mid = mtp_identity(mdir); st = mtp_stamp(cache)
+        if mid is None or st == mid: return
+        msg = (f"the cache {cache} was built for another MTP block than the package's: run `formic prepare --rebuild` "
+               f"(only the views of the MTP block are rebuilt, about a minute)")
+        if st is not None: raise RuntimeError(msg)
+        names = [n for n in self.m.matrix_names() if n.startswith("mtp.")][:3]
+        if any(self.m.fv_verify(self.m.matrix_id(n)) != 0 for n in names): raise RuntimeError(msg)
+        try: json.dump(dict(id=mid, mtp_dir=os.path.abspath(mdir)), open(os.path.join(cache, MTP_STAMP), "w"))
+        except OSError: pass
+
+    def bytes_per_position(self):
+        """VRAM of one context position: keys and values of the QSA layers (bf16), index key, group key (one per idx_group
+        positions), for each QSA layer and for the MTP block."""
+        c = self.m.c; g = self.m.cfg; grp = max(1, int(getattr(g, "idx_group", 4)))
+        return (g.n_kv * g.head_dim * 4 + g.idx_hd * 2 + g.idx_hd * 4 / grp) * (sum(1 for x in c["layer_types"] if x == "full_attention") + (1 if self.m.mtp_on else 0))
+
+    def kv_bytes(self):
+        return self.bytes_per_position() * self.ctx
+
+    def state_bytes(self):
+        """VRAM kept for the small tensors, a decoding state of this context and the buffers (estimate)."""
+        # 0.85 GB for the CUDA context, the module, the small tensors and the pass buffers (measured on the RTX 2050 and the
+        # RTX 3090), plus the context with an 8 % margin for what grows with it (indexer scores, snapshot): measured on the RTX
+        # 3090 with 400 000 positions, 10.4 GB of state + 0.3 GB. A fixed 1.5 GB left nothing for the experts on a 4 GB card.
+        return 0.85e9 + 1.08 * self.kv_bytes() + self.side_bytes() + self.block_bytes() + getattr(self, "_df_bytes", 0.0)
+
+    def block_bytes(self):
+        """VRAM set aside for the buffers of the prompt-reading blocks: 0.26 GB for the main state (256 rows; measured on the
+        RTX 2050), 0.13 GB for the side state (64 rows). Only on cards of 6 GB and more: a 4 GB card places its experts to the
+        megabyte and loads some on demand, which turns the block reading off (and a state reads pass by pass when the buffers
+        do not fit)."""
+        try: return (0.28e9 + (0.15e9 if self.side_ctx else 0.0)) if (self.gpu and self.m.gpu_card()[2] >= 6e9) else 0.0
+        except Exception: return 0.0
+
+    def _fit_positions(self, vram_gb=0.0):
+        """(context, side context) of ctx "fit": what is left of the VRAM once every expert is there in its smallest direct
+        format, the other matrices, the fixed buffers; 2 % kept as a margin, rounded down to 1 024 positions."""
+        sizes, other = self.m.expert_bytes(); free = vram_gb * 1e9 if vram_gb > 0 else self.m.gpu_info()["free"]
+        ex = float(np.where(sizes[:, :, 2] > 0, sizes[:, :, 2], sizes[:, :, 0]).sum()) if sizes.shape[2] > 2 else float(sizes[:, :, 0].sum())
+        side_on = self.side_auto or self.side_ctx > 0
+        pos = int(0.98 * (free - other - ex - 0.85e9 - (0.25e9 if side_on else 0.0)) / (1.08 * self.bytes_per_position()))
+        self.fit_all = pos >= 8192                                # False: the card cannot hold every expert, whatever the context
+        if pos < 8192: return 4096, (0 if self.side_auto else self.side_ctx)
+        side = (min(32768, pos // 5) if pos >= 24576 else 0) if self.side_auto else self.side_ctx
+        return max(4096, min(self.max_positions, ((pos - side) // 1024) * 1024)), side
+
+    def side_bytes(self):
+        """VRAM set aside for the side state (its context, its recurrent states and pass buffers)."""
+        return 1.08 * self.bytes_per_position() * self.side_ctx + 0.25e9 if self.side_ctx else 0.0
+
+    @staticmethod
+    def free_ram(): return pl.free_ram()
+
+    def auto_tune(self, quick=True, log=print, force=False):
+        """Tune this machine now if it has no profile (formic.q4.tune): the switches found stay applied to this engine and the
+        profile is written for the next loads. Returns the profile (the existing one when there is one and not force)."""
+        from . import tune as tn
+        if not self.gpu or (self.profile and not force): return self.profile
+        try:
+            self.profile = tn.tune(self, quick=quick, log=log); self.depth_default = int(self.profile.get("depth", 1)); self.min_prob_default = float(self.profile.get("min_prob", 0.0))
+        except Exception as ex:                                   # a tuning that fails never prevents the engine from running: back to the defaults
+            log(f"automatic tuning interrupted ({type(ex).__name__}: {ex}): default settings")
+            for k in tn.SWITCH_ORDER: self.m.gpu_option(k, None)
+            self.m.gpu_option(tn.COMPILED[0], None, compile=True); self.profile = None; self.depth_default = 1; self.min_prob_default = 0.0
+        self.reset()
+        return self.profile
+
+    def reset(self):
+        self.S.reset(); self.fed = []
+
+    def prompt(self, messages, tools=None, **kw):
+        """messages (text, images, documents) -> formic.q4.multimodal.Prompt"""
+        if self.mm is not None and self.mm.has_media(messages):
+            return self.mm.render(messages, tools, **kw)
+        from .multimodal import Prompt, expand_documents
+        msgs, _ = expand_documents(messages)
+        ids = self.tok.apply_chat_template(msgs, tools=tools, add_generation_prompt=True, **kw)
+        return Prompt(ids, list(ids))
+
+    def generate_prompt(self, prompt, **kw):
+        """generate() for a Prompt: the state restarts when the prompt has images (their features are armed for it)"""
+        if not prompt.multimodal:
+            return self.generate(prompt.ids, **kw)
+        self.reset(); self.mm.arm(self.S, prompt, 0)
+        out, st = self.generate(prompt.ids, _armed=True, **kw)
+        self.fed = []                                             # a multimodal prompt is not reused by the next call (keys differ from ids)
+        st["images"] = len(prompt.images); st["visual_tokens"] = sum(im["n"] for im in prompt.images); st["vision_s"] = round(self.mm.vision_s, 2)
+        return out, st
+
+    # ---- generation
+    def generate(self, ids, max_new=256, temperature=0.0, top_p=1.0, top_k=0, min_p=0.0, seed=None, depth=None, min_prob=None, stop=None, on_token=None, reuse=True, _armed=False):
+        """Continue the token ids. temperature <= 0: greedy. depth: MTP drafts per pass (0 = no speculation; needs the MTP
+        block); min_prob: chain the drafts only while their joint probability stays above. The state is kept: a call whose
+        ids start with everything fed so far only feeds the rest (conversation turns). Returns (new ids, stats)."""
+        ids = [int(x) for x in ids]; stop = self.tok.stop_ids if stop is None else stop
+        if depth is None and min_prob is None: min_prob = self.min_prob_default
+        depth = self.depth_default if depth is None else depth            # None: the depth of the machine profile (1 without profile)
+        min_prob = 0.0 if min_prob is None else min_prob
+        if not _armed and not (reuse and self.fed and len(ids) > len(self.fed) and ids[:len(self.fed)] == self.fed): self.reset()
+        new_in = ids[len(self.fed):]; reused = len(self.fed)
+        if len(ids) + 2 > self.ctx: raise ValueError(f"prompt of {len(ids)} tokens for a context of {self.ctx}")
+        self.m.set_spec(min_prob=min_prob)
+        out, st, fed = run_generation(self.m, self.S, new_in, max_new, temperature, top_p, top_k, min_p, seed, depth, stop, on_token, draft_min_prob=min_prob, drafter=self.drafter)
+        self.fed = ids + fed; st.update(prompt_tokens=len(ids), prefix_reused=reused)
+        return out, st
+
+    def close(self):
+        self.m.close()

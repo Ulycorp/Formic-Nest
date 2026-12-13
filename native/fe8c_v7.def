@@ -1,0 +1,8 @@
+; Exports of the UNMODIFIED V7 codec core (LUMEN_Q1_V3.1/formic_v7/codec/fe8c.c), compiled with MSVC for the oracle.
+LIBRARY fe8c_v7
+EXPORTS
+    fe8_init_counts
+    fe8_count
+    fe8_stats
+    fe8_encode
+    fe8_decode
