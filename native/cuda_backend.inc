@@ -63,6 +63,7 @@ struct CudaApi {
     CUresult (*cuGraphLaunch)(CUgraphExec, CUstream) = nullptr;
     CUresult (*cuGraphExecDestroy)(CUgraphExec) = nullptr;
     CUresult (*cuGraphDestroy)(CUgraph) = nullptr;
+    CUresult (*cuModuleUnload)(CUmodule) = nullptr;       // optional: a module recompiled live frees the old one
     CUresult (*cuOccupancyMaxActiveBlocksPerMultiprocessor)(int*, CUfunction, int, size_t) = nullptr;   // session 8 (optional)
     int (*nvrtcCreateProgram)(void**, const char*, const char*, int, const char* const*, const char* const*);
     int (*nvrtcCompileProgram)(void*, int, const char* const*);
@@ -1863,6 +1864,7 @@ static bool cuda_load(GpuBackend& G, const char* nvrtc_path) {
     *(void**)&api.cuGraphLaunch = dl_sym(api.hcu, "cuGraphLaunch");
     *(void**)&api.cuGraphExecDestroy = dl_sym(api.hcu, "cuGraphExecDestroy");
     *(void**)&api.cuGraphDestroy = dl_sym(api.hcu, "cuGraphDestroy");
+    *(void**)&api.cuModuleUnload = dl_sym(api.hcu, "cuModuleUnload");
     *(void**)&api.cuOccupancyMaxActiveBlocksPerMultiprocessor = dl_sym(api.hcu, "cuOccupancyMaxActiveBlocksPerMultiprocessor");
     std::string rp = nvrtc_path && *nvrtc_path ? nvrtc_path :
 #ifdef _WIN32

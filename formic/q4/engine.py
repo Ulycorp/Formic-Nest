@@ -286,7 +286,13 @@ class Q4Engine:
                 self.ctx_fit = None
             plan_arr, summary = pl.make_plan(self.m, plan, counts=counts, vram_bytes=(vram_gb * 1e9 - self.state_bytes() if vram_gb > 0 else None), fixed_share=fixed_share,
                                              costs=costs, reserve_bytes=self.state_bytes())
-            self.m.set_ondemand(od_gb * 1e9 if od_gb > 0 else float(summary.get("od_bytes", 0.0)), 0.2e9 + self.kv_bytes() + self._df_bytes)
+            # what the caches of experts leave free once the rest is placed: the decoding states, and with experts kept in host
+            # memory (tier 5) also the buffers of the block reading and a margin for what grows with the reading (measured on an
+            # RTX 3060: 0.88 GB of state with its block buffers for 16 384 positions, +0.09 GB over a prompt of 4 096 tokens; with
+            # 0.35 GB of margin 83 MB stayed free after that prompt)
+            reserve = 0.2e9 + self.kv_bytes() + self._df_bytes
+            if float(summary.get("xc_bytes", 0.0)) > 0: reserve = 0.5e9 + 1.08 * self.kv_bytes() + self.side_bytes() + self.block_bytes() + self._df_bytes
+            self.m.set_ondemand(od_gb * 1e9 if od_gb > 0 else float(summary.get("od_bytes", 0.0)), reserve)
             self.m.set_xcache(float(os.environ.get("FORMIC_Q4_XC_GB", 0)) * 1e9 or float(summary.get("xc_bytes", 0.0)))
             self.device = self.m.gpu_graph(device=device, plan=plan_arr); self.placement = dict(summary, rapport=self.m.placement)
             log(f"GPU: {self.device} | placement: {json.dumps(self.placement, default=float)}")

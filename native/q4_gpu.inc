@@ -572,6 +572,132 @@ extern "C" __global__ void __launch_bounds__(Q4_GDN_LB) q4_gdn(GdnP p) {
 #endif
     for (int q = 0; q < K - 1; q++) { p.conv[(size_t)q * CH + ov] = hvv[q]; if (qk) { p.conv[(size_t)q * CH + oq] = hq[q]; p.conv[(size_t)q * CH + ok] = hk[q]; } }
 }
+// ---- Gated DeltaNet of a block, in three kernels (prompt reading, mode 0): q4_gdn does, token after token, work that does not
+// depend on the recurrent state (the partial sums of the qkv / z products, in_proj a / b, the causal conv, the L2 norms, the gates,
+// the output norm) with one block per head: on a card of 28 multiprocessors that serial work cost 28 us per token and layer
+// (measured, RTX 3060). q4_gdp does it for every (token, head) at once, q4_gdr keeps only the delta rule token after token, q4_gdo
+// normalises the outputs for every (token, head) and moves the conv history. Every value is computed by the same operations in the
+// same order as in q4_gdn: same bits. CUDA only (the Metal module keeps q4_gdn), and only with the state column in registers.
+#if __CUDA_ARCH__ > 0 && Q4_SREG
+struct GdpP {
+    const float* X; int ldx; QRed q, z; const float* in_a; const float* in_b; const float* A_log; const float* dt_bias; const float* cw; const float* conv;
+    float* gv; float* gz; float* gq; float* gk; float* gg; int T, H, nk, nv, kd, vd, K;
+};
+// grid (T, value heads), vd threads: thread j = value channel j of the head and, for j < kd, q / k channel j of its key head
+extern "C" __global__ void __launch_bounds__(128) q4_gdp(GdpP p) {
+    const int t = blockIdx.x, h = blockIdx.y, j = threadIdx.x, lane = j & 31, warp = j >> 5;
+    const int vd = p.vd, kd = p.kd, nk = p.nk, nv = p.nv, rep = nv / nk, K = p.K, H = p.H;
+    const int kh = h / rep, KD = nk * kd, CH = 2 * nv * kd + nv * vd;
+    const bool qk = j < kd, own = h == kh * rep;
+    const int cv = 2 * KD + h * vd + j, cq = kh * kd + j, ck = KD + kh * kd + j;
+    const int ov = 2 * nv * kd + h * vd + j, oq = h * kd + j, ok = nv * kd + h * kd + j;
+    __shared__ float qs[128], ks[128], sc[2], ab[2];
+    float xv, xq = 0.f, xk = 0.f, zg;
+    if (p.q.nseg <= 16 && p.z.nseg <= 16) {
+        float va[16], vb[16], vc[16], vz[16];
+        qred_ld16(p.q, t, cv, va); if (qk) { qred_ld16(p.q, t, cq, vb); qred_ld16(p.q, t, ck, vc); }
+        qred_ld16(p.z, t, h * vd + j, vz);
+        xv = qred_sum16(p.q, va); if (qk) { xq = qred_sum16(p.q, vb); xk = qred_sum16(p.q, vc); }
+        zg = qred_sum16(p.z, vz);
+    } else { xv = qred(p.q, t, cv); if (qk) { xq = qred(p.q, t, cq); xk = qred(p.q, t, ck); } zg = qred(p.z, t, h * vd + j); }
+    if (warp < 2) {
+        const float d = bf16r(q4_cdot((warp ? p.in_b : p.in_a) + (size_t)h * H, p.X + (size_t)t * p.ldx, H, lane));
+        if (lane == 0) ab[warp] = d;
+    }
+    // causal conv: the window of token t is entries t .. t + K - 2 of (history oldest first, then the inputs of the launch)
+    const float* wv = p.cw + (size_t)cv * K; const float* wq = p.cw + (size_t)cq * K; const float* wk = p.cw + (size_t)ck * K;
+    float sv = 0.f, sq = 0.f, sk = 0.f;
+    for (int q = 0; q < K - 1; q++) {
+        const int i = t + q; float hv, hq = 0.f, hk = 0.f;
+        if (i < K - 1) { hv = p.conv[(size_t)i * CH + ov]; if (qk) { hq = p.conv[(size_t)i * CH + oq]; hk = p.conv[(size_t)i * CH + ok]; } }
+        else { const int u = i - (K - 1); hv = qred(p.q, u, cv); if (qk) { hq = qred(p.q, u, cq); hk = qred(p.q, u, ck); } }
+        sv = __fadd_rn(sv, __fmul_rn(wv[q], hv)); if (qk) { sq = __fadd_rn(sq, __fmul_rn(wq[q], hq)); sk = __fadd_rn(sk, __fmul_rn(wk[q], hk)); }
+    }
+    sv = __fadd_rn(sv, __fmul_rn(wv[K - 1], xv));
+    const float av = bf16r(fm_siluf(bf16r(sv)));
+    if (qk) {
+        sq = __fadd_rn(sq, __fmul_rn(wq[K - 1], xq)); sk = __fadd_rn(sk, __fmul_rn(wk[K - 1], xk));
+        qs[j] = bf16r(fm_siluf(bf16r(sq))); ks[j] = bf16r(fm_siluf(bf16r(sk)));
+    }
+    __syncthreads();
+    if (warp == 0) {
+        const float s0 = q4_wss(qs, kd, lane), s1 = q4_wss(ks, kd, lane);
+        if (lane == 0) { sc[0] = __fdiv_rn(1.0f, __fsqrt_rn(__fadd_rn(s0, 1e-6f))); sc[1] = __fdiv_rn(1.0f, __fsqrt_rn(__fadd_rn(s1, 1e-6f))); }
+    }
+    if (j == 0) {
+        const float bt = bf16r(fm_sigmoidf(ab[1]));
+        const float g = __fmul_rn(-fm_expf(p.A_log[h]), fm_softplusf(__fadd_rn(ab[0], p.dt_bias[h])));
+        p.gg[((size_t)t * nv + h) * 2] = fm_expf(g); p.gg[((size_t)t * nv + h) * 2 + 1] = bt;
+    }
+    __syncthreads();
+    const float qscale = __fdiv_rn(1.0f, __fsqrt_rn((float)kd));
+    if (qk && own) { p.gq[(size_t)t * KD + kh * kd + j] = __fmul_rn(__fmul_rn(qs[j], sc[0]), qscale); p.gk[(size_t)t * KD + kh * kd + j] = __fmul_rn(ks[j], sc[1]); }
+    p.gv[(size_t)t * nv * vd + h * vd + j] = av; p.gz[(size_t)t * nv * vd + h * vd + j] = zg;
+}
+// the delta rule, token after token: grid value heads, vd threads (thread j = column j of the state, in registers for the launch);
+// the normalised q / k of Q4_GDR_TB tokens are staged in shared memory at a time
+#define Q4_GDR_TB 16
+struct GdrP { const float* gv; const float* gq; const float* gk; const float* gg; float* ssm; float* go; int T, nk, nv, kd, vd; };
+extern "C" __global__ void __launch_bounds__(128) q4_gdr(GdrP p) {
+    const int h = blockIdx.x, j = threadIdx.x, vd = p.vd, kd = p.kd, nv = p.nv, kh = h / (nv / p.nk), KD = p.nk * kd, NV = nv * vd;
+    __shared__ float qs[Q4_GDR_TB * Q4_SREG], ks[Q4_GDR_TB * Q4_SREG];
+    float* Sg = p.ssm + (size_t)h * kd * vd + j;
+    float Sr[Q4_SREG];
+#pragma unroll
+    for (int i = 0; i < Q4_SREG; i++) Sr[i] = Sg[(size_t)i * vd];
+    for (int t0 = 0; t0 < p.T; t0 += Q4_GDR_TB) {
+        const int nt = min(Q4_GDR_TB, p.T - t0);
+        __syncthreads();
+        for (int i = j; i < nt * Q4_SREG; i += blockDim.x) {
+            const int u = i / Q4_SREG, c = i - u * Q4_SREG; const size_t o = (size_t)(t0 + u) * KD + kh * kd + c;
+            qs[i] = p.gq[o]; ks[i] = p.gk[o];
+        }
+        __syncthreads();
+        for (int u = 0; u < nt; u++) {
+            const int t = t0 + u; const float* kk = ks + u * Q4_SREG; const float* qq = qs + u * Q4_SREG;
+            const float dec = p.gg[((size_t)t * nv + h) * 2], bt = p.gg[((size_t)t * nv + h) * 2 + 1], av = p.gv[(size_t)t * NV + h * vd + j];
+            float kv = 0.f, oo = 0.f;
+#pragma unroll
+            for (int i = 0; i < Q4_SREG; i++) kv = __fadd_rn(kv, __fmul_rn(__fmul_rn(Sr[i], dec), kk[i]));
+            const float dl = __fmul_rn(__fsub_rn(av, kv), bt);
+#pragma unroll
+            for (int i = 0; i < Q4_SREG; i++) { const float sn_ = __fadd_rn(__fmul_rn(Sr[i], dec), __fmul_rn(kk[i], dl)); Sr[i] = sn_; oo = __fadd_rn(oo, __fmul_rn(sn_, qq[i])); }
+            p.go[(size_t)t * NV + h * vd + j] = oo;
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < Q4_SREG; i++) Sg[(size_t)i * vd] = Sr[i];
+}
+// output norm (RMSNormGated with the z gate) of every (token, head), grid (T, value heads), vd threads; the blocks of the last
+// token also leave the conv history of their head as q4_gdn does (its last K - 1 entries)
+struct GdoP { const float* go; const float* gz; const float* gw; float* core; QRed q; float* conv; int T, nk, nv, kd, vd, K, sig; float eps; };
+extern "C" __global__ void __launch_bounds__(128) q4_gdo(GdoP p) {
+    const int t = blockIdx.x, h = blockIdx.y, j = threadIdx.x, vd = p.vd, kd = p.kd, nk = p.nk, nv = p.nv, K = p.K;
+    __shared__ float tq[128], red[32], gt[1];
+    const float tmp = bf16r(p.go[(size_t)t * nv * vd + h * vd + j]);
+    tq[j] = __fmul_rn(tmp, tmp);
+    __syncthreads();
+    if (j < 32) { float pp = 0.f; for (int q = j; q < vd; q += 32) pp = __fadd_rn(pp, tq[q]); red[j] = pp; }
+    __syncthreads();
+    if (j == 0) { float s = red[0]; for (int k = 1; k < 32; k++) s = __fadd_rn(s, red[k]); gt[0] = q4_rinv(s, vd, p.eps); }
+    __syncthreads();
+    const float hn = bf16r(__fmul_rn(tmp, gt[0]));
+    const float whh = bf16r(__fmul_rn(p.gw[j], hn));
+    const float zg = p.gz[(size_t)t * nv * vd + h * vd + j];
+    p.core[(size_t)t * nv * vd + (size_t)h * vd + j] = bf16r(__fmul_rn(whh, p.sig ? fm_sigmoidf(zg) : fm_siluf(zg)));
+    if (t == p.T - 1) {
+        const int rep = nv / nk, kh = h / rep, KD = nk * kd, CH = 2 * nv * kd + nv * vd; const bool qk = j < kd;
+        const int cv = 2 * KD + h * vd + j, cq = kh * kd + j, ck = KD + kh * kd + j, ov = 2 * nv * kd + h * vd + j, oq = h * kd + j, ok = nv * kd + h * kd + j;
+        float nvv[16], nq[16], nkk[16];
+        for (int q = 0; q < K - 1; q++) {
+            const int i = p.T + q;
+            if (i < K - 1) { nvv[q] = p.conv[(size_t)i * CH + ov]; if (qk) { nq[q] = p.conv[(size_t)i * CH + oq]; nkk[q] = p.conv[(size_t)i * CH + ok]; } }
+            else { const int u = i - (K - 1); nvv[q] = qred(p.q, u, cv); if (qk) { nq[q] = qred(p.q, u, cq); nkk[q] = qred(p.q, u, ck); } }
+        }
+        for (int q = 0; q < K - 1; q++) { p.conv[(size_t)q * CH + ov] = nvv[q]; if (qk) { p.conv[(size_t)q * CH + oq] = nq[q]; p.conv[(size_t)q * CH + ok] = nkk[q]; } }
+    }
+}
+#endif
 )KERNEL" R"KERNEL(
 // ---- QSA: preparation of the tokens of the pass. Grid (T, nh + nkv + ih + 1), one warp per vector:
 //   [0, nh)            query head: rmsnorm + rope -> Qr                                   (tokens >= t_out only)
@@ -2030,6 +2156,9 @@ struct MixPH { QRedH u; q4p HN, mixed; int32_t H, hc; };
 struct HcsPH { QRedH d; q4p S; int32_t R, hc; };
 struct DensePH4 { q4p W; int32_t rows, n; q4p X; int32_t ldx, T; q4p Y; int32_t ldy; };
 struct GdnPH { q4p X; int32_t ldx; QRedH q, z; q4p in_a, in_b, A_log, dt_bias, cw, gw, conv, ssm, core, bconv, bssm, trx, tra, trb; int32_t T, H, nk, nv, kd, vd, K, sig, mode; float eps; int32_t h0, pad; };
+struct GdpPH { q4p X; int32_t ldx; QRedH q, z; q4p in_a, in_b, A_log, dt_bias, cw, conv, gv, gz, gq, gk, gg; int32_t T, H, nk, nv, kd, vd, K; };
+struct GdrPH { q4p gv, gq, gk, gg, ssm, go; int32_t T, nk, nv, kd, vd; };
+struct GdoPH { q4p go, gz, gw, core; QRedH q; q4p conv; int32_t T, nk, nv, kd, vd, K, sig; float eps; };
 struct QprepPH { QRedH q, k, v; q4p IQ; int32_t ldiq; q4p qn, kn, iqn, ikn, rope; int32_t ldr; q4p Qr, Iqn, kc, vc, ik, kg, pos; int32_t T, nh, nkv, hd, rd, ih, ihd, G, t_out; float eps; };
 struct QselPH { q4p Iqn, kg, pos; int32_t t_out, ih, ihd, G, kmax; q4p scg; int32_t ldscg; q4p vis, nvis; int32_t ldvis; };
 struct AttnPH4 { q4p Qr; QRedH q; q4p kc, vc, vis, nvis; int32_t ldvis; q4p pos; int32_t t_out, nh, nkv, hd, maxk, nbmax; float scale; q4p sc, part, core; int32_t ldcore; };
@@ -2061,6 +2190,7 @@ struct Q4GLayer {
 struct Q4Df;                                           // the DFlash2 drafter (q4_dflash.inc)
 struct Q4Gpu {
     CUmodule mod = nullptr;
+    CUfunction f_gdp = nullptr, f_gdr = nullptr, f_gdo = nullptr; bool gdn_split = true;     // split Gated DeltaNet of the block reading (CUDA only)
     CUfunction f_hcn = nullptr, f_hcu[9] = { nullptr }, f_mix = nullptr, f_hcs = nullptr, f_dense = nullptr, f_gdn = nullptr, f_qprep = nullptr, f_qsel = nullptr,
                f_attn = nullptr, f_route = nullptr, f_fwm = nullptr, f_eact = nullptr, f_ple_a = nullptr, f_ple_b = nullptr, f_mtp_in = nullptr, f_mtp_add = nullptr,
                f_argmax = nullptr, f_red = nullptr, f_fkm = nullptr;
@@ -2142,6 +2272,7 @@ struct Q4GState {
     // block read stage by stage (q4_gblock_layer): what a dense product of the whole block writes, and the rows the stages hand to each other
     CUdeviceptr wHN = 0, wSD = 0, wYD = 0, wPD = 0, wYU = 0, wPU = 0, wINJ0 = 0, wYA = 0, wPA = 0, wYB = 0, wPB = 0, wYC = 0, wPC = 0, wYO = 0, wPO = 0, wCORE = 0, wIQ = 0,
                 wYSG = 0, wPSG = 0, wYSU = 0, wPSU = 0, wRLG = 0, wYSD = 0, wPSD = 0; bool wide_ok = false;
+    CUdeviceptr wGV = 0, wGZ = 0, wGO = 0, wGQ = 0, wGK = 0, wGG = 0;      // split Gated DeltaNet: per (row, head) values between its three kernels
     float* bx_h = nullptr; uint8_t* baux_h = nullptr; bool blk_fail = false;
     struct Gr { CUgraphExec ex = nullptr; uint64_t epoch = 0; };
     std::unordered_map<uint64_t, Gr> graphs;
@@ -2248,6 +2379,7 @@ static void q4_read_switches(Q4Model& m) {
     // Reading on the Tensor Cores: the default where they exist (sm_80 and later). Not bit-identical to the reference (see
     // Q4_WIDEC); FORMIC_Q4_READ_TC=0 (--read-exact) reads by the same blocks with the exact products. The decoding never uses it.
     K.read_tc = G.cc_major >= 8 && q4_env_int("FORMIC_Q4_READ_TC", 1) != 0;
+    K.gdn_split = q4_env_int("FORMIC_Q4_GDN_SPLIT", 1) != 0;
     K.gdn_heads = std::max(0, q4_env_int("FORMIC_Q4_GDN_HEADS", 0)); K.gdn_rows = std::max(0, q4_env_int("FORMIC_Q4_GDN_ROWS", 0));
     // S5: the exact block reading by the kernels that share the inputs (q4_wx*, FORMIC_Q4_READ_WX=0: the per-lane kernels of 8
     // rows, as before); rows per dense launch then default to 64
@@ -2273,6 +2405,10 @@ static bool q4_gpu_compile(Q4Model& m) {
     size_t ls = 0; a.nvrtcGetProgramLogSize(prog, &ls); std::string log(ls, '\0'); if (ls) a.nvrtcGetProgramLog(prog, &log[0]);
     if (rc != 0) { a.nvrtcDestroyProgram(&prog); set_err("NVRTC compilation failed (q4): " + log); return false; }
     size_t cs = 0; a.nvrtcGetCUBINSize(prog, &cs); std::vector<char> cubin(cs); a.nvrtcGetCUBIN(prog, cubin.data()); a.nvrtcDestroyProgram(&prog);
+    // a switch changed live (formic tune) recompiles the module: the old one is unloaded first, or every recompilation keeps
+    // its kernels in VRAM (measured on an RTX 3060 12 GB: the tuning ran out of memory after a few of them). The graphs
+    // captured with it are never launched again: fm_q4_gpu_option moves graph_epoch before any launch.
+    if (K.mod && a.cuModuleUnload) { a.cuModuleUnload(K.mod); K.mod = nullptr; }
     if (!G.check(a.cuModuleLoadData(&K.mod, cubin.data()), "q4 module load")) { set_err(G.err); return false; }
     struct { CUfunction* f; const char* n; } fs[] = { { &K.f_hcn, "q4_hcn" }, { &K.f_hci, "q4_hci" }, { &K.f_hcu[1], "q4_hcu1" }, { &K.f_hcu[2], "q4_hcu2" }, { &K.f_hcu[3], "q4_hcu3" }, { &K.f_hcu[4], "q4_hcu4" },
         { &K.f_hcu[5], "q4_hcu5" }, { &K.f_hcu[6], "q4_hcu6" }, { &K.f_hcu[7], "q4_hcu7" }, { &K.f_hcu[8], "q4_hcu8" }, { &K.f_mix, "q4_mix" }, { &K.f_hcs, "q4_hcs" },
@@ -2283,6 +2419,8 @@ static bool q4_gpu_compile(Q4Model& m) {
     for (auto& e : fs) if (!G.check(a.cuModuleGetFunction(e.f, K.mod, e.n), "q4 get function")) { set_err(G.err + " " + e.n); return false; }
     // the expert cache (tier 5) exists on CUDA only (not in the Metal module): without its kernels no placement uses it
     if (a.cuModuleGetFunction(&K.f_xcm, K.mod, "q4_xcm") != 0 || a.cuModuleGetFunction(&K.f_xcc, K.mod, "q4_xcc") != 0) K.f_xcm = K.f_xcc = nullptr;
+    // the split Gated DeltaNet of the block reading (CUDA, state column in registers): without it q4_gdn reads the blocks
+    if (a.cuModuleGetFunction(&K.f_gdp, K.mod, "q4_gdp") != 0 || a.cuModuleGetFunction(&K.f_gdr, K.mod, "q4_gdr") != 0 || a.cuModuleGetFunction(&K.f_gdo, K.mod, "q4_gdo") != 0) K.f_gdp = K.f_gdr = K.f_gdo = nullptr;
     for (int t = 1; t <= 8; t++) {
         if (!G.check(a.cuModuleGetFunction(&K.f_fw6[t], K.mod, ("q4_fw6_t" + std::to_string(t)).c_str()), "q4 get function")) { set_err(G.err); return false; }
         int nb = 0; K.fw6_occ[t] = a.cuOccupancyMaxActiveBlocksPerMultiprocessor && a.cuOccupancyMaxActiveBlocksPerMultiprocessor(&nb, K.f_fw6[t], 256, 0) == 0 && nb > 0 ? nb : 4;
@@ -2755,7 +2893,11 @@ static bool q4_xc_setup(Q4Model& m, double budget) {
     GpuBackend& G = *m.gpu; CudaApi& a = G.api; Q4Gpu& K = *m.qg; const fm_q4_config& c = m.c;
     if (!K.n_t5) return true;
     const size_t RE = ((size_t)c.n_layers + 1) * c.n_exp, sb = K.xc_sb; size_t fr = 0, tot = 0; a.cuMemGetInfo(&fr, &tot);
-    double avail = K.xc_bytes_req > 0 ? K.xc_bytes_req : (double)fr - m.od_reserve - (K.od ? K.od_bytes_req : 0.0);
+    // the pool never takes what the decoding state and its reading buffers will need: the plan asks for a size from estimates,
+    // and on an RTX 3060 (12 GB) the rest of the placement took 0.86 GB more than planned -- the pool then left 0.74 GB, the
+    // buffers of the block reading did not fit and every prompt was read 8 tokens at a time (measured: 149 instead of 230 tokens/s)
+    double avail = (double)fr - m.od_reserve - (K.od ? K.od_bytes_req : 0.0);
+    if (K.xc_bytes_req > 0) avail = std::min(avail, K.xc_bytes_req);
     if (budget > 0) avail = std::min(avail, budget - (double)G.resident_bytes);
     const int nmin = std::max(1, q4_env_int("FORMIC_Q4_XC_MIN_SLOTS", 64));   // fewer only for the tests (evictions, pool full)
     const int n = (int)std::min<double>(std::max(0.0, avail) / (double)sb, (double)std::max(K.n_t5, nmin));
@@ -3163,6 +3305,15 @@ static bool q4_gdn_core(Q4Model& m, Q4GState& g, const Q4Layer& Ly, const Q4GLay
     p.X = MIXED; p.ldx = H; p.q = r[0]; p.z = r[1]; p.in_a = D.in_a; p.in_b = D.in_b; p.A_log = D.A_log; p.dt_bias = D.dt_bias; p.cw = D.conv_w; p.gw = D.gnorm_w;
     p.conv = g.conv[k]; p.ssm = g.ssm[k]; p.core = g.CORE; p.bconv = g.bconv[k]; p.bssm = g.bssm[k]; p.trx = g.trx[k]; p.tra = g.tra[k]; p.trb = g.trb[k];
     p.T = T; p.H = H; p.nk = c.lin_nk; p.nv = nv; p.kd = c.lin_dk; p.vd = c.lin_dv; p.K = c.conv_k; p.sig = c.gate_sigmoid; p.mode = mode; p.eps = c.eps;
+    if (mode == 0 && K.gdn_split && K.f_gdp && g.wGV && T <= 64 /* the scratch holds Q4_SUB rows */ && c.lin_dv <= 128 && c.lin_dk <= c.lin_dv) {
+        const int nk = c.lin_nk, kd = c.lin_dk, vd = c.lin_dv;
+        GdpPH a{}; a.X = MIXED; a.ldx = H; a.q = r[0]; a.z = r[1]; a.in_a = D.in_a; a.in_b = D.in_b; a.A_log = D.A_log; a.dt_bias = D.dt_bias; a.cw = D.conv_w; a.conv = g.conv[k];
+        a.gv = g.wGV; a.gz = g.wGZ; a.gq = g.wGQ; a.gk = g.wGK; a.gg = g.wGG; a.T = T; a.H = H; a.nk = nk; a.nv = nv; a.kd = kd; a.vd = vd; a.K = c.conv_k;
+        GdrPH b{}; b.gv = g.wGV; b.gq = g.wGQ; b.gk = g.wGK; b.gg = g.wGG; b.ssm = g.ssm[k]; b.go = g.wGO; b.T = T; b.nk = nk; b.nv = nv; b.kd = kd; b.vd = vd;
+        GdoPH o{}; o.go = g.wGO; o.gz = g.wGZ; o.gw = D.gnorm_w; o.core = g.CORE; o.q = r[0]; o.conv = g.conv[k]; o.T = T; o.nk = nk; o.nv = nv; o.kd = kd; o.vd = vd; o.K = c.conv_k; o.sig = c.gate_sigmoid; o.eps = c.eps;
+        return q4_launch(m, "q4_gdp", K.f_gdp, (unsigned)T, (unsigned)nv, vd, &a) && q4_launch(m, "q4_gdr", K.f_gdr, (unsigned)nv, 1, vd, &b)
+            && q4_launch(m, "q4_gdo", K.f_gdo, (unsigned)T, (unsigned)nv, vd, &o);
+    }
     const int per = heads > 0 ? std::min(heads, nv) : nv;
     for (int h0 = 0; h0 < nv; h0 += per) {
         p.h0 = h0;
@@ -3534,7 +3685,8 @@ static bool q4_gblk_alloc(Q4Model& m, Q4State& S, int chunks) {
             { &g.wINJ0, rows * hc }, { &g.wYA, rows * mA }, { &g.wPA, K.pa_seg * rows * mA }, { &g.wYB, rows * mB }, { &g.wPB, K.pb_seg * rows * mB }, { &g.wYC, rows * KVD },
             { &g.wPC, K.pc_seg * rows * KVD }, { &g.wYO, rows * H }, { &g.wPO, K.po_seg * rows * H }, { &g.wCORE, rows * std::max(VD, QD) }, { &g.wIQ, rows * IQD },
             { &g.wYSG, rows * SI }, { &g.wPSG, K.psg_seg * rows * SI }, { &g.wYSU, rows * SI }, { &g.wPSU, K.psg_seg * rows * SI }, { &g.wRLG, rows * (size_t)c.n_exp },
-            { &g.wYSD, rall * H }, { &g.wPSD, K.psd_seg * rall * H } };
+            { &g.wYSD, rall * H }, { &g.wPSD, K.psd_seg * rall * H },
+            { &g.wGV, rows * VD }, { &g.wGZ, rows * VD }, { &g.wGO, rows * VD }, { &g.wGQ, rows * (size_t)c.lin_nk * c.lin_dk }, { &g.wGK, rows * (size_t)c.lin_nk * c.lin_dk }, { &g.wGG, rows * nv * 2 } };
         bool okw = true;
         for (auto& e : w) if (okw && !q4_galloc(G, g.allocs, *e.p, std::max<size_t>(e.n, 16) * 4, &g.dev_bytes)) okw = false;
         g.wide_ok = okw; if (!okw) set_err("");
