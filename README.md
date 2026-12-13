@@ -35,12 +35,16 @@ formic chat       # or talk to the model in the terminal
 
 | Model | Based on | Download | Quality, measured | Status |
 |---|---|---|---|---|
-| `formic-v2-flash` | Qwen4-35B-A3B (mixture of experts, about 3 billion active parameters per token), text and images | 24.6 GB | GPQA Diamond **86.9 %** (original: 86.9 %), MMMU-Pro **77.0 %** (original: 76 %) | default |
+| `formic-v2-flash` | Qwen4-35B-A3B (mixture of experts, about 3 billion active parameters per token), text and images | 24.6 GB (14 GB core) | GPQA Diamond **86.9 %** (original: 86.9 %), MMMU-Pro **77.0 %** (original: 76 %) | default |
 | `formic-v1` | Qwen3.8-27B (dense), text and images | 9.97 GB | KL divergence 0.0596 from the original | available |
 | `formic-v1.5` | Inkling 2 Mini (mixture of experts), text and images | 8.86 GB | KL divergence 0.0584 from the original | experimental |
 
 GPQA Diamond: 198 questions, 2 passes, reasoning `xhigh`. MMMU-Pro: 10 options, 500 random questions, reasoning `xhigh`
 (the score of the original is the one published by Artificial Analysis, on 1,730 questions).
+
+**Formic V2 Flash: a 14 GB core, a 24.6 GB download.** The core (13.6 GB) is the compressed model itself. The rest of the
+download is the n-gram memory table it looks words up in (10.2 GB) and, for 0.7 GB, the draft-token block, the image part
+and the tokenizer files. Plan for the full 24.6 GB, plus the cache built on your machine (see [Requirements](#requirements)).
 
 > **The model weights are not published yet.** This repository contains the engine only. `formic pull` and the first
 > `formic serve` will work once the model repositories are public; until then they answer that the repository was not found.
