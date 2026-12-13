@@ -25,7 +25,7 @@ DEFAULT_MODEL = "formic-v2-flash"
 # instance FORMIC_REPO_FORMIC_V1_5=org/name. default_ctx: context of `--ctx auto` on a GPU (V2 Flash computes its own).
 REGISTRY = {
     "formic-v2-flash": dict(
-        repo="YnsELY/Formic-V2", family="q4", title="Formic V2 Flash", base="Qwen4-35B-A3B",
+        repo="YnsELY/Formic-V2-Flash", family="q4", title="Formic V2 Flash", base="Qwen4-35B-A3B",
         summary="Qwen4-35B-A3B (mixture of experts, 3B active) in a 14 GB core; vision, MTP",
         archives=("coeur.tar", "table_ple_4bits.tar", "annexes.tar"), sums="SHA256SUMS.txt",
         download_gb=24.6, package_gb=24.6, largest_archive_gb=13.6, cache_gb=52.0, aliases=("v2-flash", "flash", "formic-v2", "v2", "formic-v2-flash"),
@@ -303,6 +303,13 @@ def _extract(tar_path, dest, con, label):
     con.progress(label, size / 1e9, size / 1e9, "GB", t0, force=True); con.done()
 
 
+def _cut_message(what, ex):
+    """One readable line for a download that stopped (no traceback), with what to do."""
+    why = " ".join(str(ex).split()) or type(ex).__name__
+    why = why if len(why) <= 220 else why[:217] + "..."
+    return f"{what}: {why}\n  Check the network and run the same command again: the download resumes where it stopped."
+
+
 def pull(model, con=None, token=None, force=False):
     """Download, verify and unpack the package of a store model. Each archive is fetched, checked against the published
     SHA-256 list, unpacked and removed before the next one (peak disk use: the package plus its largest archive)."""
@@ -334,8 +341,8 @@ def pull(model, con=None, token=None, force=False):
             raise StoreError(f"https://huggingface.co/{repo} asks you to accept its conditions first: open the page, accept, then set HF_TOKEN to a token of your account") from None
         except RepositoryNotFoundError:
             raise StoreError(f"https://huggingface.co/{repo} was not found, or it is private: set HF_TOKEN to a token that can read it") from None
-        except (HfHubHTTPError, OSError) as ex:
-            raise StoreError(f"download of {name} from {repo} failed: {ex}\n  Run the same command again: the download resumes where it stopped.") from None
+        except Exception as ex:          # network cut, server error, disk: hf_xet raises its own errors (RuntimeError)
+            raise StoreError(_cut_message(f"download of {name} from {repo} failed", ex)) from None
 
     dp = fetch("formic.json", optional=True)                         # the repository may describe its own layout
     if dp:
@@ -396,8 +403,8 @@ def pull_drafter(model, con=None, token=None, force=False):
             raise StoreError(f"https://huggingface.co/{repo} has no file {f}: not a DFlash2 drafter") from None
         except RepositoryNotFoundError:
             raise StoreError(f"https://huggingface.co/{repo} was not found") from None
-        except (HfHubHTTPError, OSError) as ex:
-            raise StoreError(f"download of {f} from {repo} failed: {ex}\n  Run the same command again: the download resumes where it stopped.") from None
+        except Exception as ex:          # network cut, server error, disk: hf_xet raises its own errors (RuntimeError)
+            raise StoreError(_cut_message(f"download of {f} from {repo} failed", ex)) from None
         if f.endswith(".safetensors"):
             try: want = (get_hf_file_metadata(hf_hub_url(repo, f), token=token).etag or "").strip('"').lower()
             except Exception: want = ""
