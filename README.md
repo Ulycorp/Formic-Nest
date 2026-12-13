@@ -184,12 +184,19 @@ deals with both.
 
 ## Speed
 
-Formic V2 Flash with the default settings (random sampling, draft tokens on), one request at a time:
+Formic V2 Flash, writing speed with the default settings (random sampling, draft tokens on), one request at a time.
 
-| Card | Writing | Reading a prompt |
-|---|---|---|
-| RTX 5090, 32 GB | 166 to 196 tokens/s | 620 tokens/s (860 with `--fast-read`) |
-| RTX 3090, 24 GB | 112 to 133 tokens/s | 340 to 354 tokens/s (510 to 540 with `--fast-read`) |
+**RTX 3090 (24 GB): 124 tokens/s with a 155,000-token context** (`--side-ctx 0`), and it stays above 100 tokens/s on very
+long answers:
+
+| Length of the answer | Writing |
+|---|---|
+| Short (under 2,000 tokens) | 124 tokens/s |
+| Medium (2,000 to 8,000 tokens) | 115 tokens/s |
+| Long (8,000 to 20,000 tokens) | 112 tokens/s |
+| Very long (over 20,000 tokens) | 104 tokens/s |
+
+**RTX 5090 (32 GB): up to 290 tokens/s**, measured on a short test.
 
 On 12 and 16 GB cards the engine keeps part of the experts in system memory. With an RTX 3090 **limited** to that much
 memory, writing reached 92 to 106 tokens/s at 12 GB and 106 to 122 at 16 GB. A real 12 or 16 GB card has two to three times
