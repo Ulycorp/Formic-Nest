@@ -48,7 +48,13 @@ def main():
     for i, t in order:
         body[i] = body[i] + chunks[i][t]; prompt[i] = body[i] + asst
         r = Request(prompt_ids=list(prompt[i]), max_tokens=a.gen, sampling=Sampling(greedy=True), speculation="auto")
-        t1 = time.time(); d = api.generate(r).data; dt = time.time() - t1
+        t1 = time.time(); h = api.submit(r) if hasattr(api, "submit") else None
+        if h is None: d = api.generate(r).data
+        else:
+            try: d = h.result().data
+            except Exception:
+                print("TRACE", (h.final.data.get("trace") if h.final is not None else None), flush=True); raise
+        dt = time.time() - t1
         ans = [int(x) for x in d["token_ids"]]; st = d.get("stats") or {}
         res.append(dict(conv=i, turn=t, prompt_len=len(prompt[i]), answer=ans, slot=st.get("slot"), mode=st.get("prefix_mode"),
                         read=st.get("prefill_tokens"), prefill_s=round(st.get("prefill_s", 0.0), 3), wall_s=round(dt, 3)))
