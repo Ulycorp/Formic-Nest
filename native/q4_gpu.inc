@@ -2526,6 +2526,7 @@ struct Q4Gpu {
     bool read_tc = false;                              // block reading: dense products on the Tensor Cores (FORMIC_Q4_READ_TC)
     bool read_atc = true;                              // ... and the QSA attention of a stage in one Tensor-Core launch (q4_atc; FORMIC_Q4_READ_ATC=0: the four kernels)
     float route_p = 0.f; int route_kmin = 0;           // dynamic routing (FORMIC_Q4_ROUTE_P, FORMIC_Q4_ROUTE_KMIN; research): see q4_route
+    int dense_blas = 1;                                 // block reading: the fp32 matrices by cuBLAS (FORMIC_Q4_READ_DBLAS=0: the engine kernel)
     bool read_bsel = true;                              // block reading: the indexer selection of a stage in one launch (FORMIC_Q4_READ_BSEL)
     int read_layers = -1;                               // rows of a group read layer by layer (FORMIC_Q4_READ_LAYERS; -1: automatic, 0: off)
     bool read_blas = false; size_t blas_mb = 160;      // block reading: dense products by cuBLAS (FORMIC_Q4_READ_BLAS=0: the engine's kernels)
@@ -2758,6 +2759,7 @@ static void q4_read_switches(Q4Model& m) {
     { const int rb = q4_env_int("FORMIC_Q4_READ_BLOCK", 256); K.read_block = rb <= Q4_TG ? 0 : std::min(4096, (rb / Q4_TG) * Q4_TG); }
     { const int v = q4_env_int("FORMIC_Q4_READ_LAYERS", -1); K.read_layers = v < 0 ? -1 : (v / Q4_TG) * Q4_TG; }
     K.read_bsel = q4_env_int("FORMIC_Q4_READ_BSEL", 1) != 0;
+    K.dense_blas = q4_env_int("FORMIC_Q4_READ_DBLAS", 1) != 0 ? 1 : 0;
 }
 static bool q4_gpu_compile(Q4Model& m) {
     GpuBackend& G = *m.gpu; CudaApi& a = G.api; Q4Gpu& K = *m.qg;
@@ -3509,7 +3511,11 @@ static bool q4_lin(Q4Model& m, const char* lab, const QJ* jobs, int nj, int T, Q
     if (q4_dup_on(K) && nl) { const std::string l2 = std::string(K.tag) + lab + "~2"; K.prof_ms[l2] += 1e3 * dup_s; K.prof_n[l2] += nl; }
     return true;
 }
+static bool q4_dense_blas(Q4Model& m, const char* lab, CUdeviceptr W, int rows, int n, CUdeviceptr X, int ldx, int T, CUdeviceptr Y);
 static bool q4_dense_g(Q4Model& m, const char* lab, CUdeviceptr W, int rows, int n, CUdeviceptr X, int ldx, int T, CUdeviceptr Y, int ldy) {
+    // the block reading with cuBLAS: these fp32 matrices (router, indexer, PLE) as a GEMM on the bf16 Tensor Cores (their
+    // values and the inputs are bf16 values: exact products), the output rounded as below. RTX 3060, 8K: 1.9 s of 14.5 here
+    if (T >= 8 && ldy == rows && q4_dense_blas(m, lab, W, rows, n, X, ldx, T, Y)) return true;
     DensePH4 p{ W, rows, n, X, ldx, T, Y, ldy };
     const int w = m.qg->lwT(T);
     const unsigned blocks = (unsigned)std::min<uint64_t>(((uint64_t)rows * T + w - 1) / w, (uint64_t)std::max(1, m.gpu->sms) * m.qg->dense_mult * (8 / w));
@@ -4044,6 +4050,20 @@ static bool q4_lin_blas(Q4Model& m, Q4GState& g, const char* lab, const QJ* jobs
         out[k] = Q4WRed{ 0, jobs[k].Y, 1, m_, W }; K.n_blas++;
     }
     return true;
+}
+static bool q4_dense_blas(Q4Model& m, const char* lab, CUdeviceptr W, int rows, int n, CUdeviceptr X, int ldx, int T, CUdeviceptr Y) {
+    Q4Gpu& K = *m.qg; Q4GState* gp = q4_tl_blk;
+    if (!K.read_blas || !K.read_tc || !gp || !gp->blas || !K.f_rbf || K.dense_blas == 0) return false;
+    GpuBackend& G = *m.gpu; Q4GState& g = *gp; const float al = 1.f, be = 0.f; int st;
+    { Q4PScope ps(G, K, lab);
+      g_q4blas.set_stream(g.blas, FM_SCOMP(G));
+      st = g_q4blas.gemm(g.blas, 1 /* W^T */, 0, rows, T, n, &al, (const void*)W, 0 /* fp32 */, n, (const void*)X, 0, ldx, &be, (void*)Y, 0, rows,
+                         75 /* CUBLAS_COMPUTE_32F_FAST_16BF */, -1); }
+    if (st != 0) { K.dense_blas = 0; return false; }                      // not available here: the engine kernel from now on
+    unsigned long long ne = (unsigned long long)T * rows; void* args[] = { &Y, &ne };
+    { Q4PScope ps(G, K, "blas_round"); const unsigned gx = (unsigned)std::min<unsigned long long>(8192, (ne + 255) / 256);
+      if (!G.check(G.launch(K.f_rbf, gx, 1, 1, 256, 1, 1, 0, FM_SCOMP(G), args), "q4_rbf")) { set_err(G.err); return false; } G.n_launch++; }
+    K.n_blas++; return true;
 }
 static bool q4_lin_wide(Q4Model& m, const char* lab, const QJ* jobs, int nj, int N, int W, Q4WRed* out) {
     Q4Gpu& K = *m.qg; int nseg[6];
