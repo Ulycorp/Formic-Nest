@@ -2808,8 +2808,8 @@ struct Q4GState {
     CUdeviceptr wQR = 0, wVIS = 0, wNVIS = 0;           // q4_atc: queries and visible lists of every row of a stage
     CUdeviceptr wGV = 0, wGZ = 0, wGO = 0, wGQ = 0, wGK = 0, wGG = 0;      // split Gated DeltaNet: per (row, head) values between its three kernels
     float* bx_h = nullptr; uint8_t* baux_h = nullptr; bool blk_fail = false;
-    struct Gr { CUgraphExec ex = nullptr; uint64_t epoch = 0; };
-    std::unordered_map<uint64_t, Gr> graphs;
+    struct Gr { CUgraphExec ex = nullptr; uint64_t epoch = 0, used = 0; };
+    std::unordered_map<uint64_t, Gr> graphs; uint64_t graph_tick = 0;
     // DFlash2 drafter: features of the tapped layers (ring of positions, bf16), keys / values of its layers (rings); positions
     // [df_from, df_done) are in the rings; df_stale: the state was restored or forked (the rings no longer match it)
     CUdeviceptr df_feat = 0, df_kc = 0, df_vc = 0; int df_done = 0, df_from = 0, df_stale = 0;
@@ -4051,7 +4051,19 @@ static bool q4_gpass(Q4Model& m, Q4State& S, int T, bool spec, int nlog, bool be
 template <class F> static bool q4_graph_run(Q4Model& m, Q4GState& g, uint64_t key, F&& enq) {
     GpuBackend& G = *m.gpu; CudaApi& a = G.api;
     if (!(m.qg->use_graph && G.graphs_avail && G.graphs_on && !m.qg->prof)) return enq();
-    auto& e = g.graphs[key];
+    // at most FORMIC_Q4_GRAPHS executable graphs per state (default 400): the reading layer by layer keeps one per (layer,
+    // block size) and a server sees many sizes -- each new one costs device memory (an RTX 3060 ran out of it at a graph launch
+    // in an agent's turn). The least recently used go first; they are captured again if they come back.
+    if (!g.graphs.count(key)) {
+        static const size_t cap = (size_t)std::max(64, q4_env_int("FORMIC_Q4_GRAPHS", 400));
+        while (g.graphs.size() >= cap) {
+            auto old = g.graphs.begin();
+            for (auto it = g.graphs.begin(); it != g.graphs.end(); ++it) if (it->second.used < old->second.used) old = it;
+            if (old->second.ex) a.cuGraphExecDestroy(old->second.ex);
+            g.graphs.erase(old);
+        }
+    }
+    auto& e = g.graphs[key]; e.used = ++g.graph_tick;
     if (!e.ex || e.epoch != G.graph_epoch) {
         if (e.ex) { a.cuGraphExecDestroy(e.ex); e.ex = nullptr; }
         CUgraph gr = nullptr; const uint64_t ep = G.graph_epoch;
