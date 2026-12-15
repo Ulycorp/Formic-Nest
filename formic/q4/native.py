@@ -54,7 +54,7 @@ def lib():
             "fm_q4_set_top_k": ([vp, i32], i32), "fm_q4_blas_keep": ([vp, ctypes.c_double], ctypes.c_double), "fm_q4_set_xcache": ([vp, ctypes.c_double], None), "fm_q4_xc_stats": ([vp, ctypes.POINTER(ctypes.c_double), i32, i32], i32),
             "fm_q4_spec_prefill": ([vp, vp, vp, i32, i32, vp, vp], i32), "fm_q4_spec_step": ([vp, vp, vp, i32, i32, vp, vp, vp], i32),
             "fm_q4_spec_prefill_logits": ([vp, vp, vp, i32, vp], i32),
-            "fm_q4_feed": ([vp, vp, vp, i32, i32], i32), "fm_q4_vision_open": ([vp, ctypes.c_char_p, i32], i32), "fm_q4_has_vision": ([vp], i32),
+            "fm_q4_feed": ([vp, vp, vp, i32, i32], i32), "fm_q4_state_read_info": ([vp, vp], i32), "fm_q4_vision_open": ([vp, ctypes.c_char_p, i32], i32), "fm_q4_has_vision": ([vp], i32),
             "fm_q4_vision_forward": ([vp, vp, i32, vp, i32, vp], i32), "fm_q4_set_mrope": ([vp, i32, i32], None),
             "fm_q4_mm_arm": ([vp, vp, i32, i32, vp, vp, vp, i32, i32], i32), "fm_q4_state_snapshot": ([vp, vp], i32), "fm_q4_state_restore": ([vp, vp], i32),
             "fm_q4_state_ckpt_bytes": ([vp, vp], ctypes.c_int64), "fm_q4_state_save": ([vp, vp, vp, ctypes.c_int64], ctypes.c_int64), "fm_q4_state_load": ([vp, vp, vp, ctypes.c_int64], i32), "fm_q4_state_fork": ([vp, vp, vp, i32], i32), "fm_q4_state_read_block": ([vp, vp, i32], None), "fm_q4_read_mode": ([vp, ctypes.POINTER(ctypes.c_int)], i32),
@@ -439,6 +439,14 @@ class Q4State:
                 if on_token: on_token(t)
                 if len(out) >= n_new or t in stop: break
         return out, dict(passes=passes, drafted=drafted, accepted=accepted, tokens_per_pass=(len(out) - 1) / max(1, passes))
+
+    def read_info(self):
+        """How this state reads its prompts (fm_q4_state_read_info): stage buffers, cuBLAS, rows of its blocks and groups."""
+        a = (ctypes.c_int * 8)()
+        try:
+            if lib().fm_q4_state_read_info(self.h, a) != 0: return {}
+        except AttributeError: return {}
+        return dict(stages=bool(a[0]), cublas=bool(a[1]), block_rows=int(a[2]), mb=int(a[3]), group_rows=int(a[4]), block_fail=bool(a[5]), group_fail=bool(a[6]))
 
     def feed(self, toks, next_tok=-1):
         """Feed tokens with nothing computed after the last layer; with the MTP block, its cache entries for these positions

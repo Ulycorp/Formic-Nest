@@ -122,7 +122,7 @@ def run_generation(m, S, new_in, max_new, *args, **kw):
     the GPU graph: native q4_gblock), then the generation starts from the last token. Same state, same tokens."""
     n_feed = 0; t_feed = 0.0; new_in = list(new_in)
     if len(new_in) > 24 and S.pos + len(new_in) + 2 <= S.max_ctx:
-        try: chunk = max(256, int(m.read_mode().get("block") or 0))      # slices at least as large as a block
+        try: rm = m.read_mode(); chunk = max(256, int(rm.get("block") or 0), int(rm.get("layers") or 0))   # slices at least as large as a block (or a group read layer by layer)
         except Exception: chunk = 256
         t0 = time.perf_counter(); n_feed = feed_prompt(m, S, new_in[:-1], new_in[-1], cancel=kw.get("cancel"), chunk=chunk); t_feed = time.perf_counter() - t0
         if n_feed < len(new_in) - 1:                           # cancelled while reading
@@ -416,12 +416,17 @@ class Q4Engine:
         # + 0.25 GB with the cuBLAS products (handle and workspace, 160 MB of bf16 weights, the bf16 inputs): without it a 12 GB
         # card gave that room to the experts and read every product with the engine kernels (RTX 3060, 15 Dec.: 0 cuBLAS products)
         try:
-            rm = self.m.read_mode(); rb = int(rm.get("block") or 256)
-            blas = 0.25e9 + 0.016e6 * max(0, rb - 256) if rm.get("cublas") else 0.0
+            rm = self.m.read_mode(); rb = int(rm.get("block") or 256); card = self.m.gpu_card()
+            # cuBLAS is decided when the kernels are compiled, after this estimate: what it will be (Tensor Cores, sm_80 and later)
+            blas_on = rm.get("cublas") or (card[1] >= 80 and os.environ.get("FORMIC_Q4_READ_BLAS", "1") != "0" and os.environ.get("FORMIC_Q4_READ_TC", "1") != "0")
+            blas = 0.25e9 + 0.016e6 * max(0, rb - 256) if blas_on else 0.0
             # + the streams of a group read layer by layer (8 192 rows, 32 KB each): on with experts in host memory, so on the
             # cards under 20 GB (the tiers are not known yet when the plan asks)
             lay_rows = rm.get("layers", 0) or (8192 if (self.m.gpu_card()[2] < 20e9 and os.environ.get("FORMIC_Q4_READ_LAYERS", "-1") != "0") else 0)
             lay = lay_rows * (self.m.c["hc_count"] * self.m.c["hidden"] * 4 + 600)
+            # the stage buffers (rows of FORMIC_Q4_READ_SUB, 256 with cuBLAS, else 64): about 0.6 MB per row; 0.28 GB above holds 64
+            sub = int(os.environ.get("FORMIC_Q4_READ_SUB", "256" if blas_on else "64"))
+            lay += 0.6e6 * max(0, min(sub, rb) - 64)
             return (0.28e9 + 0.65e6 * max(0, rb - 256) + blas + lay + (0.15e9 * self.side_n if self.side_ctx else 0.0)) if (self.gpu and self.m.gpu_card()[2] >= 6e9) else 0.0
         except Exception: return 0.0
 

@@ -4821,6 +4821,16 @@ FM_API int fm_q4_gpu_id(void* p, double* out) {
 // how the prompts are read on this model: out[0] rows per block (0: by passes of Q4_TG, e.g. experts on demand), out[1] rows per
 // dense launch, out[2] 1 when the products of the reading are on the Tensor Cores (not bit-identical), out[3] 1 when the
 // experts on demand are what turns the blocks off
+// how a state reads its prompts: out[0] 1 when its stage buffers are there (else chunk by chunk), out[1] 1 with its cuBLAS
+// buffers, out[2] rows of its block buffers, out[3] its device bytes (MB), out[4] rows of its layer-by-layer group buffers,
+// out[5] 1 when its block buffers could not be made, out[6] 1 when its group buffers could not be made
+FM_API int fm_q4_state_read_info(void* s, int* out) {
+    Q4State& S = *(Q4State*)s; for (int i = 0; i < 8; i++) out[i] = 0;
+    if (!S.g) return 0;
+    const Q4GState& g = *S.g;
+    out[0] = g.wide_ok ? 1 : 0; out[1] = g.blas ? 1 : 0; out[2] = g.blk_cap * Q4_TG; out[3] = (int)(g.dev_bytes >> 20); out[4] = (int)g.s_rows; out[5] = g.blk_fail ? 1 : 0; out[6] = g.s_fail ? 1 : 0;
+    return 0;
+}
 FM_API int fm_q4_read_mode(void* p, int* out) {
     Q4Model& m = Q4(p); if (!m.qg) return -1;
     const Q4Gpu& K = *m.qg; const int rb = q4_read_block(m), W = K.read_group ? K.read_wide : 0;
