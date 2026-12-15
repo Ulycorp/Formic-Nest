@@ -297,7 +297,7 @@ class Q4Model(qn.Model):
         a = (ctypes.c_int * 8)()
         if lib().fm_q4_read_mode(self.h, a) != 0: return dict(block=0, wide=0, tensor_cores=False, on_demand=False)
         return dict(block=int(a[0]), wide=int(a[1]), tensor_cores=bool(a[2]), on_demand=bool(a[3]), cublas=bool(a[4] & 2),
-                    cublas_loaded=bool(a[4] & 1), cublas_products=int(a[5]), engine_products=int(a[6]))
+                    cublas_loaded=bool(a[4] & 1), cublas_products=int(a[5]), engine_products=int(a[6]), layers=int(a[7]))
 
     def gpu_card(self):
         """(multiprocessors, compute capability, total bytes, free bytes) of the device."""

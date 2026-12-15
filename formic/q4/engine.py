@@ -418,7 +418,11 @@ class Q4Engine:
         try:
             rm = self.m.read_mode(); rb = int(rm.get("block") or 256)
             blas = 0.25e9 + 0.016e6 * max(0, rb - 256) if rm.get("cublas") else 0.0
-            return (0.28e9 + 0.65e6 * max(0, rb - 256) + blas + (0.15e9 * self.side_n if self.side_ctx else 0.0)) if (self.gpu and self.m.gpu_card()[2] >= 6e9) else 0.0
+            # + the streams of a group read layer by layer (8 192 rows, 32 KB each): on with experts in host memory, so on the
+            # cards under 20 GB (the tiers are not known yet when the plan asks)
+            lay_rows = rm.get("layers", 0) or (8192 if (self.m.gpu_card()[2] < 20e9 and os.environ.get("FORMIC_Q4_READ_LAYERS", "-1") != "0") else 0)
+            lay = lay_rows * (self.m.c["hc_count"] * self.m.c["hidden"] * 4 + 600)
+            return (0.28e9 + 0.65e6 * max(0, rb - 256) + blas + lay + (0.15e9 * self.side_n if self.side_ctx else 0.0)) if (self.gpu and self.m.gpu_card()[2] >= 6e9) else 0.0
         except Exception: return 0.0
 
     def _fit_positions(self, vram_gb=0.0):

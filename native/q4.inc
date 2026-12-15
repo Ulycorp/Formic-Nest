@@ -799,6 +799,8 @@ FM_API void fm_q4_state_read_block(void* p, void* s, int rows) { (void)p; ((Q4St
 // second conversation starts from the first n tokens of the first one without reading them, and the first one is untouched.
 static bool q4_gfork(Q4Model& m, Q4State& A, Q4State& B, int n);
 static int q4_read_block(const Q4Model& m); static int q4_read_block_of(const Q4Model& m, const Q4State& S); static int q4_gblock(Q4Model& m, Q4State& S, const int32_t* tok, int N); static void q4_gblock_rows(Q4State& S, int ch, bool on);
+static bool q4_gblock_fits(const Q4Model& m, const Q4State& S, int pos, int N); static int q4_read_layers(const Q4Model& m);
+static int q4_gsuper(Q4Model& m, Q4State& S, const int32_t* tok, const std::vector<int>& Ns); static void q4_gsuper_rows(Q4State& S, int ch, bool on);
 FM_API int fm_q4_state_fork(void* p, void* src, void* dst, int n) {
     Q4Model& m = Q4(p); Q4State& A = *(Q4State*)src; Q4State& B = *(Q4State*)dst; const fm_q4_config& c = m.c;
     if (&A == &B || n < 0 || n > A.max_ctx || n > B.max_ctx) { set_err("fork: bad range"); return -1; }
@@ -1267,11 +1269,40 @@ FM_API int fm_q4_feed(void* p, void* s, const int32_t* tokens, int n, int next_t
         // largest multiple of 16, then pass by pass (15 rows at most): 255 rows left are 128 + 64 + 48 + 15 (before: 64 + 64 + 64 +
         // 16 + 16 + 16 + 15).
         // The rows read by blocks are the same whatever the block size: the Tensor-Core reading does not depend on it.
-        int N = 0;
-        if (rb >= 2 * Q4_TG) {                              // sizes kept to a few values (powers of 2 from 64, then 48 / 32 / 16): each new size
-            const int left = n - t0; int p2 = 64;           // is one more CUDA graph to capture, and a block of 1 024 rows takes long to capture
+        auto size_at = [&](int left) {                      // sizes kept to a few values (powers of 2 from 64, then 48 / 32 / 16): each new size
+            int p2 = 64;                                    // is one more CUDA graph to capture, and a block of 1 024 rows takes long to capture
             while (p2 * 2 <= left && p2 * 2 <= rb) p2 *= 2;
-            N = left >= rb ? rb : left >= 64 ? p2 : left >= 16 ? left / 16 * 16 : 0;
+            return left >= rb ? rb : left >= 64 ? p2 : left >= 16 ? left / 16 * 16 : 0;
+        };
+        int N = 0;
+        if (rb >= 2 * Q4_TG) N = size_at(n - t0);
+        // several blocks read layer by layer (q4_gsuper): the blocks this loop would read one after the other, up to
+        // q4_read_layers rows; the state advances chunk by chunk afterwards, with the MTP entries, as below
+        const int glim = (gpu && N) ? q4_read_layers(m) : 0;
+        if (glim >= 2 * N && n - t0 >= 2 * N) {
+            std::vector<int> Ns; int rows = 0;
+            for (int u = t0; u < n;) {
+                int Nb = size_at(n - u);
+                while (Nb && !q4_gblock_fits(m, S, S.pos + rows, Nb)) Nb = Nb > 64 ? 64 : Nb > 16 ? 16 : 0;
+                if (!Nb || rows + Nb > glim) break;
+                Ns.push_back(Nb); rows += Nb; u += Nb;
+            }
+            const int r = Ns.size() >= 2 ? q4_gsuper(m, S, tokens + t0, Ns) : 1;
+            if (r < 0) return -1;
+            if (r == 0) {
+                for (int ch = 0; ch < rows / Q4_TG; ch++) {
+                    const int b0 = t0 + ch * Q4_TG;
+                    S.pos += Q4_TG; q4_ctx_push(S, tokens + b0, Q4_TG);
+                    for (int i = 0; i < Q4_TG; i++) nx[i] = b0 + i + 1 < n ? tokens[b0 + i + 1] : next_tok;
+                    q4_gsuper_rows(S, ch, true);
+                    const int rm = m.mtp_on ? q4_mtp_feed(m, S, nx.data(), Q4_TG, 0, nullptr) : 0;
+                    q4_gsuper_rows(S, ch, false);
+                    if (rm < 0) return -1;
+                }
+                t0 += rows - chunk;
+                if (m.cancel.load()) { set_err("cancelled"); return -2; }
+                continue;
+            }
         }
         // a block that crosses a threshold of the indexer cannot be read at once: a smaller block (64 rows, then 16), then a pass
         while (N) {
