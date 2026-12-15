@@ -1038,11 +1038,16 @@ extern "C" __global__ void __launch_bounds__(128) q4_atc(AttnP p) {
     u16* kv = sbuf[warp]; u16* pp = sp[warp];
     const size_t kst = (size_t)p.nkv * HD;
     for (int c0 = warp * CK; c0 < nk; c0 += 4 * CK) {
-        // keys of the chunk: 16 rows of 256 bf16 = 512 loads of 16 bytes (zeros past the visible keys)
-        for (int j = lane; j < CK * (HD / 8); j += 32) {
-            const int r = j / (HD / 8), c = j % (HD / 8), kk = c0 + r; uint4 v = make_uint4(0u, 0u, 0u, 0u);
-            if (kk < nk) v = *((const uint4*)(p.kc + (size_t)(vis ? vis[kk] : kk) * kst + (size_t)g * HD) + c);
-            *((uint4*)kv + j) = v;
+        // keys of the chunk: 16 rows of 256 bf16 = 512 loads of 16 bytes (zeros past the visible keys); the values are
+        // requested at the same time into registers (16 per lane: row u, column lane), so that their wait overlaps the
+        // scores instead of following them (a block is waiting on device memory most of the time)
+        uint4 vr[CK];
+#pragma unroll
+        for (int u = 0; u < CK; u++) {
+            const int kk = c0 + u; uint4 v = make_uint4(0u, 0u, 0u, 0u), w = make_uint4(0u, 0u, 0u, 0u);
+            if (kk < nk) { const size_t o = (size_t)(vis ? vis[kk] : kk) * kst + (size_t)g * HD;
+                           v = *((const uint4*)(p.kc + o) + lane); w = *((const uint4*)(p.vc + o) + lane); }
+            *((uint4*)kv + u * (HD / 8) + lane) = v; vr[u] = w;
         }
         __syncwarp();
         float s[4] = { 0.f, 0.f, 0.f, 0.f };
@@ -1069,11 +1074,8 @@ extern "C" __global__ void __launch_bounds__(128) q4_atc(AttnP p) {
         for (int mt = 0; mt < HD / 16; mt++) { o[mt][0] *= al0; o[mt][1] *= al1; o[mt][2] *= al0; o[mt][3] *= al1; }
         pp[gi * RQ + 2 * ti] = b00; pp[gi * RQ + 2 * ti + 1] = b01; pp[(gi + 8) * RQ + 2 * ti] = b10; pp[(gi + 8) * RQ + 2 * ti + 1] = b11;
         __syncwarp();                                         // every lane is done with the keys: the values take their place
-        for (int j = lane; j < CK * (HD / 8); j += 32) {
-            const int r = j / (HD / 8), c = j % (HD / 8), kk = c0 + r; uint4 v = make_uint4(0u, 0u, 0u, 0u);
-            if (kk < nk) v = *((const uint4*)(p.vc + (size_t)(vis ? vis[kk] : kk) * kst + (size_t)g * HD) + c);
-            *((uint4*)kv + j) = v;
-        }
+#pragma unroll
+        for (int u = 0; u < CK; u++) *((uint4*)kv + u * (HD / 8) + lane) = vr[u];
         __syncwarp();
 #pragma unroll
         for (int kb = 0; kb < CK / 8; kb++) {                 // keys 8 kb .. 8 kb + 7: B = P^T (keys x heads), A = V^T (dims x keys)
