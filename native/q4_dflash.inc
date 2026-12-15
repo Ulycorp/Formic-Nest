@@ -227,7 +227,7 @@ static CUdeviceptr q4df_w(const Q4Df& D, int layer, int k) { return D.w[layer < 
 
 static bool q4df_launch(Q4Model& m, CUfunction f, unsigned gx, unsigned gy, unsigned bx, void* prm, const char* lab) {
     GpuBackend& G = *m.gpu; void* args[] = { prm }; Q4PScope ps(G, *m.qg, lab);
-    if (!G.check(G.launch(f, gx, gy, 1, bx, 1, 1, 0, G.s_comp, args), lab)) { set_err(G.err); return false; }
+    if (!G.check(G.launch(f, gx, gy, 1, bx, 1, 1, 0, FM_SCOMP(G), args), lab)) { set_err(G.err); return false; }
     G.n_launch++; return true;
 }
 struct DfMvPH { q4p W, X, Y; int32_t O, I, n, ldx, ldy, acc; };
@@ -283,8 +283,8 @@ static bool q4df_state_alloc(Q4Model& m, Q4State& S) {
 static bool q4_topk_rows(Q4Model& m, Q4GState& g, CUdeviceptr L, int n, int Kk) {
     GpuBackend& G = *m.gpu; Q4Gpu& K = *m.qg; const int V = m.c.vocab, nb = 8192 / Q4_TOPK_MAX;
     TopkPH a{ L, V, V, Kk, nb, g.TCV, g.TCI, g.TKV, g.TKI }; void* args[] = { &a };
-    if (!G.check(G.launch(K.f_topk[0], (unsigned)n, nb, 1, 256, 1, 1, 0, G.s_comp, args), "q4_topk_a") || !G.check(G.launch(K.f_topk[1], (unsigned)n, 1, 1, 1024, 1, 1, 0, G.s_comp, args), "q4_topk_b")
-        || !G.check(G.api.cuMemcpyDtoHAsync(g.tkv_h, g.TKV, (size_t)n * Kk * 4, G.s_comp), "top-k download") || !G.check(G.api.cuMemcpyDtoHAsync(g.tki_h, g.TKI, (size_t)n * Kk * 4, G.s_comp), "top-k download")) { set_err(G.err); return false; }
+    if (!G.check(G.launch(K.f_topk[0], (unsigned)n, nb, 1, 256, 1, 1, 0, FM_SCOMP(G), args), "q4_topk_a") || !G.check(G.launch(K.f_topk[1], (unsigned)n, 1, 1, 1024, 1, 1, 0, FM_SCOMP(G), args), "q4_topk_b")
+        || !G.check(G.api.cuMemcpyDtoHAsync(g.tkv_h, g.TKV, (size_t)n * Kk * 4, FM_SCOMP(G)), "top-k download") || !G.check(G.api.cuMemcpyDtoHAsync(g.tki_h, g.TKI, (size_t)n * Kk * 4, FM_SCOMP(G)), "top-k download")) { set_err(G.err); return false; }
     G.n_launch += 2; return true;
 }
 static bool q4df_head(Q4Model& m, Q4GState& g, int n, int kk) {
@@ -326,7 +326,7 @@ static int q4df_draft(Q4Model& m, Q4State& S, int anchor, int kk, float* vals, i
     // 2. the block: [anchor, mask x 7] at positions p0 .. p0 + 7
     { int32_t tk[8]; tk[0] = anchor; for (int t = 1; t < BS; t++) tk[t] = D.mask;
       q4_embed(m, tk, BS, D.emb_h);
-      if (!G.check(a.cuMemcpyHtoDAsync(D.X, D.emb_h, (size_t)BS * H * 4, G.s_comp), "drafter inputs")) { set_err(G.err); return -1; } }
+      if (!G.check(a.cuMemcpyHtoDAsync(D.X, D.emb_h, (size_t)BS * H * 4, FM_SCOMP(G)), "drafter inputs")) { set_err(G.err); return -1; } }
     const int G4 = 4 * (H / D.gs);
     for (int l = 0; l < D.L; l++) {
         // attention sublayer: norm, convolution (prepare), q / k / v, rope, attention, o, convolution (finish), residual
@@ -351,8 +351,8 @@ static int q4df_draft(Q4Model& m, Q4State& S, int anchor, int kk, float* vals, i
     // 3. final norm of rows 1 .. 7, the model's lm_head and top-k, the selector's hidden projection
     if (!q4df_norm(m, D.X + (q4p)((size_t)H * 4), q4df_w(D, -1, DF_NORM), D.YN, ND, H) || !q4df_head(m, g, ND, kk)
         || !q4df_mv(m, q4df_w(D, -1, DF_SELH), D.rank, H, D.YN, H, D.HP, D.rank, ND, false)
-        || !G.check(a.cuMemcpyDtoHAsync(D.hp_h, D.HP, (size_t)ND * D.rank * 4, G.s_comp), "drafter download")) { if (g_err.empty()) set_err(G.err); return -1; }
-    if (!G.check(a.cuStreamSynchronize(G.s_comp), "synchronize")) { set_err(G.err); return -1; }
+        || !G.check(a.cuMemcpyDtoHAsync(D.hp_h, D.HP, (size_t)ND * D.rank * 4, FM_SCOMP(G)), "drafter download")) { if (g_err.empty()) set_err(G.err); return -1; }
+    if (!G.check(a.cuStreamSynchronize(FM_SCOMP(G)), "synchronize")) { set_err(G.err); return -1; }
     memcpy(vals, g.tkv_h, sizeof(float) * ND * kk); memcpy(idx, g.tki_h, sizeof(int32_t) * ND * kk); memcpy(hp, D.hp_h, sizeof(float) * ND * D.rank);
     return 0;
 }

@@ -1762,6 +1762,11 @@ struct F3LaunchHost { F3JobHost job[6]; int32_t njobs; };
 static_assert(sizeof(F3JobHost) == 192, "F3Job layout");
 static const int F3_SMEM = 2 * 4096 * 4 + 4 * 256 * 4 + 4 * 4096;
 
+// Concurrent decoding states (Formic V2, fm_q4_state_thread): a thread bound to a state launches on that state's stream, so that
+// several conversations run on the card at once with one copy of the weights; unbound threads use s_comp, as before.
+static thread_local CUstream fm_tl_stream = nullptr;
+static thread_local bool fm_tl_capturing = false;
+#define FM_SCOMP(G) (fm_tl_stream ? fm_tl_stream : (G).s_comp)
 struct GpuBackend {
     CudaApi api; bool ready = false; std::string name; int cc_major = 0, cc_minor = 0, sms = 0;
     size_t total = 0; CUcontext ctx = nullptr; CUmodule mod = nullptr; CUfunction fn[9] = { nullptr };
@@ -2017,7 +2022,7 @@ static bool gpu_tc_for(const GpuBackend& G, const std::string& name) {
 
 static bool gpu_ensure(GpuBackend& G, CUdeviceptr& p, size_t& cap, size_t need) {
     if (need <= cap) return true;
-    if (G.capturing) { G.err = "buffer growth during a CUDA graph capture"; return false; }
+    if (G.capturing || fm_tl_capturing) { G.err = "buffer growth during a CUDA graph capture"; return false; }
     if (p) G.api.cuMemFree(p);
     p = 0; cap = 0; G.graph_epoch++;               // captured graphs hold the old address
     size_t want = std::max(need, (size_t)1 << 20);
@@ -2119,11 +2124,11 @@ static bool gpu_launch_fk(GpuBackend& G, std::vector<FKJobHost>& jobs, int T, bo
         }
         if (!blocks) continue;
         void* args[] = { &L, &G.dErr };
-        if (!G.check(G.launch((tc ? G.fkc : G.fk)[esc ? 1 : 0][T], blocks, 1, 1, 256, 1, 1, 0, G.s_comp, args), "fk launch")) return false;
+        if (!G.check(G.launch((tc ? G.fkc : G.fk)[esc ? 1 : 0][T], blocks, 1, 1, 256, 1, 1, 0, FM_SCOMP(G), args), "fk launch")) return false;
         G.n_launch++;
         if (pneed) {
             int TT = T; void* ra[] = { &L, &TT };
-            if (!G.check(G.launch(G.fk_red, std::max(1, G.sms * 2), (unsigned)L.njobs, 1, 256, 1, 1, 0, G.s_comp, ra), "reduce launch")) return false;
+            if (!G.check(G.launch(G.fk_red, std::max(1, G.sms * 2), (unsigned)L.njobs, 1, 256, 1, 1, 0, FM_SCOMP(G), ra), "reduce launch")) return false;
             G.n_launch++;
         }
     }
@@ -2152,11 +2157,11 @@ static bool gpu_launch_fkp(GpuBackend& G, std::vector<FKJobHost>& jobs, int T, b
         }
         if (!blocks) continue;
         int TT = T; void* args[] = { &L, &TT, &G.dErr };
-        if (!G.check(G.launch(G.fkp[esc ? 1 : 0], blocks, 1, 1, 288, 1, 1, 0, G.s_comp, args), "fkp launch")) return false;
+        if (!G.check(G.launch(G.fkp[esc ? 1 : 0], blocks, 1, 1, 288, 1, 1, 0, FM_SCOMP(G), args), "fkp launch")) return false;
         G.n_launch++;
         if (pneed) {
             void* ra[] = { &L, &TT };
-            if (!G.check(G.launch(G.fk_red, std::max(1, G.sms * 2), (unsigned)L.njobs, 1, 256, 1, 1, 0, G.s_comp, ra), "reduce launch")) return false;
+            if (!G.check(G.launch(G.fk_red, std::max(1, G.sms * 2), (unsigned)L.njobs, 1, 256, 1, 1, 0, FM_SCOMP(G), ra), "reduce launch")) return false;
             G.n_launch++;
         }
     }
@@ -2218,11 +2223,11 @@ static bool gpu_launch_fxp(GpuBackend& G, std::vector<FXJobHost>& jobs, int T, b
         }
         if (!blocks) continue;
         int TT = T; void* args[] = { &L, &TT };
-        if (!G.check(G.launch(G.fxp[tc ? 1 : 0], blocks, 1, 1, 256, 1, 1, 0, G.s_comp, args), "fxp launch")) return false;
+        if (!G.check(G.launch(G.fxp[tc ? 1 : 0], blocks, 1, 1, 256, 1, 1, 0, FM_SCOMP(G), args), "fxp launch")) return false;
         G.n_launch++;
         if (pneed) {
             void* ra[] = { &R, &TT };
-            if (!G.check(G.launch(G.fk_red, std::max(1, G.sms * 2), (unsigned)R.njobs, 1, 256, 1, 1, 0, G.s_comp, ra), "reduce launch")) return false;
+            if (!G.check(G.launch(G.fk_red, std::max(1, G.sms * 2), (unsigned)R.njobs, 1, 256, 1, 1, 0, FM_SCOMP(G), ra), "reduce launch")) return false;
             G.n_launch++;
         }
     }
@@ -2266,11 +2271,11 @@ static bool gpu_launch_fx(GpuBackend& G, std::vector<FXJobHost>& jobs, int T, bo
         if (!blocks) continue;
         void* args[] = { &L };
         CUfunction f = fw ? (w8 ? G.fw8[T] : G.fw[tc ? 1 : 0][T]) : fy ? G.fy[tc ? 1 : 0][T] : (w8 ? G.fx8[T] : G.fx[tc ? 1 : 0][T]);
-        if (!G.check(G.launch(f, blocks, 1, 1, 256, 1, 1, 0, G.s_comp, args), "fx launch")) return false;
+        if (!G.check(G.launch(f, blocks, 1, 1, 256, 1, 1, 0, FM_SCOMP(G), args), "fx launch")) return false;
         G.n_launch++;
         if (pneed && !G.defer) {
             int TT = T; void* ra[] = { &R, &TT };
-            if (!G.check(G.launch(G.fk_red, std::max(1, G.sms * 2), (unsigned)R.njobs, 1, 256, 1, 1, 0, G.s_comp, ra), "reduce launch")) return false;
+            if (!G.check(G.launch(G.fk_red, std::max(1, G.sms * 2), (unsigned)R.njobs, 1, 256, 1, 1, 0, FM_SCOMP(G), ra), "reduce launch")) return false;
             G.n_launch++;
         }
     }
@@ -2355,7 +2360,7 @@ static bool gpu_launch_f3(GpuBackend& G, std::vector<F3JobHost>& jobs, int T, bo
         for (int k = 0; k < L.njobs; k++) { F3JobHost& h = jobs[j0 + k]; h.upw = upw; h.block0 = blocks; blocks += (h.nunits + W * upw - 1) / (W * upw); L.job[k] = h; }
         if (!blocks) continue;
         void* args[] = { &L, &G.dErr };
-        if (!G.check(G.launch(G.f3[esc ? 1 : 0][T], blocks, 1, 1, 32 * W, 1, 1, (unsigned)G.f3_smem, G.s_comp, args), "f3 launch")) return false;
+        if (!G.check(G.launch(G.f3[esc ? 1 : 0][T], blocks, 1, 1, 32 * W, 1, 1, (unsigned)G.f3_smem, FM_SCOMP(G), args), "f3 launch")) return false;
         G.n_launch++;
     }
     return true;
@@ -2380,10 +2385,10 @@ static bool gpu_f3_stream(GpuBackend& G, const FVGpu& D, const FE8& M, CUdevicep
         a.cuStreamWaitEvent(G.s_copy, G.ev_done[b], 0);
         if (!G.check(a.cuMemcpyHtoDAsync(G.dStage[b], D.stream_src((const uint8_t*)F.data, base * 4), bytes, G.s_copy), "stream upload")) return false;
         a.cuEventRecord(G.ev_copied[b], G.s_copy);
-        a.cuStreamWaitEvent(G.s_comp, G.ev_copied[b], 0);
+        a.cuStreamWaitEvent(FM_SCOMP(G), G.ev_copied[b], 0);
         std::vector<F3JobHost> one{ f3job(D, M, G.dStage[b], done, r1 - done, X, ldx, Y, ldy) };
         if (!gpu_run_f3(G, one, T, F.has_esc)) return false;
-        a.cuEventRecord(G.ev_done[b], G.s_comp);
+        a.cuEventRecord(G.ev_done[b], FM_SCOMP(G));
         G.streamed_bytes += bytes; done = r1; b ^= 1;
     }
     return true;
@@ -2430,7 +2435,7 @@ static bool gpu_launch(GpuBackend& G, const FVDevHost& h, CUdeviceptr X, int ldx
         FVDevHost hh = h; void* args[] = { &hh, &Xp, &ldx, &Yp, &ldy, &G.dErr };
         unsigned threads = 128, blocks = (unsigned)(((size_t)h.ng * 8 + threads - 1) / threads);
         if (!blocks) continue;
-        if (!G.check(G.launch(G.fn[tt], blocks, 1, 1, threads, 1, 1, 0, G.s_comp, args), "kernel launch")) return false;
+        if (!G.check(G.launch(G.fn[tt], blocks, 1, 1, threads, 1, 1, 0, FM_SCOMP(G), args), "kernel launch")) return false;
         G.n_launch++;
     }
     return true;

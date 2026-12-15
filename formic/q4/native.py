@@ -59,7 +59,7 @@ def lib():
             "fm_q4_mm_arm": ([vp, vp, i32, i32, vp, vp, vp, i32, i32], i32), "fm_q4_state_snapshot": ([vp, vp], i32), "fm_q4_state_restore": ([vp, vp], i32),
             "fm_q4_state_ckpt_bytes": ([vp, vp], ctypes.c_int64), "fm_q4_state_save": ([vp, vp, vp, ctypes.c_int64], ctypes.c_int64), "fm_q4_state_load": ([vp, vp, vp, ctypes.c_int64], i32), "fm_q4_state_fork": ([vp, vp, vp, i32], i32), "fm_q4_state_read_block": ([vp, vp, i32], None), "fm_q4_read_mode": ([vp, ctypes.POINTER(ctypes.c_int)], i32),
             "fm_q4_state_snapshot_pos": ([vp], i32),
-            "fm_q4_state_park_bytes": ([vp, vp], ctypes.c_int64), "fm_q4_state_park": ([vp, vp, vp, ctypes.c_int64], ctypes.c_int64),
+            "fm_q4_state_thread": ([vp, vp, i32], i32), "fm_q4_state_park_bytes": ([vp, vp], ctypes.c_int64), "fm_q4_state_park": ([vp, vp, vp, ctypes.c_int64], ctypes.c_int64),
             "fm_q4_state_unpark": ([vp, vp, vp, ctypes.c_int64], i32),
             "fm_q4_topk_prefill": ([vp, vp, vp, i32, i32, vp, vp], i32), "fm_q4_topk_verify": ([vp, vp, vp, i32, i32, vp, vp], i32),
             "fm_q4_topk_feed": ([vp, vp, i32, vp, i32, i32, vp, vp], i32), "fm_q4_topk_unchain": ([vp, vp, i32], i32), "fm_q4_spec_feed": ([vp, vp, i32, vp, i32, i32, vp], i32),
@@ -478,6 +478,11 @@ class Q4State:
     # ---- parking (servers with more conversations than states): the COMPLETE state -- checkpoint + caches of every position
     @staticmethod
     def can_park(): return getattr(lib(), "fm_q4_state_park", None) is not None
+
+    def bind_thread(self, on=True):
+        """The calling thread decodes this state on its own CUDA stream (on=False: back to the shared stream). Several threads,
+        each bound to its own state, then decode at once on the card with one copy of the weights (agents in parallel)."""
+        if lib().fm_q4_state_thread(self.m.h, self.h, 1 if on else 0) != 0: raise RuntimeError(qn._err())
 
     def park_bytes(self): return int(lib().fm_q4_state_park_bytes(self.m.h, self.h))
 

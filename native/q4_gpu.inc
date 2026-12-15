@@ -2363,6 +2363,7 @@ struct Q4Gpu {
     std::vector<CUdeviceptr> allocs;
 };
 struct Q4GState {
+    CUstream stream = nullptr;                          // its own stream when a thread is bound to it (fm_q4_state_thread)
     GpuBackend* G = nullptr; int max_ctx = 0, maxk = 0, nbmax = 0;
     int cg_cap = 0;                                    // complete groups the indexer score grid of the pass being enqueued covers (a power of two)
     std::vector<CUdeviceptr> sn_conv, sn_ssm; CUdeviceptr sn_pconv = 0;       // snapshot of the recurrent states (fm_q4_state_snapshot)
@@ -2434,10 +2435,10 @@ static int q4_env_int(const char* name, int dflt) {
 // per-kernel profile (FORMIC_Q4_PROF=1 or fm_q4_gpu_prof): every launch timed with CUDA events and synchronised; graphs off
 struct Q4PScope {
     GpuBackend& G; Q4Gpu& K; std::string lab; bool on;
-    Q4PScope(GpuBackend& g, Q4Gpu& k, const char* l) : G(g), K(k), on(k.prof && !g.capturing) { if (on) { lab = std::string(k.tag) + l; G.api.cuEventRecord(K.pe0, G.s_comp); } }
+    Q4PScope(GpuBackend& g, Q4Gpu& k, const char* l) : G(g), K(k), on(k.prof && !g.capturing && !fm_tl_capturing) { if (on) { lab = std::string(k.tag) + l; G.api.cuEventRecord(K.pe0, FM_SCOMP(G)); } }
     ~Q4PScope() {
         if (!on) return;
-        G.api.cuEventRecord(K.pe1, G.s_comp); G.api.cuEventSynchronize(K.pe1);
+        G.api.cuEventRecord(K.pe1, FM_SCOMP(G)); G.api.cuEventSynchronize(K.pe1);
         float t = 0.f; if (G.api.cuEventElapsedTime(&t, K.pe0, K.pe1) == 0) { K.prof_ms[lab] += t; K.prof_n[lab]++; }
     }
 };
@@ -2454,12 +2455,12 @@ static bool q4_launch(Q4Model& m, const char* lab, CUfunction f, unsigned gx, un
     void* args[] = { prm };
     if (q4_skip(lab)) return true;
     {   Q4PScope ps(G, *m.qg, lab);
-        if (!G.check(G.launch(f, gx, gy, 1, bx, 1, 1, 0, G.s_comp, args), lab)) { set_err(G.err); return false; } }
+        if (!G.check(G.launch(f, gx, gy, 1, bx, 1, 1, 0, FM_SCOMP(G), args), lab)) { set_err(G.err); return false; } }
     // measurement aid (FORMIC_Q4_DUP=1 with the profile on): the kernels whose result does not depend on their own output run a
     // second time under the label "<name>~2"; that run finds its inputs in the caches: the difference is the price of cold memory
     if (q4_dup_on(*m.qg) && (!strncmp(lab, "q4_fwm", 6) || !strncmp(lab, "q4_fvm", 6) || !strncmp(lab, "q4_dense", 8) || !strcmp(lab, "q4_hcu") || !strcmp(lab, "q4_hcn") || !strcmp(lab, "q4_asc") || !strcmp(lab, "q4_aval"))) {
         const std::string l2 = std::string(lab) + "~2"; Q4PScope ps(G, *m.qg, l2.c_str());
-        if (!G.check(G.launch(f, gx, gy, 1, bx, 1, 1, 0, G.s_comp, args), lab)) { set_err(G.err); return false; }
+        if (!G.check(G.launch(f, gx, gy, 1, bx, 1, 1, 0, FM_SCOMP(G), args), lab)) { set_err(G.err); return false; }
     }
     G.n_launch++; return true;
 }
@@ -3070,9 +3071,9 @@ static bool q4_od_load(Q4Model& m, int row, const Q4Layer& Ly, const Q4GLayer& D
     for (size_t i = 0; i < miss.size(); i++) {
         const FE8* A = Ly.gu[miss[i].e]; const FE8* B = Ly.dn[miss[i].e]; const CUdeviceptr dst = K.od_arena + (CUdeviceptr)((size_t)miss[i].slot * sb);
         const size_t na = q4_blob_bytes(*A), nb = q4_blob_bytes(*B); K.od_up_bytes += (double)(na + nb);
-        if (!G.check(a.cuMemcpyHtoDAsync(dst, K.od_stage + i * sb, na, G.s_comp), "expert upload") || !G.check(a.cuMemcpyHtoDAsync(dst + K.od_s13, K.od_stage + i * sb + K.od_s13, nb, G.s_comp), "expert upload")
-            || !G.check(a.cuMemcpyHtoDAsync(D.k13 + (CUdeviceptr)((size_t)miss[i].e * sizeof(FKVHost)), &K.od_tstage[2 * i], sizeof(FKVHost), G.s_comp), "expert template")
-            || !G.check(a.cuMemcpyHtoDAsync(D.k2 + (CUdeviceptr)((size_t)miss[i].e * sizeof(FKVHost)), &K.od_tstage[2 * i + 1], sizeof(FKVHost), G.s_comp), "expert template")) { set_err(G.err); return false; }
+        if (!G.check(a.cuMemcpyHtoDAsync(dst, K.od_stage + i * sb, na, FM_SCOMP(G)), "expert upload") || !G.check(a.cuMemcpyHtoDAsync(dst + K.od_s13, K.od_stage + i * sb + K.od_s13, nb, FM_SCOMP(G)), "expert upload")
+            || !G.check(a.cuMemcpyHtoDAsync(D.k13 + (CUdeviceptr)((size_t)miss[i].e * sizeof(FKVHost)), &K.od_tstage[2 * i], sizeof(FKVHost), FM_SCOMP(G)), "expert template")
+            || !G.check(a.cuMemcpyHtoDAsync(D.k2 + (CUdeviceptr)((size_t)miss[i].e * sizeof(FKVHost)), &K.od_tstage[2 * i + 1], sizeof(FKVHost), FM_SCOMP(G)), "expert template")) { set_err(G.err); return false; }
     }
     K.od_t_enq += now_s() - tb1;
     return true;
@@ -3200,7 +3201,7 @@ static bool q4_gstate_zero(Q4Model& m, Q4State& S) {                // recurrent
     g.pend = 0; g.last_T = 0; g.mtp_row = 0; g.df_done = g.df_from = 0; g.df_stale = 0;
     return ok;
 }
-static void q4_gstate_reset(Q4Model& m, Q4State& S) { if (S.g && m.gpu) { m.gpu->api.cuStreamSynchronize(m.gpu->s_comp); q4_gstate_zero(m, S); } }
+static void q4_gstate_reset(Q4Model& m, Q4State& S) { if (S.g && m.gpu) { m.gpu->api.cuStreamSynchronize(FM_SCOMP(*m.gpu)); q4_gstate_zero(m, S); } }
 
 // ---- products with device inputs / outputs: one launch per kind of fixed-width view for the jobs of a stage (T <= 8 tokens);
 // the segment reduction is left to the consumer (red[j]: partials of job j, or its reduced rows when it has one segment)
@@ -3242,9 +3243,9 @@ static bool q4_lin(Q4Model& m, const char* lab, const QJ* jobs, int nj, int T, Q
         }
         void* args[] = { &L };
         if (skip) continue;
-        if (!f || !G.check(G.launch(f, blocks, 1, 1, bdim, 1, 1, 0, G.s_comp, args), lab)) { set_err(f ? G.err : std::string("q4_lin: kernel missing")); return false; }
+        if (!f || !G.check(G.launch(f, blocks, 1, 1, bdim, 1, 1, 0, FM_SCOMP(G), args), lab)) { set_err(f ? G.err : std::string("q4_lin: kernel missing")); return false; }
         G.n_launch++; nl++;
-        if (q4_dup_on(K)) { G.api.cuStreamSynchronize(G.s_comp); const double t0 = now_s(); G.launch(f, blocks, 1, 1, bdim, 1, 1, 0, G.s_comp, args); G.api.cuStreamSynchronize(G.s_comp); dup_s += now_s() - t0; }
+        if (q4_dup_on(K)) { G.api.cuStreamSynchronize(FM_SCOMP(G)); const double t0 = now_s(); G.launch(f, blocks, 1, 1, bdim, 1, 1, 0, FM_SCOMP(G), args); G.api.cuStreamSynchronize(FM_SCOMP(G)); dup_s += now_s() - t0; }
     }
     if (q4_dup_on(K) && nl) { const std::string l2 = std::string(K.tag) + lab + "~2"; K.prof_ms[l2] += 1e3 * dup_s; K.prof_n[l2] += nl; }
     return true;
@@ -3311,7 +3312,7 @@ static bool q4_moe_a(Q4Model& m, Q4GState& g, const Q4Layer& Ly, const Q4GLayer&
     if (!q4_dense_g(m, "q4_dense_route", D.router, c.n_exp, H, MIXED, H, T, g.RLG, c.n_exp)) return false;
     RoutePH4 r{ g.RLG, MIXED, H, H, c.n_exp, KK, g.SEL, g.WT, g.ORD, D.cnt, D.shared_gate, g.SGV, rs[0], rs[1], g.SA, SI, K.route_p, K.route_kmin };
     if (!q4_launch(m, "q4_route", K.f_route, T, 1, 512, &r)) return false;
-    if (D.n_od && !G.check(G.api.cuMemcpyDtoHAsync(K.od_sel, g.SEL, (size_t)T * KK * 4, G.s_comp), "routing download")) { set_err(G.err); return false; }
+    if (D.n_od && !G.check(G.api.cuMemcpyDtoHAsync(K.od_sel, g.SEL, (size_t)T * KK * 4, FM_SCOMP(G)), "routing download")) { set_err(G.err); return false; }
     return true;
 }
 // part b: the routed experts (fixed-width pairs by q4_fwm, FV2 pairs by q4_fkm: both write the same Y / P of the pair), the
@@ -3344,7 +3345,7 @@ static bool q4_moe_b(Q4Model& m, Q4GState& g, const Q4Layer& Ly, const Q4GLayer&
     if (!q4_lin(m, "lin_shared_down", &jd, 1, T, &rsd)) return false;
     EactPH ea{ p1, g.EACT, I };
     { Q4PScope ps(G, K, "q4_eact"); void* args[] = { &ea };
-      if (!G.check(G.launch(K.f_eact, (unsigned)((I + 255) / 256), (unsigned)np, 1, 256, 1, 1, 0, G.s_comp, args), "q4_eact")) { set_err(G.err); return false; } G.n_launch++; }
+      if (!G.check(G.launch(K.f_eact, (unsigned)((I + 255) / 256), (unsigned)np, 1, 256, 1, 1, 0, FM_SCOMP(G), args), "q4_eact")) { set_err(G.err); return false; } G.n_launch++; }
     Q4MkH p2{ D.t2, g.SEL, np, KK, g.EACT, I, 1, g.YE2, H, nu2, P2, D.seg2 * H, kinds, D.seg2, grp ? 1 : 0 };
     const unsigned gg2 = (unsigned)std::min<uint64_t>(((uint64_t)np * nu2 + w - 1) / w, gmax);
     Q4MkGH ga2{ p2, g.GRP };
@@ -3380,7 +3381,7 @@ static bool q4_qsa_core(Q4Model& m, Q4GState& g, const Q4GLayer& D, int slot, in
     p.Qr = qr ? qr : g.QR; p.Iqn = g.IQN; p.kc = g.kc[slot]; p.vc = g.vc[slot]; p.ik = g.ik[slot]; p.kg = g.kg[slot]; p.pos = aux;
     p.T = T; p.nh = nh; p.nkv = nkv; p.hd = hd; p.rd = c.rot_dim; p.ih = c.idx_heads; p.ihd = ihd; p.G = c.idx_group; p.t_out = t_out; p.eps = c.eps;
     { Q4PScope ps(G, K, "q4_qprep"); void* args[] = { &p };
-      if (!G.check(G.launch(K.f_qprep, (unsigned)T, (unsigned)(nh + nkv + c.idx_heads + 1), 1, 32, 1, 1, 0, G.s_comp, args), "q4_qprep")) { set_err(G.err); return false; } G.n_launch++; }
+      if (!G.check(G.launch(K.f_qprep, (unsigned)T, (unsigned)(nh + nkv + c.idx_heads + 1), 1, 32, 1, 1, 0, FM_SCOMP(G), args), "q4_qprep")) { set_err(G.err); return false; } G.n_launch++; }
     if (To <= 0) return true;
     const int ldvis = c.idx_budget + c.idx_group;
     if (beyond) {
@@ -3471,18 +3472,18 @@ static bool q4_topk_ok(const Q4Model& m, int K) { return K >= 1 && K <= Q4_TOPK_
 static bool q4_topk_g(Q4Model& m, Q4GState& g, int n, int Kk) {
     GpuBackend& G = *m.gpu; Q4Gpu& K = *m.qg; Q4PScope ps(G, K, "q4_topk"); const int V = m.c.vocab, nb = 8192 / Q4_TOPK_MAX;      // 128 chunks
     TopkPH a{ g.LOGITS, V, V, Kk, nb, g.TCV, g.TCI, g.TKV, g.TKI }; void* args[] = { &a };
-    if (!G.check(G.launch(K.f_topk[0], (unsigned)n, nb, 1, 256, 1, 1, 0, G.s_comp, args), "q4_topk_a") || !G.check(G.launch(K.f_topk[1], (unsigned)n, 1, 1, 1024, 1, 1, 0, G.s_comp, args), "q4_topk_b")
-        || !G.check(G.api.cuMemcpyDtoHAsync(g.tkv_h, g.TKV, (size_t)n * Kk * 4, G.s_comp), "top-k download") || !G.check(G.api.cuMemcpyDtoHAsync(g.tki_h, g.TKI, (size_t)n * Kk * 4, G.s_comp), "top-k download")) { set_err(G.err); return false; }
+    if (!G.check(G.launch(K.f_topk[0], (unsigned)n, nb, 1, 256, 1, 1, 0, FM_SCOMP(G), args), "q4_topk_a") || !G.check(G.launch(K.f_topk[1], (unsigned)n, 1, 1, 1024, 1, 1, 0, FM_SCOMP(G), args), "q4_topk_b")
+        || !G.check(G.api.cuMemcpyDtoHAsync(g.tkv_h, g.TKV, (size_t)n * Kk * 4, FM_SCOMP(G)), "top-k download") || !G.check(G.api.cuMemcpyDtoHAsync(g.tki_h, g.TKI, (size_t)n * Kk * 4, FM_SCOMP(G)), "top-k download")) { set_err(G.err); return false; }
     G.n_launch += 2; return true;
 }
 // argmax of n rows of LOGITS -> out [n] (int); pmax (may be 0): the probability of each maximum (float)
 static bool q4_amax_g(Q4Model& m, Q4GState& g, int n, CUdeviceptr out, CUdeviceptr pmax) {
     GpuBackend& G = *m.gpu; Q4Gpu& K = *m.qg; Q4PScope ps(G, K, "q4_argmax"); const int V = m.c.vocab, nb = 128;
     AmaxPH a{ g.LOGITS, V, V, g.AMV, g.AMI, out, (pmax ? g.AMX : 0), pmax }; int nbv = nb; void* a1[] = { &a }; void* a2[] = { &a, &nbv };
-    if (!G.check(G.launch(K.f_amax[0], (unsigned)n, nb, 1, 256, 1, 1, 0, G.s_comp, a1), "q4_amax_a") || !G.check(G.launch(K.f_amax[1], (unsigned)n, 1, 1, 128, 1, 1, 0, G.s_comp, a2), "q4_amax_b")) { set_err(G.err); return false; }
+    if (!G.check(G.launch(K.f_amax[0], (unsigned)n, nb, 1, 256, 1, 1, 0, FM_SCOMP(G), a1), "q4_amax_a") || !G.check(G.launch(K.f_amax[1], (unsigned)n, 1, 1, 128, 1, 1, 0, FM_SCOMP(G), a2), "q4_amax_b")) { set_err(G.err); return false; }
     G.n_launch += 2;
     if (!pmax) return true;
-    if (!G.check(G.launch(K.f_amax[2], (unsigned)n, nb, 1, 256, 1, 1, 0, G.s_comp, a1), "q4_amax_c") || !G.check(G.launch(K.f_amax[3], (unsigned)n, 1, 1, 128, 1, 1, 0, G.s_comp, a2), "q4_amax_d")) { set_err(G.err); return false; }
+    if (!G.check(G.launch(K.f_amax[2], (unsigned)n, nb, 1, 256, 1, 1, 0, FM_SCOMP(G), a1), "q4_amax_c") || !G.check(G.launch(K.f_amax[3], (unsigned)n, 1, 1, 128, 1, 1, 0, FM_SCOMP(G), a2), "q4_amax_d")) { set_err(G.err); return false; }
     G.n_launch += 2; return true;
 }
 // lm_head of n rows of mixer outputs -> LOGITS rows [0, n) (reduced: the head of a small model is segmented)
@@ -3532,7 +3533,7 @@ static bool q4_gseg_a(Q4Model& m, Q4State& S, int sg, int T, bool spec, int nlog
         if (topk > 0) { if (!q4_topk_g(m, g, nlog, topk)) return false; }
         else {
             if (!q4_amax_g(m, g, nlog, g.ARG, 0)) return false;
-            if (!G.check(a.cuMemcpyDtoHAsync(g.out_h, g.ARG, (size_t)nlog * 4, G.s_comp), "ids download")) { set_err(G.err); return false; }
+            if (!G.check(a.cuMemcpyDtoHAsync(g.out_h, g.ARG, (size_t)nlog * 4, FM_SCOMP(G)), "ids download")) { set_err(G.err); return false; }
         }
     }
     return true;
@@ -3541,8 +3542,8 @@ static bool q4_gpass(Q4Model& m, Q4State& S, int T, bool spec, int nlog, bool be
     GpuBackend& G = *m.gpu; CudaApi& a = G.api; Q4GState& g = *S.g; const fm_q4_config& c = m.c; const int HC = c.hc_count * c.hidden;
     Q4Inj prev;
     for (int sg = lo; sg <= hi; sg++) {
-        if (sg == 0 && (!G.check(a.cuMemcpyHtoDAsync(g.X, g.x_h, (size_t)T * HC * 4, G.s_comp), "streams upload")
-                        || !G.check(a.cuMemcpyHtoDAsync(g.AUX, g.aux_h, 16 + (size_t)T * g.auxrec * 4, G.s_comp), "pass inputs upload"))) { set_err(G.err); return false; }
+        if (sg == 0 && (!G.check(a.cuMemcpyHtoDAsync(g.X, g.x_h, (size_t)T * HC * 4, FM_SCOMP(G)), "streams upload")
+                        || !G.check(a.cuMemcpyHtoDAsync(g.AUX, g.aux_h, 16 + (size_t)T * g.auxrec * 4, FM_SCOMP(G)), "pass inputs upload"))) { set_err(G.err); return false; }
         if (sg >= 1 && !q4_gseg_b(m, S, sg, T, prev)) return false;
         if (!q4_gseg_a(m, S, sg, T, spec, nlog, beyond, topk, prev)) return false;
     }
@@ -3556,18 +3557,18 @@ template <class F> static bool q4_graph_run(Q4Model& m, Q4GState& g, uint64_t ke
     if (!e.ex || e.epoch != G.graph_epoch) {
         if (e.ex) { a.cuGraphExecDestroy(e.ex); e.ex = nullptr; }
         CUgraph gr = nullptr; const uint64_t ep = G.graph_epoch;
-        G.capturing = true;
-        const bool began = a.cuStreamBeginCapture(G.s_comp, 2 /* relaxed */) == 0;
+        fm_tl_capturing = true;
+        const bool began = a.cuStreamBeginCapture(FM_SCOMP(G), 2 /* relaxed */) == 0;
         const bool ok = began && enq();
-        const CUresult er = began ? a.cuStreamEndCapture(G.s_comp, &gr) : (CUresult)-1;
-        G.capturing = false;
+        const CUresult er = began ? a.cuStreamEndCapture(FM_SCOMP(G), &gr) : (CUresult)-1;
+        fm_tl_capturing = false;
         if (ok && er == 0 && gr && ep == G.graph_epoch && a.cuGraphInstantiateWithFlags(&e.ex, gr, 0) == 0) { e.epoch = ep; G.n_graph_capture++; }
         if (gr) a.cuGraphDestroy(gr);
         if (!began) return enq();                         // capture not available: direct launches
         if (!ok) return false;
         if (!e.ex) return enq();                          // could not instantiate: direct launches (nothing was executed during the capture)
     }
-    if (!G.check(a.cuGraphLaunch(e.ex, G.s_comp), "graph launch")) { set_err(G.err); return false; }
+    if (!G.check(a.cuGraphLaunch(e.ex, FM_SCOMP(G)), "graph launch")) { set_err(G.err); return false; }
     G.n_graph_launch++; return true;
 }
 // rope record of one cache entry: [cos | sin] of its rope position, then [cos | sin] of the first position of the group it completes
@@ -3612,7 +3613,7 @@ static bool q4_gsnap(Q4Model& m, Q4State& S, bool save) {
         for (int k = 0; k < m.n_gdn; k++) if (!q4_galloc(G, g.allocs, g.sn_conv[k], nconv, &g.dev_bytes) || !q4_galloc(G, g.allocs, g.sn_ssm[k], nssm, &g.dev_bytes)) { g.sn_conv.clear(); g.sn_ssm.clear(); return false; }
         if (!q4_galloc(G, g.allocs, g.sn_pconv, npc, &g.dev_bytes)) { g.sn_conv.clear(); g.sn_ssm.clear(); return false; }
     }
-    bool ok = G.check(a.cuStreamSynchronize(G.s_comp), "synchronize");
+    bool ok = G.check(a.cuStreamSynchronize(FM_SCOMP(G)), "synchronize");
     for (int k = 0; k < m.n_gdn && ok; k++)
         ok = G.check(a.cuMemcpyDtoD(save ? g.sn_conv[k] : g.conv[k], save ? g.conv[k] : g.sn_conv[k], nconv), "snapshot") && G.check(a.cuMemcpyDtoD(save ? g.sn_ssm[k] : g.ssm[k], save ? g.ssm[k] : g.sn_ssm[k], nssm), "snapshot");
     ok = ok && G.check(a.cuMemcpyDtoD(save ? g.sn_pconv : g.pconv, save ? g.pconv : g.sn_pconv, npc), "snapshot");
@@ -3627,7 +3628,7 @@ static bool q4_gfork(Q4Model& m, Q4State& A, Q4State& B, int n) {
     if (!B.g && !q4_gstate_alloc(m, B)) return false;
     B.g->df_stale = 1;
     Q4GState& ga = *A.g; Q4GState& gb = *B.g; const size_t KVD = (size_t)c.n_kv * c.head_dim, ihd = (size_t)c.idx_hd, ng = (size_t)n / c.idx_group + 1;
-    bool ok = G.check(a.cuStreamSynchronize(G.s_comp), "synchronize");
+    bool ok = G.check(a.cuStreamSynchronize(FM_SCOMP(G)), "synchronize");
     for (size_t k = 0; k < ga.kc.size() && k < gb.kc.size() && ok && n > 0; k++)
         ok = G.check(a.cuMemcpyDtoD(gb.kc[k], ga.kc[k], (size_t)n * KVD * 2), "fork") && G.check(a.cuMemcpyDtoD(gb.vc[k], ga.vc[k], (size_t)n * KVD * 2), "fork")
           && G.check(a.cuMemcpyDtoD(gb.ik[k], ga.ik[k], (size_t)n * ihd * 2), "fork")
@@ -3641,7 +3642,7 @@ static bool q4_gckpt(Q4Model& m, Q4State& S, bool save, unsigned char* buf, size
     Q4GState& g = *S.g; GpuBackend& G = *m.gpu; CudaApi& a = G.api;
     if (g.pend) { set_err("checkpoint: a verification pass is pending"); return false; }
     if (!save) g.df_stale = 1;
-    bool ok = G.check(a.cuStreamSynchronize(G.s_comp), "synchronize"); unsigned char* w = buf;
+    bool ok = G.check(a.cuStreamSynchronize(FM_SCOMP(G)), "synchronize"); unsigned char* w = buf;
     for (int k = 0; k < m.n_gdn && ok; k++) {
         ok = save ? G.check(a.cuMemcpyDtoH(w, g.conv[k], nconv), "checkpoint") : G.check(a.cuMemcpyHtoD(g.conv[k], w, nconv), "checkpoint"); w += nconv;
         ok = ok && (save ? G.check(a.cuMemcpyDtoH(w, g.ssm[k], nssm), "checkpoint") : G.check(a.cuMemcpyHtoD(g.ssm[k], w, nssm), "checkpoint")); w += nssm;
@@ -3664,7 +3665,7 @@ static bool q4_gpark(Q4Model& m, Q4State& S, bool save, unsigned char* buf, int 
     if (!save) g.df_stale = 1;
     const size_t KVD = (size_t)c.n_kv * c.head_dim, ihd = (size_t)c.idx_hd, ng = (size_t)n / c.idx_group + 1;
     const size_t bkv = (size_t)n * KVD * 2, bik = (size_t)n * ihd * 2, bkg = ng * ihd * 4;
-    bool ok = G.check(a.cuStreamSynchronize(G.s_comp), "synchronize"); unsigned char* w = buf;
+    bool ok = G.check(a.cuStreamSynchronize(FM_SCOMP(G)), "synchronize"); unsigned char* w = buf;
     auto cp = [&](CUdeviceptr d, unsigned char* h, size_t bytes) { return save ? G.check(a.cuMemcpyDtoH(h, d, bytes), "park") : G.check(a.cuMemcpyHtoD(d, h, bytes), "park"); };
     for (size_t k = 0; k < g.kc.size() && ok && n > 0; k++) {
         ok = cp(g.kc[k], w, bkv) && cp(g.vc[k], w + bkv, bkv) && cp(g.ik[k], w + 2 * bkv, bik) && cp(g.kg[k], w + 2 * bkv + bik, bkg);
@@ -3709,13 +3710,13 @@ static int q4_gchunk(Q4Model& m, Q4State& S, const int32_t* tok, int T, const fl
             if (!q4_graph_run(m, g, key | ((uint64_t)(sg + 1) << 20), [&] { return q4_gpass(m, S, T, spec, nlog, beyond, sg, sg, topk); })) return -1;
             if (sg == c.n_layers || !m.qg->L[sg].n_od) continue;
             G.n_sync++; const double tw0 = now_s();
-            if (!G.check(G.api.cuStreamSynchronize(G.s_comp), "synchronize")) { set_err(G.err); return -1; }
+            if (!G.check(G.api.cuStreamSynchronize(FM_SCOMP(G)), "synchronize")) { set_err(G.err); return -1; }
             m.qg->od_t_wait += now_s() - tw0;
             if (!q4_od_load(m, sg, m.L[sg], m.qg->L[sg], T * c.top_k)) return -1;
         }
-    if (logits && nlog > 0 && !G.check(G.api.cuMemcpyDtoHAsync(logits, g.LOGITS, (size_t)nlog * c.vocab * 4, G.s_comp), "logits download")) { set_err(G.err); return -1; }
+    if (logits && nlog > 0 && !G.check(G.api.cuMemcpyDtoHAsync(logits, g.LOGITS, (size_t)nlog * c.vocab * 4, FM_SCOMP(G)), "logits download")) { set_err(G.err); return -1; }
     G.n_sync++; const double tp2 = now_s(); tm[2] += tp2 - tp1;
-    if (!G.check(G.api.cuStreamSynchronize(G.s_comp), "synchronize")) { set_err(G.err); return -1; }
+    if (!G.check(G.api.cuStreamSynchronize(FM_SCOMP(G)), "synchronize")) { set_err(G.err); return -1; }
     tm[3] += now_s() - tp2; tm[8] += 1;
     if (!q4_fk_ok(m)) return -1;
     if (arg && nlog > 0 && !topk) memcpy(arg, g.out_h, sizeof(int32_t) * nlog);
@@ -3780,7 +3781,7 @@ static bool q4_gmoe_blk(Q4Model& m, Q4State& S, int li, int B, std::vector<Q4Inj
     }
     EactPH ea{ a1.p, g.bEACT, I };
     { Q4PScope ps(G, K, "q4_eact"); void* args[] = { &ea };
-      if (!G.check(G.launch(K.f_eact, (unsigned)((I + 255) / 256), (unsigned)np, 1, 256, 1, 1, 0, G.s_comp, args), "q4_eact")) { set_err(G.err); return false; } G.n_launch++; }
+      if (!G.check(G.launch(K.f_eact, (unsigned)((I + 255) / 256), (unsigned)np, 1, 256, 1, 1, 0, FM_SCOMP(G), args), "q4_eact")) { set_err(G.err); return false; } G.n_launch++; }
     Q4MkGH a2{ Q4MkH{ D.t2, g.bSEL, np, KK, g.bEACT, I, 1, g.bYE2, H, nu2, P2, D.seg2 * H, kinds, D.seg2, 1 }, g.bGRP };
     const unsigned g2 = (unsigned)std::min<uint64_t>(((uint64_t)np * nu2 + w - 1) / w, gmax);
     if (D.n_fx && (!q4_launch(m, "q4_fwg_down", f_fw, g2, 1, 32 * w, &a2) || !q4_launch(m, "q4_fwm_down", K.f_fwm, g2, 1, 32 * w, &a2.p))) return false;
@@ -4022,8 +4023,8 @@ static int q4_gblock(Q4Model& m, Q4State& S, const int32_t* tok, int N) {
     const double tp1 = now_s(); tm[0] += tp1 - tp0;
     const Q4BlkPtr own = q4_blk_get(g); std::vector<Q4Inj> prev(B);
     const bool ok = q4_graph_run(m, g, key, [&] {
-        if (!G.check(a.cuMemcpyHtoDAsync(g.bX, g.bx_h, g.bs[0] * B, G.s_comp), "streams upload")
-            || !G.check(a.cuMemcpyHtoDAsync(g.bAUX, g.baux_h, g.bs[1] * B, G.s_comp), "pass inputs upload")) { set_err(G.err); return false; }
+        if (!G.check(a.cuMemcpyHtoDAsync(g.bX, g.bx_h, g.bs[0] * B, FM_SCOMP(G)), "streams upload")
+            || !G.check(a.cuMemcpyHtoDAsync(g.bAUX, g.baux_h, g.bs[1] * B, FM_SCOMP(G)), "pass inputs upload")) { set_err(G.err); return false; }
         for (auto& pv : prev) pv = Q4Inj{};
         for (int sg = 0; sg <= L; sg++) {
             if (sg >= 1) {
@@ -4040,7 +4041,7 @@ static int q4_gblock(Q4Model& m, Q4State& S, const int32_t* tok, int N) {
     q4_blk_set(g, own);
     if (!ok) return -1;
     G.n_sync++; const double tp2 = now_s(); tm[2] += tp2 - tp1;
-    if (!G.check(a.cuStreamSynchronize(G.s_comp), "synchronize")) { set_err(G.err); return -1; }
+    if (!G.check(a.cuStreamSynchronize(FM_SCOMP(G)), "synchronize")) { set_err(G.err); return -1; }
     tm[3] += now_s() - tp2; tm[8] += B;
     if (!q4_fk_ok(m)) return -1;
     g.last_T = 0;
@@ -4100,7 +4101,7 @@ static int q4_commit_gpu(Q4Model& m, Q4State& S, int n) {
                 }
                 return true; })) return -1;
         G.n_sync++;
-        if (!G.check(G.api.cuStreamSynchronize(G.s_comp), "synchronize")) { set_err(G.err); return -1; }
+        if (!G.check(G.api.cuStreamSynchronize(FM_SCOMP(G)), "synchronize")) { set_err(G.err); return -1; }
         g.last_T = n; K.tm[7] += now_s() - tc0; K.tm[10] += 1;
     }
     S.pos += n; q4_ctx_push(S, g.pend_tok.data(), n); g.pend = 0;
@@ -4109,7 +4110,7 @@ static int q4_commit_gpu(Q4Model& m, Q4State& S, int n) {
 static int q4_streams_gpu(Q4Model& m, Q4State& S, int r0, int n, float* out) {
     GpuBackend& G = *m.gpu; Q4GState& g = *S.g; const size_t HC = (size_t)m.c.hc_count * m.c.hidden;
     if (r0 < 0 || n < 0 || r0 + n > g.last_T) { set_err("streams: rows out of the last pass"); return -1; }
-    if (!G.check(G.api.cuStreamSynchronize(G.s_comp), "synchronize") || !G.check(G.api.cuMemcpyDtoH(out, g.X + (CUdeviceptr)((size_t)r0 * HC * 4), (size_t)n * HC * 4), "streams download")) { set_err(G.err); return -1; }
+    if (!G.check(G.api.cuStreamSynchronize(FM_SCOMP(G)), "synchronize") || !G.check(G.api.cuMemcpyDtoH(out, g.X + (CUdeviceptr)((size_t)r0 * HC * 4), (size_t)n * HC * 4), "streams download")) { set_err(G.err); return -1; }
     return n;
 }
 // position i of a batch of the MTP block on the device (inputs staged: ME row i, aux block i, streams in MSIN row i).
@@ -4121,7 +4122,7 @@ static bool q4_gmtp_pos(Q4Model& m, Q4State& S, int i, bool kv_only, bool beyond
     K.tag = "mtp:";
     MtpInPH in{ Si, Ei, K.mtp_nh, K.mtp_ne, g.HNM, g.EN, H, hc, c.eps };
     { Q4PScope ps(G, K, "q4_mtp_in"); void* args[] = { &in };
-      if (!G.check(G.launch(K.f_mtp_in, 1, (unsigned)(hc + 1), 1, 256, 1, 1, 0, G.s_comp, args), "q4_mtp_in")) { set_err(G.err); return false; } G.n_launch++; }
+      if (!G.check(G.launch(K.f_mtp_in, 1, (unsigned)(hc + 1), 1, 256, 1, 1, 0, FM_SCOMP(G), args), "q4_mtp_in")) { set_err(G.err); return false; } G.n_launch++; }
     QJ je{ m.mtp_fce, g.EN, H, g.YA, g.PA }, jh{ m.mtp_fch, g.HNM, H, g.YB, g.PB }; QRedH re, rh;
     if (!q4_lin(m, "lin_mtp_fc", &je, 1, 1, &re) || !q4_lin(m, "lin_mtp_fc", &jh, 1, hc, &rh)) return false;
     MtpAddPH ad{ rh, re, g.MX, H, hc, 1 };
@@ -4137,7 +4138,7 @@ static bool q4_gmtp_pos(Q4Model& m, Q4State& S, int i, bool kv_only, bool beyond
     if (!q4_head_g(m, g, g.MIXF, 1)) return false;
     if (topk > 0) return q4_topk_g(m, g, 1, topk);
     if (!q4_amax_g(m, g, 1, g.ARG, g.ARG + 4)) return false;
-    return G.check(a.cuMemcpyDtoHAsync(g.out_h, g.ARG, 8, G.s_comp), "ids download") || (set_err(G.err), false);
+    return G.check(a.cuMemcpyDtoHAsync(g.out_h, g.ARG, 8, FM_SCOMP(G)), "ids download") || (set_err(G.err), false);
 }
 // MTP drafter on the device: see q4_mtp_cpu. streams: host rows [n x hc * H], or null with n == 1 to chain on the block's own
 // output; src_row >= 0: the streams are rows src_row .. of the last main pass (already on the device). out_last: compute the
@@ -4163,25 +4164,25 @@ static int q4_mtp_gpu2(Q4Model& m, Q4State& S, const int32_t* next_tok, int n, c
         }
         // the hidden streams of the positions -> MSIN (outside the graph: the source changes from call to call)
         bool ok = true;
-        if (streams) ok = G.check(a.cuMemcpyHtoDAsync(g.MSIN, streams + (size_t)i0 * HC, (size_t)nb * HC * 4, G.s_comp), "MTP streams upload");
-        else if (src_row >= 0) ok = G.check(a.cuMemcpyDtoDAsync(g.MSIN, g.X + (CUdeviceptr)((size_t)(src_row + i0) * HC * 4), (size_t)nb * HC * 4, G.s_comp), "MTP streams copy");
-        else ok = G.check(a.cuMemcpyDtoDAsync(g.MSIN, g.MX, (size_t)HC * 4, G.s_comp), "MTP streams copy");
+        if (streams) ok = G.check(a.cuMemcpyHtoDAsync(g.MSIN, streams + (size_t)i0 * HC, (size_t)nb * HC * 4, FM_SCOMP(G)), "MTP streams upload");
+        else if (src_row >= 0) ok = G.check(a.cuMemcpyDtoDAsync(g.MSIN, g.X + (CUdeviceptr)((size_t)(src_row + i0) * HC * 4), (size_t)nb * HC * 4, FM_SCOMP(G)), "MTP streams copy");
+        else ok = G.check(a.cuMemcpyDtoDAsync(g.MSIN, g.MX, (size_t)HC * 4, FM_SCOMP(G)), "MTP streams copy");
         if (!ok) { set_err(G.err); return -1; }
         const bool beyond = e0 + nb - 1 >= c.idx_budget + c.idx_group - 1;
         const int cgb = q4_cg_bucket(g, (e0 + nb) / c.idx_group + 1);
         const uint64_t key = (1ull << 40) | (uint64_t)nb | ((uint64_t)(olast ? 1 : 0) << 8) | ((uint64_t)(beyond ? 1 : 0) << 9) | ((uint64_t)topk << 32) | ((uint64_t)cgb << 44);
         const double tq1 = now_s(); tm[4] += tq1 - tq0;
         if (!q4_graph_run(m, g, key, [&] {
-                if (!G.check(a.cuMemcpyHtoDAsync(g.ME, g.me_h, (size_t)nb * H * 4, G.s_comp), "MTP inputs upload")
-                    || !G.check(a.cuMemcpyHtoDAsync(g.MAUX, g.maux_h, (size_t)nb * ab, G.s_comp), "MTP inputs upload")) { set_err(G.err); return false; }
+                if (!G.check(a.cuMemcpyHtoDAsync(g.ME, g.me_h, (size_t)nb * H * 4, FM_SCOMP(G)), "MTP inputs upload")
+                    || !G.check(a.cuMemcpyHtoDAsync(g.MAUX, g.maux_h, (size_t)nb * ab, FM_SCOMP(G)), "MTP inputs upload")) { set_err(G.err); return false; }
                 for (int i = 0; i < nb; i++) if (!q4_gmtp_pos(m, S, i, !(olast && i == nb - 1), beyond, topk)) return false;
                 return true; })) return -1;
         if (olast) {
-            if (logits_last && !G.check(a.cuMemcpyDtoHAsync(logits_last, g.LOGITS, (size_t)c.vocab * 4, G.s_comp), "logits download")) { set_err(G.err); return -1; }
-            if (mixed_last && !G.check(a.cuMemcpyDtoHAsync(mixed_last, g.MIXF, (size_t)H * 4, G.s_comp), "mixed download")) { set_err(G.err); return -1; }
+            if (logits_last && !G.check(a.cuMemcpyDtoHAsync(logits_last, g.LOGITS, (size_t)c.vocab * 4, FM_SCOMP(G)), "logits download")) { set_err(G.err); return -1; }
+            if (mixed_last && !G.check(a.cuMemcpyDtoHAsync(mixed_last, g.MIXF, (size_t)H * 4, FM_SCOMP(G)), "mixed download")) { set_err(G.err); return -1; }
         }
         G.n_sync++; const double tq2 = now_s(); tm[5] += tq2 - tq1;
-        if (!G.check(a.cuStreamSynchronize(G.s_comp), "synchronize")) { set_err(G.err); return -1; }
+        if (!G.check(a.cuStreamSynchronize(FM_SCOMP(G)), "synchronize")) { set_err(G.err); return -1; }
         tm[6] += now_s() - tq2; tm[9] += 1;
         if (!q4_fk_ok(m)) return -1;
         S.mtp_n += nb;
@@ -4197,7 +4198,7 @@ static int q4_mtp_gpu(Q4Model& m, Q4State& S, const int32_t* next_tok, int n, co
 static void q4_gpu_counts(Q4Model& m) {
     if (!m.qg || !m.qg->ready || !m.gpu) return;
     GpuBackend& G = *m.gpu; std::vector<int32_t> v(m.c.n_exp);
-    G.api.cuStreamSynchronize(G.s_comp);
+    G.api.cuStreamSynchronize(FM_SCOMP(G));
     for (int i = 0; i < m.c.n_layers; i++) {
         if (G.api.cuMemcpyDtoH(v.data(), m.qg->L[i].cnt, (size_t)m.c.n_exp * 4) != 0) continue;
         for (int e = 0; e < m.c.n_exp; e++) m.L[i].cnt[e] += (uint64_t)v[e];
@@ -4262,6 +4263,22 @@ FM_API int fm_q4_expert_bytes(void* p, double* out, double* other) {
     if (other) other[0] = o;
     return rows;
 }
+// Binds the calling thread to a decoding state: the CUDA context is made current and the state's own stream takes the
+// thread's launches, so that several threads, each with its state, decode at once on the card with one copy of the weights
+// (agents in parallel). on = 0: the thread goes back to the shared stream. Every expert must be on the card (the caches of
+// tiers 3 and 5 are not shared between threads).
+FM_API int fm_q4_state_thread(void* p, void* s, int on) {
+    Q4Model& m = Q4(p); Q4State& S = *(Q4State*)s;
+    if (!q4_gpu_on(m)) { set_err("concurrent states: the model runs on the CPU"); return -1; }
+    GpuBackend& G = *m.gpu;
+    if (!G.check(G.api.cuCtxSetCurrent(G.ctx), "context")) { set_err(G.err); return -1; }
+    if (!on) { fm_tl_stream = nullptr; return 0; }
+    if (m.qg->xc || m.qg->od) { set_err("concurrent states need every expert on the card (experts in host memory or loaded on demand)"); return -1; }
+    if (!q4_gstate_ready(m, S)) return -1;
+    Q4GState& g = *S.g;
+    if (!g.stream && !G.check(G.api.cuStreamCreate(&g.stream, 1), "stream")) { set_err(G.err); return -1; }
+    fm_tl_stream = g.stream; return 0;
+}
 FM_API void fm_q4_gpu_enable(void* p, int on) { Q4Model& m = Q4(p); m.use_gpu = on != 0 && m.qg && m.qg->ready; }
 // out: weight bytes, small tensor bytes, F1X4 matrices, FX8 matrices, kernel launches, graph launches, graph captures, synchronisations
 FM_API int fm_q4_gpu_info(void* p, double* out, int n) {
@@ -4277,7 +4294,7 @@ FM_API int fm_q4_xc_stats(void* p, double* out, int n, int reset) {
     Q4Model& m = Q4(p); if (!m.qg || !m.gpu) return 0;
     Q4Gpu& K = *m.qg; GpuBackend& G = *m.gpu; unsigned long long c4[4] = { 0, 0, 0, 0 };
     if (K.xc) {
-        if (!G.check(G.api.cuStreamSynchronize(G.s_comp), "synchronize") || !G.check(G.api.cuMemcpyDtoH(c4, K.xc_cnt, 32), "cache counters")) { set_err(G.err); return -1; }
+        if (!G.check(G.api.cuStreamSynchronize(FM_SCOMP(G)), "synchronize") || !G.check(G.api.cuMemcpyDtoH(c4, K.xc_cnt, 32), "cache counters")) { set_err(G.err); return -1; }
         if (reset && !G.check(G.api.cuMemsetD32(K.xc_cnt, 0, 8), "zero")) { set_err(G.err); return -1; }
     }
     const double v[8] = { (double)K.xc_n, (double)K.xc_sb, (double)K.n_t5, K.xc_host_bytes, (double)c4[0], (double)c4[1], (double)c4[2], (double)c4[3] };
@@ -4292,19 +4309,19 @@ FM_API double fm_q4_gpu_nop(void* p, int n, int blocks, int graph, int reps) {
     Q4Model& m = Q4(p); if (!m.qg || !m.gpu) return -1;
     GpuBackend& G = *m.gpu; CudaApi& a = G.api; Q4Gpu& K = *m.qg;
     HcsPH hp{}; hp.R = 0; hp.hc = 1; void* args[] = { &hp };
-    auto enq = [&] { for (int i = 0; i < n; i++) if (!G.check(G.launch(K.f_hcs, (unsigned)blocks, 1, 1, 256, 1, 1, 0, G.s_comp, args), "nop")) return false; return true; };
-    a.cuStreamSynchronize(G.s_comp);
+    auto enq = [&] { for (int i = 0; i < n; i++) if (!G.check(G.launch(K.f_hcs, (unsigned)blocks, 1, 1, 256, 1, 1, 0, FM_SCOMP(G), args), "nop")) return false; return true; };
+    a.cuStreamSynchronize(FM_SCOMP(G));
     CUgraphExec ex = nullptr;
     if (graph) {
         CUgraph gr = nullptr;
-        if (a.cuStreamBeginCapture(G.s_comp, 2) != 0) return -2;
-        const bool ok = enq(); a.cuStreamEndCapture(G.s_comp, &gr);
+        if (a.cuStreamBeginCapture(FM_SCOMP(G), 2) != 0) return -2;
+        const bool ok = enq(); a.cuStreamEndCapture(FM_SCOMP(G), &gr);
         if (!ok || !gr || a.cuGraphInstantiateWithFlags(&ex, gr, 0) != 0) { if (gr) a.cuGraphDestroy(gr); return -3; }
         a.cuGraphDestroy(gr);
     }
-    for (int w = 0; w < 2; w++) { if (graph) a.cuGraphLaunch(ex, G.s_comp); else enq(); a.cuStreamSynchronize(G.s_comp); }
+    for (int w = 0; w < 2; w++) { if (graph) a.cuGraphLaunch(ex, FM_SCOMP(G)); else enq(); a.cuStreamSynchronize(FM_SCOMP(G)); }
     const double t0 = now_s();
-    for (int r = 0; r < reps; r++) { if (graph) a.cuGraphLaunch(ex, G.s_comp); else enq(); a.cuStreamSynchronize(G.s_comp); }
+    for (int r = 0; r < reps; r++) { if (graph) a.cuGraphLaunch(ex, FM_SCOMP(G)); else enq(); a.cuStreamSynchronize(FM_SCOMP(G)); }
     const double dt = now_s() - t0;
     if (ex) a.cuGraphExecDestroy(ex);
     return 1e6 * dt / ((double)reps * n);
@@ -4317,7 +4334,7 @@ FM_API int fm_q4_gpu_option(void* p, const char* name, int value, int compile, i
     if (unset) g_q4_opt.erase(name); else g_q4_opt[name] = value;
     if (!m.qg || !m.qg->ready || !m.gpu) return 0;
     GpuBackend& G = *m.gpu;
-    if (!G.check(G.api.cuStreamSynchronize(G.s_comp), "synchronize")) { set_err(G.err); return -1; }
+    if (!G.check(G.api.cuStreamSynchronize(FM_SCOMP(G)), "synchronize")) { set_err(G.err); return -1; }
     const bool pr = m.qg->prof;
     if (compile) { if (!q4_gpu_compile(m)) return -1; }
     else q4_read_switches(m);
