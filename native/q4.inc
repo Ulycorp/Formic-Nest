@@ -798,9 +798,10 @@ FM_API void fm_q4_state_read_block(void* p, void* s, int rows) { (void)p; ((Q4St
 // indexer keys, group keys, 3D positions): with a checkpoint taken at position n (fm_q4_state_load on the destination), a
 // second conversation starts from the first n tokens of the first one without reading them, and the first one is untouched.
 static bool q4_gfork(Q4Model& m, Q4State& A, Q4State& B, int n);
-static int q4_read_block(const Q4Model& m); static int q4_read_block_of(const Q4Model& m, const Q4State& S); static int q4_gblock(Q4Model& m, Q4State& S, const int32_t* tok, int N); static void q4_gblock_rows(Q4State& S, int ch, bool on);
+static int q4_read_block(const Q4Model& m); static int q4_read_block_of(const Q4Model& m, const Q4State& S); static int q4_gblock(Q4Model& m, Q4State& S, const int32_t* tok, int N, const int32_t* nxt); static void q4_gblock_rows(Q4State& S, int ch, bool on);
+static bool q4_gblk_mtp_take(Q4State& S);
 static bool q4_gblock_fits(const Q4Model& m, const Q4State& S, int pos, int N); static int q4_read_layers(const Q4Model& m);
-static int q4_gsuper(Q4Model& m, Q4State& S, const int32_t* tok, const std::vector<int>& Ns); static void q4_gsuper_rows(Q4State& S, int ch, bool on);
+static int q4_gsuper(Q4Model& m, Q4State& S, const int32_t* tok, const std::vector<int>& Ns, const int32_t* nxt); static void q4_gsuper_rows(Q4State& S, int ch, bool on);
 FM_API int fm_q4_state_fork(void* p, void* src, void* dst, int n) {
     Q4Model& m = Q4(p); Q4State& A = *(Q4State*)src; Q4State& B = *(Q4State*)dst; const fm_q4_config& c = m.c;
     if (&A == &B || n < 0 || n > A.max_ctx || n > B.max_ctx) { set_err("fork: bad range"); return -1; }
@@ -1287,12 +1288,15 @@ FM_API int fm_q4_feed(void* p, void* s, const int32_t* tokens, int n, int next_t
                 if (!Nb || rows + Nb > glim) break;
                 Ns.push_back(Nb); rows += Nb; u += Nb;
             }
-            const int r = Ns.size() >= 2 ? q4_gsuper(m, S, tokens + t0, Ns) : 1;
+            std::vector<int32_t> nxg(rows); for (int i = 0; i < rows; i++) nxg[i] = t0 + i + 1 < n ? tokens[t0 + i + 1] : next_tok;
+            const int r = Ns.size() >= 2 ? q4_gsuper(m, S, tokens + t0, Ns, m.mtp_on ? nxg.data() : nullptr) : 1;
             if (r < 0) return -1;
             if (r == 0) {
+                const bool mdone = q4_gblk_mtp_take(S);
                 for (int ch = 0; ch < rows / Q4_TG; ch++) {
                     const int b0 = t0 + ch * Q4_TG;
                     S.pos += Q4_TG; q4_ctx_push(S, tokens + b0, Q4_TG);
+                    if (mdone) { S.mtp_n += Q4_TG; continue; }
                     for (int i = 0; i < Q4_TG; i++) nx[i] = b0 + i + 1 < n ? tokens[b0 + i + 1] : next_tok;
                     q4_gsuper_rows(S, ch, true);
                     const int rm = m.mtp_on ? q4_mtp_feed(m, S, nx.data(), Q4_TG, 0, nullptr) : 0;
@@ -1305,17 +1309,21 @@ FM_API int fm_q4_feed(void* p, void* s, const int32_t* tokens, int n, int next_t
             }
         }
         // a block that crosses a threshold of the indexer cannot be read at once: a smaller block (64 rows, then 16), then a pass
+        std::vector<int32_t> nxb;
         while (N) {
-            const int r = q4_gblock(m, S, tokens + t0, N);
+            nxb.resize(N); for (int i = 0; i < N; i++) nxb[i] = t0 + i + 1 < n ? tokens[t0 + i + 1] : next_tok;
+            const int r = q4_gblock(m, S, tokens + t0, N, m.mtp_on ? nxb.data() : nullptr);
             if (r < 0) return -1;
             if (r == 0) break;
             N = N > 64 ? 64 : N > 16 ? 16 : 0;
         }
         if (N) {
             {
+                const bool mdone = q4_gblk_mtp_take(S);
                 for (int ch = 0; ch < N / Q4_TG; ch++) {
                     const int b0 = t0 + ch * Q4_TG;
                     S.pos += Q4_TG; q4_ctx_push(S, tokens + b0, Q4_TG);
+                    if (mdone) { S.mtp_n += Q4_TG; continue; }
                     for (int i = 0; i < Q4_TG; i++) nx[i] = b0 + i + 1 < n ? tokens[b0 + i + 1] : next_tok;
                     q4_gblock_rows(S, ch, true);
                     const int rm = m.mtp_on ? q4_mtp_feed(m, S, nx.data(), Q4_TG, 0, nullptr) : 0;

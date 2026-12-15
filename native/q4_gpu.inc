@@ -2544,6 +2544,9 @@ struct Q4GState {
     bool wdec_frozen = false;                           // reading layer by layer: the area holds the matrices of one layer, written before its blocks
     // reading layer by layer (q4_gsuper): the streams and the pass inputs of every row of the group, between two layers
     CUdeviceptr sX = 0, sAUX = 0; size_t s_rows = 0; bool s_fail = false;
+    // MTP entries of a block computed with it (q4_gmtp_blk): normalised streams / MX, normalised embeddings (stage rows), the
+    // embeddings of the next tokens and the MTP pass inputs of the block (and their pinned staging); blk_mtp: the last block did them
+    CUdeviceptr wHNM = 0, wEN = 0, bME = 0, bMAUX = 0; float* bme_h = nullptr; uint8_t* bmaux_h = nullptr; bool mtp_blk_ok = false, blk_mtp = false;
     GpuBackend* G = nullptr; int max_ctx = 0, maxk = 0, nbmax = 0;
     int cg_cap = 0;                                    // complete groups the indexer score grid of the pass being enqueued covers (a power of two)
     std::vector<CUdeviceptr> sn_conv, sn_ssm; CUdeviceptr sn_pconv = 0;       // snapshot of the recurrent states (fm_q4_state_snapshot)
@@ -4104,6 +4107,18 @@ static bool q4_gblk_alloc(Q4Model& m, Q4State& S, int chunks) {
                     g.blas = h; g.wdec_cap = K.blas_mb << 20; g.xb_cap = xbe;
                 } else { g_q4blas.destroy(h); set_err(""); }
             }
+        } else if (okw && g.blas) {                         // a larger block: the bf16 inputs of its whole-block products
+            const size_t xbe = std::max<size_t>((size_t)K.read_sub, rall) * 8192;
+            if (xbe > g.xb_cap) { CUdeviceptr nx = 0; if (q4_galloc(G, g.allocs, nx, xbe * 2, &g.dev_bytes)) { g.xb = nx; g.xb_cap = xbe; } else set_err(""); }
+        }
+        g.mtp_blk_ok = false;
+        if (okw && m.mtp_on && g.blas) {
+            void* p0 = nullptr; void* p1 = nullptr;
+            if (q4_galloc(G, g.allocs, g.wHNM, rows * HC * 4, &g.dev_bytes) && q4_galloc(G, g.allocs, g.wEN, rows * H * 4, &g.dev_bytes)
+                && q4_galloc(G, g.allocs, g.bME, rall * H * 4, &g.dev_bytes) && q4_galloc(G, g.allocs, g.bMAUX, g.bs[1] * chunks, &g.dev_bytes)
+                && G.api.cuMemAllocHost(&p0, rall * H * 4) == 0 && (g.pinned.push_back(p0), G.api.cuMemAllocHost(&p1, g.bs[1] * chunks) == 0)) {
+                g.pinned.push_back(p1); g.bme_h = (float*)p0; g.bmaux_h = (uint8_t*)p1; g.mtp_blk_ok = true;
+            } else set_err("");
         }
     }
     const size_t npb = (size_t)np * chunks, I = (size_t)c.inter;
@@ -4249,7 +4264,9 @@ static bool q4_gblock_layer(Q4Model& m, Q4State& S, int sg, int ch0, int B, int 
 }
 // N rows (a multiple of Q4_TG, N <= blk_cap * Q4_TG), no logits. Returns 0, 1 when the block cannot be used here (the caller
 // reads these rows pass by pass: a threshold of the indexer is crossed inside the block), or -1 (fm_last_error).
-static int q4_gblock(Q4Model& m, Q4State& S, const int32_t* tok, int N) {
+static bool q4_gmtp_ready(const Q4Model& m, const Q4GState& g); static void q4_gmtp_stage(Q4Model& m, Q4State& S, int pos0, const int32_t* nxt, int N);
+static bool q4_gmtp_blk(Q4Model& m, Q4State& S, int B, int W);
+static int q4_gblock(Q4Model& m, Q4State& S, const int32_t* tok, int N, const int32_t* nxt) {
     GpuBackend& G = *m.gpu; CudaApi& a = G.api; const fm_q4_config& c = m.c; const int H = c.hidden, hc = c.hc_count, PE = c.ple_embed, TG = Q4_TG, L = c.n_layers, B = N / TG;
     if (N < 2 * TG || N % TG || N > Q4_BLK_MAX) return 1;
     if (S.pos + N > S.max_ctx) { set_err("context full: " + std::to_string(S.pos + N) + " positions for a state of " + std::to_string(S.max_ctx) + " (no silent truncation)"); return -1; }
@@ -4294,7 +4311,10 @@ static int q4_gblock(Q4Model& m, Q4State& S, const int32_t* tok, int N) {
         const int SUB = Kq.read_sub;
         while (W > 8 && (N % W || (N > SUB && SUB % W) || !has(W))) W /= 2;
     }
-    const uint64_t key = (3ull << 40) | (uint64_t)N | ((uint64_t)(beyond ? 1 : 0) << 17) | ((uint64_t)(grouped ? 1 : 0) << 18) | ((uint64_t)W << 20) | ((uint64_t)(m.qg->read_tc ? 1 : 0) << 28) | ((uint64_t)cgb << 44);
+    // the MTP entries of the block's rows with it (one graph), when its products can go to cuBLAS
+    const bool mtpb = nxt && W > 8 && q4_gmtp_ready(m, g) && S.mtp_n == S.pos && S.mtp_n + N <= S.max_ctx;
+    if (mtpb) q4_gmtp_stage(m, S, S.pos, nxt, N);
+    const uint64_t key = (3ull << 40) | (uint64_t)N | ((uint64_t)(beyond ? 1 : 0) << 17) | ((uint64_t)(grouped ? 1 : 0) << 18) | ((uint64_t)(mtpb ? 1 : 0) << 19) | ((uint64_t)W << 20) | ((uint64_t)(m.qg->read_tc ? 1 : 0) << 28) | ((uint64_t)cgb << 44);
     const double tp1 = now_s(); tm[0] += tp1 - tp0;
     const Q4BlkPtr own = q4_blk_get(g); std::vector<Q4Inj> prev(B);
     g.wdec_used = 0; g.wdec_map.clear(); q4_tl_blk = &g;           // cuBLAS products: every matrix written out again for this block
@@ -4314,9 +4334,15 @@ static int q4_gblock(Q4Model& m, Q4State& S, const int32_t* tok, int N) {
             }
             else for (int ch = 0; ch < B; ch++) { q4_blk_set(g, q4_blk_chunk(g, ch)); if (!q4_gseg_a(m, S, sg, TG, false, 0, beyond, 0, prev[ch])) return false; }
         }
+        if (mtpb) {
+            if (!G.check(a.cuMemcpyHtoDAsync(g.bME, g.bme_h, (size_t)N * H * 4, FM_SCOMP(G)), "MTP inputs upload")
+                || !G.check(a.cuMemcpyHtoDAsync(g.bMAUX, g.bmaux_h, g.bs[1] * B, FM_SCOMP(G)), "MTP inputs upload")) { set_err(G.err); return false; }
+            q4_blk_set(g, own); if (!q4_gmtp_blk(m, S, B, W)) return false;
+        }
         return true; });
     q4_blk_set(g, own);
     if (!ok) return -1;
+    g.blk_mtp = mtpb;
     G.n_sync++; const double tp2 = now_s(); tm[2] += tp2 - tp1;
     if (!G.check(a.cuStreamSynchronize(FM_SCOMP(G)), "synchronize")) { set_err(G.err); return -1; }
     tm[3] += now_s() - tp2; tm[8] += B;
@@ -4330,6 +4356,65 @@ static void q4_gblock_rows(Q4State& S, int ch, bool on) {
     if (on) { if (!own) own = g.X; g.X = g.bX + (CUdeviceptr)((size_t)ch * g.bs[0]); g.last_T = Q4_TG; }
     else if (own) { g.X = own; own = 0; g.last_T = 0; }
 }
+// ---- MTP entries of a whole block (kv_only for every row): the block's final streams (bX) and the embeddings of the next
+// tokens (bME) -> the MTP block's hyper-connection, k / v and indexer keys -> its caches, stage by stage like the layers.
+// Before: q4_mtp_gpu2 for each chunk of 8 rows, about 12 launches per row and a synchronisation per chunk. cuBLAS only (its
+// products have no partial segments: the w buffers of the layers hold them whatever the shapes).
+static bool q4_gmtp_ready(const Q4Model& m, const Q4GState& g) {
+    const Q4Gpu& K = *m.qg; const fm_q4_config& c = m.c;
+    if (!m.mtp_on || !K.read_blas || !g.blas || !g.mtp_blk_ok || q4_env_int("FORMIC_Q4_READ_MTP", 1) == 0) return false;
+    if ((size_t)K.read_sub * c.hc_count * c.hidden > g.xb_cap) return false;
+    const FE8* Ms[4] = { m.mtp_fce, m.mtp_fch, m.mtpL.k, m.mtpL.v };
+    for (const FE8* M : Ms) {
+        if (!M) return false;
+        if (K.wkeep.count(M)) continue;
+        const auto it = K.fmt.find(M); if (it == K.fmt.end() || it->second > 2 || !M->fvg || M->n % 8) return false;
+        if (((size_t)M->m * M->n * 2 + 255) > g.wdec_cap) return false;
+    }
+    return true;
+}
+// the MTP inputs of the N rows from S.pos (entries S.pos + i, rope position + 1), staged in the pinned buffers
+static void q4_gmtp_stage(Q4Model& m, Q4State& S, int pos0, const int32_t* nxt, int N) {
+    Q4GState& g = *S.g; const fm_q4_config& c = m.c; const int TG = Q4_TG, PE = c.ple_embed;
+    q4_embed(m, nxt, N, g.bme_h);
+    for (int ch = 0; ch < N / TG; ch++) {
+        uint8_t* ah = g.bmaux_h + (size_t)ch * g.bs[1]; int32_t* ph = (int32_t*)ah; const int e0 = pos0 + ch * TG;
+        ph[0] = e0; ph[1] = ph[2] = ph[3] = 0; float* rec = (float*)(ah + 16);
+        for (int t = 0; t < TG; t++) { float* r = rec + (size_t)t * g.auxrec; memset(r, 0, sizeof(float) * PE); q4_rope_rec(m, S, e0 + t, e0 + t + 1, r + PE); }
+    }
+}
+static bool q4_gmtp_blk(Q4Model& m, Q4State& S, int B, int W) {
+    GpuBackend& G = *m.gpu; Q4Gpu& K = *m.qg; Q4GState& g = *S.g; const fm_q4_config& c = m.c;
+    const int H = c.hidden, hc = c.hc_count, HC = hc * H, TG = Q4_TG, IQD = (c.idx_heads + 1) * c.idx_hd;
+    const Q4Layer& Ly = m.mtpL; const Q4GLayer& D = K.mtp; K.tag = "mtp:";
+    const Q4BlkPtr own = q4_blk_get(g); const CUdeviceptr oHN = g.HN, oINJ0 = g.INJ[0], oIQ = g.IQ;
+    auto done = [&](bool ok) { q4_blk_set(g, own); g.HN = oHN; g.INJ[0] = oINJ0; g.IQ = oIQ; return ok; };
+    const int sc = std::max(1, K.read_sub / TG);
+    for (int c0 = 0; c0 < B; c0 += sc) {
+        const int Bs = std::min(sc, B - c0), R = Bs * TG; const size_t r0 = (size_t)c0 * TG;
+        MtpInPH in{ g.bX + (CUdeviceptr)(r0 * HC * 4), g.bME + (CUdeviceptr)(r0 * H * 4), K.mtp_nh, K.mtp_ne, g.wHNM, g.wEN, H, hc, c.eps };
+        { Q4PScope ps(G, K, "q4_mtp_in"); void* args[] = { &in };
+          if (!G.check(G.launch(K.f_mtp_in, (unsigned)R, (unsigned)(hc + 1), 1, 256, 1, 1, 0, FM_SCOMP(G), args), "q4_mtp_in")) { set_err(G.err); return done(false); } G.n_launch++; }
+        QJ je{ m.mtp_fce, g.wEN, H, g.wYO, g.wPO }, jh{ m.mtp_fch, g.wHNM, H, g.wYU, g.wPU }; Q4WRed re, rh;
+        if (!q4_lin_blas(m, g, "lin_mtp_fc", &je, 1, R, W, &re) || !q4_lin_blas(m, g, "lin_mtp_fc", &jh, 1, R * hc, W, &rh)) return done(false);
+        MtpAddPH ad{ q4_wred(rh, 0), q4_wred(re, 0), g.wHNM, H, hc, R };           // MX over the normalised streams (read by the GEMM already)
+        if (!q4_launch(m, "q4_mtp_add", K.f_mtp_add, (unsigned)std::min<size_t>(8192, ((size_t)R * HC + 255) / 256), 1, 256, &ad)) return done(false);
+        q4_blk_set(g, q4_blk_chunk(g, c0)); g.HN = g.wHN; g.INJ[0] = g.wINJ0;
+        if (!q4_hcn_g(m, g, Q4Inj{}, g.wHNM, R, D.hca.norm, D.hca.inj, g.INJ[0])) return done(false);
+        if (!q4_hc_blk(m, S, Ly.hca, c0, Bs, W)) return done(false);
+        const CUdeviceptr MIX0 = g.bMIXED + (CUdeviceptr)((size_t)c0 * g.bs[2]);
+        QJ j2[2] = { { Ly.k, MIX0, H, g.wYB, g.wPB }, { Ly.v, MIX0, H, g.wYC, g.wPC } }; Q4WRed w2[2];
+        if (!q4_lin_blas(m, g, "lin_mtp_kv", j2, 2, R, W, w2)) return done(false);
+        if (!q4_dense_g(m, "q4_dense_idx", D.idx_qk, IQD, H, MIX0, H, R, g.wIQ, IQD)) return done(false);
+        for (int ch = 0; ch < Bs; ch++) {
+            g.IQ = g.wIQ + (CUdeviceptr)((size_t)ch * TG * IQD * 4);
+            const QRedH rkv[2] = { q4_wred(w2[0], ch * TG), q4_wred(w2[1], ch * TG) };
+            if (!q4_qsa_core(m, g, D, m.n_qsa, TG, TG, g.bMAUX + (CUdeviceptr)((size_t)(c0 + ch) * g.bs[1]), false, QRedH{}, rkv)) return done(false);
+        }
+    }
+    return done(true);
+}
+static bool q4_gblk_mtp_take(Q4State& S) { if (!S.g) return false; const bool v = S.g->blk_mtp; S.g->blk_mtp = false; return v; }
 // ---- Reading layer by layer. A group of blocks goes through layer 0 block after block, then layer 1, ...: what a layer needs
 // from outside -- its experts kept in host memory (copied into the VRAM cache, tier 5) and its bf16 weights for cuBLAS -- goes
 // over the bus once per group instead of once per block. Between two layers only the streams of the rows are kept (sX), the
@@ -4397,7 +4482,7 @@ static int q4_read_layers(const Q4Model& m) {
 }
 // blocks Ns (each one fits, q4_gblock_fits) of the tokens tok, from S.pos; the state does not move (the caller advances it
 // chunk by chunk with the MTP entries). Returns 0, 1 when the group cannot be read this way (the caller reads block by block)
-static int q4_gsuper(Q4Model& m, Q4State& S, const int32_t* tok, const std::vector<int>& Ns) {
+static int q4_gsuper(Q4Model& m, Q4State& S, const int32_t* tok, const std::vector<int>& Ns, const int32_t* nxt) {
     GpuBackend& G = *m.gpu; CudaApi& a = G.api; Q4Gpu& K = *m.qg; const fm_q4_config& c = m.c;
     const int H = c.hidden, hc = c.hc_count, HC = hc * H, PE = c.ple_embed, TG = Q4_TG, L = c.n_layers;
     int rows = 0, Bmax = 0;
@@ -4470,6 +4555,31 @@ static int q4_gsuper(Q4Model& m, Q4State& S, const int32_t* tok, const std::vect
             if (!G.check(a.cuMemcpyDtoDAsync(g.sX + (CUdeviceptr)xo, g.bX, (size_t)b.N * HC * 4, FM_SCOMP(G)), "streams copy")) { set_err(G.err); return -1; }
         }
     }
+    // the MTP entries of the group, block by block (the MTP weights written once)
+    const bool mtpb = nxt && q4_gmtp_ready(m, g) && S.mtp_n == S.pos && S.mtp_n + rows <= S.max_ctx;
+    if (mtpb) {
+        g.wdec_frozen = false; g.wdec_used = 0; g.wdec_map.clear();
+        const FE8* Ms[6] = { m.mtp_fce, m.mtp_fch, m.mtpL.hca.down, m.mtpL.hca.up, m.mtpL.k, m.mtpL.v };
+        for (const FE8* M : Ms) {
+            if (!M || !M->fvg || K.wkeep.count(M)) continue;
+            const auto it = K.fmt.find(M); if (it == K.fmt.end() || it->second > 2 || M->n % 8) continue;
+            if (g.wdec_used + (((size_t)M->m * M->n * 2 + 255) & ~(size_t)255) > g.wdec_cap) continue;
+            if (!q4_blas_w(m, g, *M)) return -1;
+        }
+        g.wdec_frozen = true;
+        for (const Blk& b : bl) {
+            q4_gmtp_stage(m, S, S.pos + b.r0, nxt + b.r0, b.N);
+            if (!G.check(a.cuMemcpyDtoDAsync(g.bX, g.sX + (CUdeviceptr)((size_t)b.r0 * HC * 4), (size_t)b.N * HC * 4, FM_SCOMP(G)), "streams copy")
+                || !G.check(a.cuMemcpyHtoDAsync(g.bME, g.bme_h, (size_t)b.N * H * 4, FM_SCOMP(G)), "MTP inputs upload")
+                || !G.check(a.cuMemcpyHtoDAsync(g.bMAUX, g.bmaux_h, g.bs[1] * b.B, FM_SCOMP(G)), "MTP inputs upload")) { set_err(G.err); return -1; }
+            const uint64_t key = (6ull << 40) | (uint64_t)b.N | ((uint64_t)b.W << 20) | ((uint64_t)(K.read_tc ? 1 : 0) << 28) | ((uint64_t)b.cgb << 44);
+            const bool ok = q4_graph_run(m, g, key, [&] { q4_blk_set(g, own); return q4_gmtp_blk(m, S, b.B, b.W); });
+            q4_blk_set(g, own);
+            if (!ok) return -1;
+            if (!G.check(a.cuStreamSynchronize(FM_SCOMP(G)), "synchronize")) { set_err(G.err); return -1; }    // the staging is reused by the next block
+        }
+    }
+    g.blk_mtp = mtpb;
     G.n_sync++; const double tp2 = now_s(); tm[2] += tp2 - tp1;
     if (!G.check(a.cuStreamSynchronize(FM_SCOMP(G)), "synchronize")) { set_err(G.err); return -1; }
     tm[3] += now_s() - tp2; tm[8] += rows / TG;
