@@ -2184,6 +2184,13 @@ extern "C" __global__ void __launch_bounds__(128) q4_xgt(MkG a) {
         // decode state: F1XV wide / escape streams (wi, ei), F1X4 escape records (ei); reset at each segment (whole pairs)
         const int spp = kd == 2 ? (J.sbk >> 3) : (J.sbk >> 3);
         u32 wi = 0u, ei = 0u;
+        // the inputs of a pair are requested one pair ahead (before the products of the current one): their wait overlaps them
+        u32 xo[16];
+        if (sok) {
+            const float4* xp = (const float4*)xr;
+#pragma unroll
+            for (int i = 0; i < 8; i++) { const float4 v = __ldg(xp + i); xo[2 * i] = fy_pk(v.x, v.y); xo[2 * i + 1] = fy_pk(v.z, v.w); }
+        }
         for (int pp = 0; pp < npairs; pp++) {
             if (spp > 0 && pp % spp == 0 && active) {
                 const int seg = pp / spp;
@@ -2236,20 +2243,18 @@ extern "C" __global__ void __launch_bounds__(128) q4_xgt(MkG a) {
                     for (int i = 0; i < 4; i++) o[4 * q + i] = active ? pk[i] : 0u;
                 }
             }
-            // the inputs of the pair (fp32 -> bf16); then the decoded weights
-            u32 xo[16];
-            if (sok) {
-                const float4* xp = (const float4*)(xr + 64 * (size_t)pp);
-#pragma unroll
-                for (int i = 0; i < 8; i++) { const float4 v = __ldg(xp + i); xo[2 * i] = fy_pk(v.x, v.y); xo[2 * i + 1] = fy_pk(v.z, v.w); }
-            } else {
-#pragma unroll
-                for (int i = 0; i < 16; i++) xo[i] = 0u;
-            }
             __syncthreads();                                      // the previous pair's products are done with Ws / Xs
 #pragma unroll
-            for (int i = 0; i < 4; i++) { ((uint4*)wrow)[i] = make_uint4(o[4 * i], o[4 * i + 1], o[4 * i + 2], o[4 * i + 3]); ((uint4*)xw)[i] = make_uint4(xo[4 * i], xo[4 * i + 1], xo[4 * i + 2], xo[4 * i + 3]); }
+            for (int i = 0; i < 4; i++) { ((uint4*)wrow)[i] = make_uint4(o[4 * i], o[4 * i + 1], o[4 * i + 2], o[4 * i + 3]); ((uint4*)xw)[i] = sok ? make_uint4(xo[4 * i], xo[4 * i + 1], xo[4 * i + 2], xo[4 * i + 3]) : make_uint4(0u, 0u, 0u, 0u); }
             __syncthreads();
+            if (sok && pp + 1 < npairs) {                         // the next pair's inputs
+                const float4* xp = (const float4*)(xr + 64 * (size_t)(pp + 1));
+                float4 v[8];
+#pragma unroll
+                for (int i = 0; i < 8; i++) v[i] = __ldg(xp + i);
+#pragma unroll
+                for (int i = 0; i < 8; i++) { xo[2 * i] = fy_pk(v[i].x, v[i].y); xo[2 * i + 1] = fy_pk(v[i].z, v[i].w); }
+            }
 #pragma unroll
             for (int ks = 0; ks < 4; ks++) {
                 u32 a0, a1, a2, a3;
