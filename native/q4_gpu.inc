@@ -5308,6 +5308,9 @@ FM_API int fm_q4_read_mode(void* p, int* out) {
     const bool tc = rb > 0 && K.read_group && K.read_tc && ((K.f_fvc && K.f_fwc) || (W > 8 && K.f_widec[0][W == 64 ? 2 : W == 32 ? 1 : 0]));
     out[0] = rb; out[1] = rb > 0 ? W : 0; out[2] = tc ? 1 : 0; out[3] = K.od && K.read_block > 0 ? 1 : 0;
     out[7] = q4_read_layers(m);
+    {   int nm = 0, nx = 0, fxo = 0, fk = 0;                  // layers with merged experts, with the tiled kernel; FX6 / FX8 and FV2 experts
+        for (const auto& D : K.L) { const bool mg = q4_mseg_ok(K, D); nm += mg; nx += mg && K.f_xgt && D.xgt_ok; fxo += D.n_fxo; fk += D.n_fk; }
+        out[8] = nm; out[9] = nx; out[10] = fxo; out[11] = fk; }
     out[4] = (g_q4blas.ok ? 1 : 0) | (K.read_blas ? 2 : 0); out[5] = (int)std::min<uint64_t>(K.n_blas, 2000000000ull); out[6] = (int)std::min<uint64_t>(K.n_blas_miss, 2000000000ull);
     return 0;
 }
