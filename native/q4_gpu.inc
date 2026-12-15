@@ -2555,6 +2555,7 @@ struct Q4Gpu {
     bool read_tc = false;                              // block reading: dense products on the Tensor Cores (FORMIC_Q4_READ_TC)
     bool read_atc = true;                              // ... and the QSA attention of a stage in one Tensor-Core launch (q4_atc; FORMIC_Q4_READ_ATC=0: the four kernels)
     float route_p = 0.f; int route_kmin = 0;           // dynamic routing (FORMIC_Q4_ROUTE_P, FORMIC_Q4_ROUTE_KMIN; research): see q4_route
+    bool blas_rbf = true;                               // cuBLAS outputs rounded to bf16 (FORMIC_Q4_READ_RBF=0: left in fp32)
     int qsc_blas = 1;                                   // block reading: the indexer scores by cuBLAS (FORMIC_Q4_READ_QBLAS=0: q4_qsc)
     bool read_mseg = true;                              // block reading: the grouped experts by row tile, all segments at once (FORMIC_Q4_READ_MSEG)
     int dense_blas = 1;                                 // block reading: the fp32 matrices by cuBLAS (FORMIC_Q4_READ_DBLAS=0: the engine kernel)
@@ -2832,6 +2833,7 @@ static bool q4_gpu_compile(Q4Model& m) {
     if (a.cuModuleGetFunction(&K.f_unpack, K.mod, "q4_unpack") != 0 || a.cuModuleGetFunction(&K.f_tobf, K.mod, "q4_tobf") != 0) K.f_unpack = K.f_tobf = nullptr;
     if (a.cuModuleGetFunction(&K.f_unpack2, K.mod, "q4_unpack2") != 0) K.f_unpack2 = nullptr;
     if (a.cuModuleGetFunction(&K.f_rbf, K.mod, "q4_rbf") != 0) K.f_rbf = nullptr;
+    K.blas_rbf = q4_env_int("FORMIC_Q4_READ_RBF", 1) != 0;
     if (a.cuModuleGetFunction(&K.f_qsum, K.mod, "q4_qsum") != 0) K.f_qsum = nullptr;
 
     // the split Gated DeltaNet of the block reading (CUDA, state column in registers): without it q4_gdn reads the blocks
@@ -4081,7 +4083,7 @@ static bool q4_lin_blas(Q4Model& m, Q4GState& g, const char* lab, const QJ* jobs
           st = g_q4blas.gemm(g.blas, 1 /* W^T */, 0, m_, N, n_, &al, (const void*)Wd[k], 14 /* bf16 */, n_, (const void*)g.xb, 14, n_, &be, (void*)jobs[k].Y, 0 /* fp32 */, m_,
                              68 /* compute fp32 */, -1 /* default algorithm */); }
         if (st != 0) { set_err("cuBLAS GEMM failed (status " + std::to_string(st) + ")"); return false; }
-        if (K.f_rbf) { CUdeviceptr Y = jobs[k].Y; unsigned long long ne = (unsigned long long)N * m_; void* args[] = { &Y, &ne };
+        if (K.f_rbf && K.blas_rbf) { CUdeviceptr Y = jobs[k].Y; unsigned long long ne = (unsigned long long)N * m_; void* args[] = { &Y, &ne };
                        Q4PScope ps(G, K, "blas_round"); const unsigned gx = (unsigned)std::min<unsigned long long>(8192, (ne + 255) / 256);
                        if (!G.check(G.launch(K.f_rbf, gx, 1, 1, 256, 1, 1, 0, FM_SCOMP(G), args), "q4_rbf")) { set_err(G.err); return false; } G.n_launch++; }
         out[k] = Q4WRed{ 0, jobs[k].Y, 1, m_, W }; K.n_blas++;
