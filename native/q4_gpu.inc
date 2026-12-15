@@ -4467,6 +4467,17 @@ static bool q4_xc_carve_take(Q4Model& m, Q4GState& g) {
     XciPH p{ K.xc_cmap, K.xc_owner, K.xc_stamp, K.xc_ref, K.xc_n_pf, K.xc_n };
     return q4_launch(m, "q4_xci", K.f_xci, (unsigned)std::min(64, (K.xc_n - K.xc_n_pf + 255) / 256), 1, 256, &p);
 }
+// the block buffers were made for other reading settings (merged experts on / off, e.g. FORMIC_Q4_READ_TC changed live by
+// the tuning): made again (the old ones stay with the state), the graphs and the cuBLAS handle with them
+static void q4_gblk_recheck(Q4Model& m, Q4State& S) {
+    if (!S.g || !S.g->blk_cap || S.g->pe_small == q4_mseg_all(m)) return;
+    Q4GState& g = *S.g; GpuBackend& G = *m.gpu;
+    for (auto& kv : g.graphs) if (kv.second.ex) G.api.cuGraphExecDestroy(kv.second.ex);
+    g.graphs.clear();
+    if (g.blas && g_q4blas.ok) { g_q4blas.destroy(g.blas); g.blas = nullptr; }
+    g.blk_cap = 0; g.wide_ok = false; g.w_rows = 0; g.s_rows = 0; g.s_fail = false; g.mtp_blk_ok = false; g.wdec_cap = g.xb_cap = 0; g.wdec_used = 0; g.wdec_map.clear();
+    if (g.carve_cap) g.carve_used = 0;
+}
 static bool q4_gblk_alloc(Q4Model& m, Q4State& S, int chunks) {
     Q4GState& g = *S.g; if (g.blk_cap >= chunks) return true;     // a larger block than before: new buffers (the old ones are freed with the state)
     GpuBackend& G = *m.gpu; Q4Gpu& K = *m.qg; const fm_q4_config& c = m.c; const int TG = Q4_TG, H = c.hidden, hc = c.hc_count, HC = hc * H, np = TG * c.top_k, SI = c.shared_inter;
@@ -4735,6 +4746,7 @@ static int q4_gblock(Q4Model& m, Q4State& S, const int32_t* tok, int N, const in
     const int cgb = q4_cg_bucket(g, (S.pos + N) / c.idx_group + 1);
     if (cgb != q4_cg_bucket(g, (S.pos + TG) / c.idx_group + 1)) { q4_cg_bucket(g, (S.pos + N) / c.idx_group + 1); return 1; }   // its grid grows inside the block
     if (g.blk_fail) return 1;
+    q4_gblk_recheck(m, S);
     if (!q4_gblk_alloc(m, S, std::max(B, q4_read_block_of(m, S) / TG))) { g.blk_fail = true; return 1; }      // no room for the block buffers: this state reads pass by pass
     if (!q4_xc_carve_take(m, g)) return -1;
     double* tm = m.qg->tm; const double tp0 = now_s();
@@ -4950,6 +4962,7 @@ static int q4_gsuper(Q4Model& m, Q4State& S, const int32_t* tok, const std::vect
     if (!q4_gstate_ready(m, S)) return -1;
     Q4GState& g = *S.g;
     if (g.blk_fail) return 1;
+    q4_gblk_recheck(m, S);
     if (!q4_gblk_alloc(m, S, std::max(Bmax, q4_read_block_of(m, S) / TG))) { g.blk_fail = true; return 1; }
     const bool grouped = K.read_group && c.n_exp <= 1024 && g.bs[2] == (size_t)TG * H * 4 && g.bs[3] == (size_t)TG * c.top_k * 4 && g.bs[6] == (size_t)TG * c.shared_inter * 4;
     if (!grouped || !g.wide_ok || K.read_wide <= 8) return 1;
