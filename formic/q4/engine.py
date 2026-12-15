@@ -266,6 +266,10 @@ class Q4Engine:
                 if costs is None and self.profile.get("costs"): costs = tuple(self.profile["costs"])
                 log(f"machine profile {self.profile.get('id')} ({self.profile.get('date')}): {len(done)} settings, MTP depth {tn.depth_label(self.depth_default, self.min_prob_default)}"
                     + (f", costs {list(costs)}" if self.profile.get("costs") else ""))
+            if "FORMIC_Q4_READ_BLOCK" not in os.environ:           # prompts read by blocks of 1 024 rows on cards of 10 GB and more: measured on
+                try: big = self.m.gpu_card()[2] >= 10e9             # an RTX 5090 (2026-12-15), +13 to +16 % of reading against 256 rows with every
+                except Exception: big = False                       # expert on the card, x1.8 to x2 with a 12 GB card simulated (experts in host
+                if big: self.m.gpu_option("FORMIC_Q4_READ_BLOCK", 1024)   # memory: each is copied once per block, 4 times less often)
             costs = tuple(costs) if costs is not None else tn.COSTS_DEFAULT; self.costs = costs
             # ctx "fit": the largest context that keeps every expert in VRAM (F1X4, or F1XV -- 11 % smaller, read as directly --
             # where needed): about twice the context of "auto" for a few percent of speed, and none of the slowdown of experts
@@ -370,7 +374,10 @@ class Q4Engine:
         RTX 2050), 0.13 GB for the side state (64 rows). Only on cards of 6 GB and more: a 4 GB card places its experts to the
         megabyte and loads some on demand, which turns the block reading off (and a state reads pass by pass when the buffers
         do not fit)."""
-        try: return (0.28e9 + (0.15e9 * self.side_n if self.side_ctx else 0.0)) if (self.gpu and self.m.gpu_card()[2] >= 6e9) else 0.0
+        # + 0.65 MB per row above 256 (measured on an RTX 5090: +0.16 GB at 512 rows, +0.50 GB at 1 024)
+        try:
+            rb = int(self.m.read_mode().get("block") or 256)
+            return (0.28e9 + 0.65e6 * max(0, rb - 256) + (0.15e9 * self.side_n if self.side_ctx else 0.0)) if (self.gpu and self.m.gpu_card()[2] >= 6e9) else 0.0
         except Exception: return 0.0
 
     def _fit_positions(self, vram_gb=0.0):

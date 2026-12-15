@@ -37,7 +37,7 @@ COMPILED = ("FORMIC_Q4_GDN_BATCH", "FORMIC_Q4_FWV_RA")             # macros of t
 MODES = ("FORMIC_Q4_READ_TC",)
 # Under the Tensor-Core reading, the settings explored are those that keep its bits (blocks of 64 rows and more, dense launches
 # of 16 rows and more); the others belong to the exact reading.
-SPACE_TC = {"FORMIC_Q4_READ_BLOCK": (64, 128, 256), "FORMIC_Q4_READ_WIDE": (16, 32, 64)}
+SPACE_TC = {"FORMIC_Q4_READ_BLOCK": (64, 128, 256, 512, 1024), "FORMIC_Q4_READ_WIDE": (16, 32, 64)}
 # (switch, candidates, workload that judges it)
 SPACE = [
     ("FORMIC_Q4_LIN_WARPS", (1, 2, 4, 8), "decode"),
