@@ -1073,7 +1073,7 @@ extern "C" __global__ void __launch_bounds__(128) q4_atc(AttnP p) {
 // weights renormalised over the selection and rounded; ord[r] = slot of the r-th smallest selected expert; selection
 // counters. Also: the gate logit of the shared expert and its activation bf16(bf16(silu(gate)) * up).
 // rp > 0 (FORMIC_Q4_ROUTE_P, dynamic routing): of the KK best experts, those of rank >= kmin are kept only while the probability
-// of the better ranked ones stays under rp; the others get weight 0 (their products still run: the quality of a dynamic routing
+// of the better ranked ones stays under the share rp of the probability of the KK; the others get weight 0 (their products still run: the quality of a dynamic routing
 // is measured exactly, its speed is not); the weights are renormalised over the kept ones. rp <= 0: the KK experts, as before.
 struct RouteP { const float* lgt; const float* X; int ldx, H, E, KK; int* sel; float* wt; int* ord; int* cnt; const float* sgw; float* sgv; QRed g, u; float* sa; int SI; float rp; int kmin; };
 extern "C" __global__ void __launch_bounds__(1024) q4_route(RouteP p) {
@@ -1108,7 +1108,12 @@ extern "C" __global__ void __launch_bounds__(1024) q4_route(RouteP p) {
     if (warp == nw - 1) { const float d = bf16r(q4_cdot(p.sgw, x, H, lane)); if (lane == 0) p.sgv[t] = d; }
     if (tid < K) {                                          // slot k = tid: one thread per selected expert (the counters are not awaited one after the other)
         int nkeep = K;                                      // dynamic routing: ranks [0, nkeep) kept
-        if (p.rp > 0.f) { float cum = 0.f; nkeep = 0; while (nkeep < K && (nkeep < p.kmin || cum < p.rp)) { cum = __fadd_rn(cum, pk[nkeep]); nkeep++; } }
+        if (p.rp > 0.f) {                                   // share rp of the probability of the KK examined experts (the router is flat:
+            float tk = 0.f;                                 // on Qwen4 the 16 best hold less than half of the whole probability)
+            for (int k = 0; k < K; k++) tk = __fadd_rn(tk, pk[k]);
+            const float lim = p.rp * tk; float cum = 0.f; nkeep = 0;
+            while (nkeep < K && (nkeep < p.kmin || cum < lim)) { cum = __fadd_rn(cum, pk[nkeep]); nkeep++; }
+        }
         float tot = 0.f;
         for (int k = 0; k < nkeep; k++) tot = __fadd_rn(tot, pk[k]);
         const int ek = idx[tid]; int rank = 0;
