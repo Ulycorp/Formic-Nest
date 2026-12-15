@@ -1142,6 +1142,86 @@ extern "C" __global__ void __launch_bounds__(256) q4_unpack(const FXJob J, u16* 
         }
     }
 }
+// The same, one warp per (tile of 32 rows, pair of 64 columns) instead of per (tile, segment): thousands of warps instead of
+// m / 32, so the card is full. An escaped half finds its record as q4_unpack does: from excb[row][segment], one record per
+// escaped half started in the segment (a segment may start inside a half); counted again from the segment start (rare).
+extern "C" __global__ void __launch_bounds__(256) q4_unpack2(const FXJob J, u16* W) {
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, fmt = J.pad0, np = J.npairs;
+    const int u = blockIdx.x * 8 + warp, tiles = (J.m + 31) / 32;
+    if (u >= tiles * np) return;
+    const int tile = u / np, p = u - tile * np, row = 32 * tile + lane; const bool active = row < J.m;
+    const int wpp = fmt == 0 ? 9 : fmt == 1 ? 18 : 13;
+    const u32* base = J.data + (size_t)tile * np * wpp * 32 + lane;
+    auto escs = [&](int q) -> u32 {                          // escape flags of the two halves of pair q (bit 0: half 0, bit 1: half 1)
+        if (fmt == 0) return (__ldg(base + ((size_t)q * 9 + 8) * 32) >> 24) & 3u;
+        if (fmt == 1) return (__ldg(base + ((size_t)q * 18 + 17) * 32) >> 8) & 3u;
+        return (__ldg(base + ((size_t)q * 13 + 12) * 32) >> 8) & 3u;
+    };
+    u32 m0, m1 = 0u;
+    if (fmt == 0) m0 = __ldg(base + ((size_t)p * 9 + 8) * 32);
+    else if (fmt == 1) { m0 = __ldg(base + ((size_t)p * 18 + 16) * 32); m1 = __ldg(base + ((size_t)p * 18 + 17) * 32); }
+    else m0 = __ldg(base + ((size_t)p * 13 + 12) * 32);
+    const u32 ef = fmt == 0 ? (m0 >> 24) & 3u : fmt == 1 ? (m1 >> 8) & 3u : (m0 >> 8) & 3u;
+    auto rec_of = [&](int j) -> int {                        // record of column block j (its half escaped)
+        const int sg = j / J.sbk, j0 = sg * J.sbk; int cnt = 0;
+        for (int k = j0; k <= j; k++) if (k == j0 || (k & 3) == 0) cnt += (int)((escs(k >> 3) >> ((k >> 2) & 1)) & 1u);
+        return (int)J.excb[(size_t)row * J.nseg + sg] + cnt - 1;
+    };
+    const float hs = active ? J.hs[row] : 0.f;
+    u16* wr = W + (size_t)row * J.n + 64 * p;
+#pragma unroll 1
+    for (int w = 0; w < 8; w++) {
+        const int h = w >> 2, q = w & 3; const bool esc = (ef >> h) & 1u; const int rec = (esc && active) ? rec_of(8 * p + w) : 0;
+        float uf[8]; int c;
+        if (fmt == 0) {
+            c = (int)((m0 >> (16 + w)) & 1u);
+            if (!esc) {
+                const u32 code = __ldg(base + ((size_t)p * 9 + w) * 32); const int vmin = (int)(signed char)((m0 >> (8 * h)) & 255u);
+#pragma unroll
+                for (int i = 0; i < 8; i++) uf[i] = __fmul_rn(__int2float_rn(2 * (vmin + (int)((code >> (4 * i)) & 15u)) + c), hs);
+            } else {
+                const signed char* e = (const signed char*)(J.exc + (size_t)rec * 8) + q * 8;
+#pragma unroll
+                for (int i = 0; i < 8; i++) uf[i] = __fmul_rn(__int2float_rn(2 * (int)e[i] + c), hs);
+            }
+        } else if (fmt == 1) {
+            c = (int)((m1 >> w) & 1u);
+            if (!esc) {
+                const u32 c0 = __ldg(base + ((size_t)p * 18 + 2 * w) * 32), c1 = __ldg(base + ((size_t)p * 18 + 2 * w + 1) * 32);
+                const int vmin = (int)(short)((m0 >> (16 * h)) & 0xffffu);
+#pragma unroll
+                for (int i = 0; i < 4; i++) {
+                    uf[i] = __fmul_rn(__int2float_rn(2 * (vmin + (int)((c0 >> (8 * i)) & 255u)) + c), hs);
+                    uf[4 + i] = __fmul_rn(__int2float_rn(2 * (vmin + (int)((c1 >> (8 * i)) & 255u)) + c), hs);
+                }
+            } else {
+                const short* e = (const short*)(J.exc + (size_t)rec * 16) + q * 8;
+#pragma unroll
+                for (int i = 0; i < 8; i++) uf[i] = __fmul_rn(__int2float_rn(2 * (int)e[i] + c), hs);
+            }
+        } else {
+            c = (int)((m0 >> w) & 1u);
+            if (!esc) {
+                const int wi = 6 * h + q + (q >> 1);
+                const u32 lo = __ldg(base + ((size_t)p * 13 + wi) * 32), hi = __ldg(base + ((size_t)p * 13 + wi + 1) * 32);
+                const int vmin = h ? ((int)m0 >> 21) : ((int)(m0 << 11) >> 21);
+                const u64 x = (q & 1) ? ((u64)(lo >> 16) | ((u64)hi << 16)) : ((u64)lo | ((u64)(hi & 0xffffu) << 32));
+#pragma unroll
+                for (int i = 0; i < 8; i++) uf[i] = __fmul_rn(__int2float_rn(2 * (vmin + (int)((u32)(x >> (6 * i)) & 63u)) + c), hs);
+            } else {
+                const short* e = (const short*)(J.exc + (size_t)rec * 16) + q * 8;
+#pragma unroll
+                for (int i = 0; i < 8; i++) uf[i] = __fmul_rn(__int2float_rn(2 * (int)e[i] + c), hs);
+            }
+        }
+        if (active) {
+            u32 o[4];
+#pragma unroll
+            for (int i = 0; i < 4; i++) o[i] = (__float_as_uint(bf16r(uf[2 * i])) >> 16) | (__float_as_uint(bf16r(uf[2 * i + 1])) & 0xffff0000u);
+            *(uint4*)(wr + 8 * w) = make_uint4(o[0], o[1], o[2], o[3]);
+        }
+    }
+}
 // fp32 rows (stride ldx) -> bf16 rows (stride n), the inputs of a cuBLAS product
 extern "C" __global__ void __launch_bounds__(256) q4_tobf(const float* X, int ldx, u16* Xb, int n, int rows) {
     const size_t tot = (size_t)rows * n;
@@ -2413,7 +2493,7 @@ struct Q4Gpu {
     int read_sub = 64;                                 // rows of a stage (a layer read stage by stage): 64, or 256 with cuBLAS (FORMIC_Q4_READ_SUB)
     std::unordered_map<const void*, CUdeviceptr> wkeep; size_t wkeep_bytes = 0;   // cuBLAS: bf16 copies of the dense matrices kept on the card
     uint64_t n_blas = 0, n_blas_miss = 0;              // products enqueued on cuBLAS / wide products left to the engine's kernels
-    CUfunction f_fvm = nullptr, f_hci = nullptr, f_amax[4] = { nullptr, nullptr, nullptr, nullptr }, f_topk[2] = { nullptr, nullptr }, f_qsc = nullptr, f_asc = nullptr, f_asm = nullptr, f_aval = nullptr, f_aout = nullptr, f_atc = nullptr, f_unpack = nullptr, f_tobf = nullptr; std::unordered_map<const FE8*, int> xv_off; int n_t4 = 0, n_fxv = 0; double fxv_exp_bytes = 0;
+    CUfunction f_fvm = nullptr, f_hci = nullptr, f_amax[4] = { nullptr, nullptr, nullptr, nullptr }, f_topk[2] = { nullptr, nullptr }, f_qsc = nullptr, f_asc = nullptr, f_asm = nullptr, f_aval = nullptr, f_aout = nullptr, f_atc = nullptr, f_unpack = nullptr, f_unpack2 = nullptr, f_tobf = nullptr; std::unordered_map<const FE8*, int> xv_off; int n_t4 = 0, n_fxv = 0; double fxv_exp_bytes = 0;
     // tier 3: experts loaded on demand. FV2 blobs uploaded from the page cache into an LRU cache of VRAM slots when the
     // routing of a layer asks for them (the pass then stops at each routing: one synchronisation per layer)
     struct OdSlot { int row = -1, e = -1; uint64_t tick = 0; };
@@ -2664,6 +2744,7 @@ static bool q4_gpu_compile(Q4Model& m) {
     // the Tensor-Core attention of the block reading (sm_80 and later, CUDA only): without it the four attention kernels
     if (a.cuModuleGetFunction(&K.f_atc, K.mod, "q4_atc") != 0) K.f_atc = nullptr;
     if (a.cuModuleGetFunction(&K.f_unpack, K.mod, "q4_unpack") != 0 || a.cuModuleGetFunction(&K.f_tobf, K.mod, "q4_tobf") != 0) K.f_unpack = K.f_tobf = nullptr;
+    if (a.cuModuleGetFunction(&K.f_unpack2, K.mod, "q4_unpack2") != 0) K.f_unpack2 = nullptr;
 
     // the split Gated DeltaNet of the block reading (CUDA, state column in registers): without it q4_gdn reads the blocks
     if (a.cuModuleGetFunction(&K.f_gdp, K.mod, "q4_gdp") != 0 || a.cuModuleGetFunction(&K.f_gdr, K.mod, "q4_gdr") != 0 || a.cuModuleGetFunction(&K.f_gdo, K.mod, "q4_gdo") != 0) K.f_gdp = K.f_gdr = K.f_gdo = nullptr;
@@ -3879,9 +3960,10 @@ static CUdeviceptr q4_blas_w(Q4Model& m, Q4GState& g, const FE8& M) {
     if (bytes > g.wdec_cap || M.n % 8) return 0;
     if (g.wdec_used + bytes > g.wdec_cap) { g.wdec_used = 0; g.wdec_map.clear(); }       // a new layer: the area starts over
     FXJobHost h = q4_fxjob(K, M, 0, 0, 0, 0); CUdeviceptr W = g.wdec + g.wdec_used;
-    const unsigned units = (unsigned)(((M.m + 31) / 32) * (size_t)h.nseg);
+    const bool by_pair = K.f_unpack2 && M.n % 64 == 0 && (size_t)h.npairs * 64 == M.n;
+    const unsigned units = (unsigned)(((M.m + 31) / 32) * (size_t)(by_pair ? h.npairs : h.nseg));
     { Q4PScope ps(G, K, "blas_unpack"); void* args[] = { &h, &W };
-      if (!G.check(G.launch(K.f_unpack, (units + 7) / 8, 1, 1, 256, 1, 1, 0, FM_SCOMP(G), args), "q4_unpack")) { set_err(G.err); return 0; } G.n_launch++; }
+      if (!G.check(G.launch(by_pair ? K.f_unpack2 : K.f_unpack, (units + 7) / 8, 1, 1, 256, 1, 1, 0, FM_SCOMP(G), args), "q4_unpack")) { set_err(G.err); return 0; } G.n_launch++; }
     g.wdec_map.push_back({ (const void*)&M, g.wdec_used }); g.wdec_used += bytes;
     return W;
 }
@@ -4489,8 +4571,9 @@ FM_API double fm_q4_blas_keep(void* p, double max_bytes) {
             const FE8* M = Mx[i]; if (!M || !M->fvg || K.wkeep.count(M)) continue; const auto it = K.fmt.find(M); if (it == K.fmt.end() || it->second > 2 || M->n % 8) continue;
             const size_t bytes = ((size_t)M->m * M->n * 2 + 255) & ~(size_t)255; CUdeviceptr W = 0;
             if (!q4_galloc(G, K.allocs, W, bytes)) return (double)K.wkeep_bytes;   // no more room: what is kept stays
-            FXJobHost h = q4_fxjob(K, *M, 0, 0, 0, 0); const unsigned units = (unsigned)(((M->m + 31) / 32) * (size_t)h.nseg); void* args[] = { &h, &W };
-            if (!G.check(G.launch(K.f_unpack, (units + 7) / 8, 1, 1, 256, 1, 1, 0, G.s_comp, args), "q4_unpack")) { set_err(G.err); return -1; }
+            FXJobHost h = q4_fxjob(K, *M, 0, 0, 0, 0); const bool by_pair = K.f_unpack2 && M->n % 64 == 0 && (size_t)h.npairs * 64 == M->n;
+            const unsigned units = (unsigned)(((M->m + 31) / 32) * (size_t)(by_pair ? h.npairs : h.nseg)); void* args[] = { &h, &W };
+            if (!G.check(G.launch(by_pair ? K.f_unpack2 : K.f_unpack, (units + 7) / 8, 1, 1, 256, 1, 1, 0, G.s_comp, args), "q4_unpack")) { set_err(G.err); return -1; }
             K.wkeep[(const void*)M] = W; K.wkeep_bytes += bytes; G.resident_bytes += bytes;
         }
     }

@@ -413,9 +413,12 @@ class Q4Engine:
         megabyte and loads some on demand, which turns the block reading off (and a state reads pass by pass when the buffers
         do not fit)."""
         # + 0.65 MB per row above 256 (measured on an RTX 5090: +0.16 GB at 512 rows, +0.50 GB at 1 024)
+        # + 0.25 GB with the cuBLAS products (handle and workspace, 160 MB of bf16 weights, the bf16 inputs): without it a 12 GB
+        # card gave that room to the experts and read every product with the engine kernels (RTX 3060, 15 Dec.: 0 cuBLAS products)
         try:
-            rb = int(self.m.read_mode().get("block") or 256)
-            return (0.28e9 + 0.65e6 * max(0, rb - 256) + (0.15e9 * self.side_n if self.side_ctx else 0.0)) if (self.gpu and self.m.gpu_card()[2] >= 6e9) else 0.0
+            rm = self.m.read_mode(); rb = int(rm.get("block") or 256)
+            blas = 0.25e9 + 0.016e6 * max(0, rb - 256) if rm.get("cublas") else 0.0
+            return (0.28e9 + 0.65e6 * max(0, rb - 256) + blas + (0.15e9 * self.side_n if self.side_ctx else 0.0)) if (self.gpu and self.m.gpu_card()[2] >= 6e9) else 0.0
         except Exception: return 0.0
 
     def _fit_positions(self, vram_gb=0.0):
