@@ -1815,8 +1815,7 @@ extern "C" __global__ void __launch_bounds__(256) q4_grp(Q4GrpP p) {
     __shared__ int cnt[1024]; __shared__ int gb[1024]; __shared__ int pb[1024]; __shared__ unsigned char okx[1024];
     __shared__ int wc[8][256];
     const int tid = threadIdx.x, GS = p.GS, lane = tid & 31, warp = tid >> 5;
-    // (pad 1: every fixed-width expert, whatever its view -- the bf16 weights of q4_xgb)
-    for (int e = tid; e < p.E; e += blockDim.x) { okx[e] = (p.kind ? (p.kind[e] == 2 || (p.kind[e] == 0 && (p.pad == 1 || p.tmpl[e].pad0 == 0))) : (p.pad == 1 || p.tmpl[e].pad0 == 0)) ? 1 : 0; cnt[e] = 0; }
+    for (int e = tid; e < p.E; e += blockDim.x) { okx[e] = (p.kind ? (p.kind[e] == 2 || (p.kind[e] == 0 && p.tmpl[e].pad0 == 0)) : p.tmpl[e].pad0 == 0) ? 1 : 0; cnt[e] = 0; }
     __syncthreads();
     // counts: shared atomics, one pass over the pairs (before: every expert scanned every pair, twice)
     for (int k = tid; k < p.np; k += blockDim.x) { const int e = p.sel[k]; if (okx[e]) atomicAdd(&cnt[e], 1); }
@@ -2406,79 +2405,6 @@ extern "C" __global__ void __launch_bounds__(256) q4_xgt8(MkG a) {
         __syncthreads();                                          // Ws / Xs free for the next unit of this block
     }
 }
-// The same products from bf16 weights already written out (FORMIC_Q4_READ_XBF, cards with the room: q4_xbf_layer writes
-// every expert of a layer once per group read layer by layer): no decoding, the 64 x 64 weight tile of a step is loaded
-// (uint4, one step ahead like the inputs). W: expert e at W + e * wstride, rows of n bf16 (n = the products' columns).
-struct XgbP { MkG a; const u16* W; unsigned long long wstride; };
-extern "C" __global__ void __launch_bounds__(128) q4_xgb(XgbP q) {
-    __shared__ __align__(16) u16 Ws[64 * XGT_LD];
-    __shared__ __align__(16) u16 Xs[64 * XGT_LD];
-    const MkG& a = q.a; const MkP& p = a.p;
-    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, gi8 = lane >> 2, ti = lane & 3;
-    const Q4GrpE* GE = (const Q4GrpE*)(a.grp + 16); const int* pairs = a.grp + 16 + 3 * p.npair;
-    const int ngrp = a.grp[0], ntile = (p.m + 63) / 64;
-    const int wr_ = tid >> 1, wh = tid & 1;                       // weight staging: row tid >> 1 of the tile, 32 columns (tid & 1)
-    u32* ww = (u32*)(Ws + (size_t)wr_ * XGT_LD + 32 * wh);
-    for (int u = blockIdx.x; u < ngrp * ntile; u += gridDim.x) {
-        const int g = u / ntile, rt = u - g * ntile;
-        const Q4GrpE ge = GE[g];
-        const FXJob J = p.tmpl[ge.e];
-        const int n = J.n, nk = n / 64, c = ge.c, NT = (c + 7) >> 3;
-        const int wrow = 64 * rt + wr_; const bool wok = wrow < J.m;
-        const uint4* wsrc = (const uint4*)(q.W + (size_t)ge.e * q.wstride + (size_t)(wok ? wrow : 0) * n + 32 * wh);
-        const int st = tid >> 1, sh = tid & 1; const bool sok = st < c;
-        const int kp = sok ? pairs[ge.s + st] : 0;
-        const float* xr = p.X + (size_t)(p.xpair ? kp : kp / p.KK) * p.ldx + 32 * sh;
-        u32* xw = (u32*)(Xs + (size_t)st * XGT_LD + 32 * sh);
-        float acc[8][4];
-#pragma unroll
-        for (int t = 0; t < 8; t++) { acc[t][0] = acc[t][1] = acc[t][2] = acc[t][3] = 0.f; }
-        uint4 wv[4]; float4 xv[8];
-#pragma unroll
-        for (int i = 0; i < 4; i++) wv[i] = wok ? __ldg(wsrc + i) : make_uint4(0u, 0u, 0u, 0u);
-#pragma unroll
-        for (int i = 0; i < 8; i++) xv[i] = sok ? __ldg((const float4*)xr + i) : make_float4(0.f, 0.f, 0.f, 0.f);
-        for (int kc = 0; kc < nk; kc++) {
-            __syncthreads();
-#pragma unroll
-            for (int i = 0; i < 4; i++) {
-                ((uint4*)ww)[i] = wv[i];
-                ((uint4*)xw)[i] = make_uint4(fy_pk(xv[2 * i].x, xv[2 * i].y), fy_pk(xv[2 * i].z, xv[2 * i].w), fy_pk(xv[2 * i + 1].x, xv[2 * i + 1].y), fy_pk(xv[2 * i + 1].z, xv[2 * i + 1].w));
-            }
-            __syncthreads();
-            if (kc + 1 < nk) {                                    // the next step's weights and inputs, in flight during the products
-#pragma unroll
-                for (int i = 0; i < 4; i++) wv[i] = wok ? __ldg(wsrc + 8 * (kc + 1) + i) : make_uint4(0u, 0u, 0u, 0u);
-                if (sok) {
-#pragma unroll
-                    for (int i = 0; i < 8; i++) xv[i] = __ldg((const float4*)(xr + 64 * (size_t)(kc + 1)) + i);
-                }
-            }
-#pragma unroll
-            for (int ks = 0; ks < 4; ks++) {
-                u32 a0, a1, a2, a3;
-                ldsm_x4(a0, a1, a2, a3, Ws + (size_t)(16 * warp + (lane & 15)) * XGT_LD + 16 * ks + 8 * (lane >> 4));
-#pragma unroll
-                for (int t = 0; t < 8; t++) {
-                    if (t >= NT) break;
-                    u32 b0, b1;
-                    ldsm_x2(b0, b1, Xs + (size_t)(8 * t + (lane & 7)) * XGT_LD + 16 * ks + 8 * ((lane >> 3) & 1));
-                    mma_bf16_k16(acc[t], a0, a1, a2, a3, b0, b1);
-                }
-            }
-        }
-#pragma unroll
-        for (int t8 = 0; t8 < 8; t8++) {
-            if (t8 >= NT) break;
-#pragma unroll
-            for (int e = 0; e < 4; e++) {
-                const int r = 64 * rt + 16 * warp + gi8 + 8 * (e >> 1), t = 8 * t8 + 2 * ti + (e & 1);
-                if (t < c && r < J.m) p.Y[(size_t)pairs[ge.s + t] * p.m + r] = bf16r(acc[t8][e]);
-            }
-        }
-        __syncthreads();
-    }
-}
 #endif
 // ---- routed experts kept as FV2 (rANS, the 2.9 bits per weight of the package): mixed placements for the machines that
 // cannot hold every expert at fixed width. One block of 32 warps per (pair, 32 tiles of 32 rows): the block loads the four
@@ -2893,7 +2819,6 @@ struct RoutePH4 { q4p lgt, X; int32_t ldx, H, E, KK; q4p sel, wt, ord, cnt, sgw,
 struct EactPH { Q4MkH p; q4p act; int32_t I; };
 struct Q4GrpPH { q4p sel, kind, tmpl, grp; int32_t np, E, GS, pad; };               // must match struct Q4GrpP of the kernel source
 struct Q4MkGH { Q4MkH p; q4p grp; };                                              // must match struct MkG
-struct XgbPH { Q4MkGH a; q4p W; unsigned long long wstride; };                       // must match struct XgbP
 struct PleAPH { q4p KEY, VAL, X, nk, nq, nc, GV, GVN; int32_t H, hc; float eps; };
 struct PleBPH { q4p X, GV, GVN, cw, st, bak; int32_t HC, Kc, dil, T, mode; };
 struct MtpInPH { q4p S, E, nh, ne, HNM, EN; int32_t H, hc; float eps; };
@@ -2943,8 +2868,6 @@ struct Q4Gpu {
     bool blas_rbf = false;                              // cuBLAS outputs rounded to bf16 (FORMIC_Q4_READ_RBF=1; default: left in fp32)
     int qsc_blas = 1;                                   // block reading: the indexer scores by cuBLAS (FORMIC_Q4_READ_QBLAS=0: q4_qsc)
     bool read_mseg = true;                              // block reading: the grouped experts by row tile, all segments at once (FORMIC_Q4_READ_MSEG)
-    // bf16 copies of the experts of one layer (q4_xbf_layer, FORMIC_Q4_READ_XBF): written once per group read layer by layer
-    int xbf_want = 0, xbf_layer = -1; bool xbf_fail = false; CUdeviceptr xbf = 0; size_t xbf_gu = 0, xbf_dn = 0; CUfunction f_xgb = nullptr;
     bool read_bprep = true;                             // block reading: the attention preparation of a stage in one launch (FORMIC_Q4_READ_BPREP)
     int dense_blas = 1;                                 // block reading: the fp32 matrices by cuBLAS (FORMIC_Q4_READ_DBLAS=0: the engine kernel)
     bool read_bsel = true;                              // block reading: the indexer selection of a stage in one launch (FORMIC_Q4_READ_BSEL)
@@ -3197,7 +3120,6 @@ static void q4_read_switches(Q4Model& m) {
     K.qsc_blas = q4_env_int("FORMIC_Q4_READ_QBLAS", 1) != 0 ? 1 : 0;
     K.read_mseg = q4_env_int("FORMIC_Q4_READ_MSEG", 1) != 0;
     K.read_bprep = q4_env_int("FORMIC_Q4_READ_BPREP", 1) != 0;
-    K.xbf_want = q4_env_int("FORMIC_Q4_READ_XBF", 0);
 }
 static bool q4_gpu_compile(Q4Model& m) {
     GpuBackend& G = *m.gpu; CudaApi& a = G.api; Q4Gpu& K = *m.qg;
@@ -3239,7 +3161,6 @@ static bool q4_gpu_compile(Q4Model& m) {
     K.blas_rbf = q4_env_int("FORMIC_Q4_READ_RBF", 0) != 0;      // off: same fidelity over 64 positions on an RTX 3060 (KL 0.0074 / 0.0046)
     if (a.cuModuleGetFunction(&K.f_qsum, K.mod, "q4_qsum") != 0) K.f_qsum = nullptr;
     if (a.cuModuleGetFunction(&K.f_pleg, K.mod, "q4_pleg") != 0) K.f_pleg = nullptr;
-    if (G.cc_major < 8 || a.cuModuleGetFunction(&K.f_xgb, K.mod, "q4_xgb") != 0) K.f_xgb = nullptr;
     if (G.cc_major < 8 || q4_env_int("FORMIC_Q4_READ_XGT", 1) == 0 || a.cuModuleGetFunction(&K.f_xgt, K.mod, "q4_xgt") != 0) K.f_xgt = nullptr;
     if (!K.f_xgt || q4_env_int("FORMIC_Q4_READ_XGT", 1) != 2 || a.cuModuleGetFunction(&K.f_xgt8, K.mod, "q4_xgt8") != 0) K.f_xgt8 = nullptr;
 
@@ -4585,12 +4506,6 @@ static bool q4_lin_wide(Q4Model& m, const char* lab, const QJ* jobs, int nj, int
 }
 // W: rows per dense launch when the block is read stage by stage (0: the shared down product chunk by chunk)
 // the grouped experts of layer D can run merged (one unit per row tile, no partials): see q4_gmoe_blk
-// the experts of every layer are fixed-width in VRAM (kind 0, F1X4 / FX6 / FX8): they can be written out as bf16 (q4_xbf_layer)
-static bool q4_xbf_ok(const Q4Gpu& K) {
-    if (K.xbf_want <= 0 || K.xbf_fail || !K.read_tc || !K.read_blas || !K.f_xgb || !K.f_unpack || K.L.empty()) return false;
-    for (const auto& D : K.L) if (D.n_fv || D.n_fk || D.n_xc) return false;
-    return true;
-}
 static bool q4_mseg_ok(const Q4Gpu& K, const Q4GLayer& D) { return K.read_tc && K.f_fvc && K.f_fwc && K.read_mseg && D.n_fk == 0 && D.n_fxo == 0; }
 static bool q4_mseg_all(const Q4Model& m) { if (!m.qg->read_group) return false; for (const auto& D : m.qg->L) if (!q4_mseg_ok(*m.qg, D)) return false; return !m.qg->L.empty(); }
 static bool q4_gmoe_blk(Q4Model& m, Q4State& S, int li, int B, std::vector<Q4Inj>& prev, int W) {
@@ -4601,14 +4516,12 @@ static bool q4_gmoe_blk(Q4Model& m, Q4State& S, int li, int B, std::vector<Q4Inj
     const bool tc = K.read_tc && K.f_fvc && K.f_fwc;          // Tensor Cores: groups of up to 64 tokens of an expert
     // merged: every expert of the layer in the grouped Tensor-Core kernels -> one unit per row tile for all its segments, the
     // results written once (no partials, nothing to reduce). FORMIC_Q4_READ_MSEG=0: by segments
-    // the bf16 experts of this layer are written out (reading layer by layer, q4_xbf_layer): every expert of the layer by q4_xgb
-    const bool xbf = K.xbf && K.xbf_layer == li && K.f_xgb && D.n_fv == 0 && D.n_fk == 0;
-    const bool mg = q4_mseg_ok(K, D) || xbf;
+    const bool mg = q4_mseg_ok(K, D);
     if (!mg && g.pe_small) { set_err("block reading: the expert partials were sized for merged units (reading settings changed)"); return false; }
     const int s13 = mg ? 1 : D.seg13, s2 = mg ? 1 : D.seg2;
     const int nu13 = (2 * I + 31) / 32 * s13, nu2 = (H + 31) / 32 * s2; const CUdeviceptr P1 = s13 > 1 ? g.bPE1 : 0, P2 = s2 > 1 ? g.bPE2 : 0;
     if (D.n_xc && !q4_xc_run(m, D, g.bSEL, np, K.xc_carver == &g ? K.xc_n_pf : 0)) return false;
-    Q4GrpPH gp{ g.bSEL, kinds, D.t13, g.bGRP, np, c.n_exp, tc ? 64 : 8, xbf ? 1 : 0 };
+    Q4GrpPH gp{ g.bSEL, kinds, D.t13, g.bGRP, np, c.n_exp, tc ? 64 : 8, 0 };
     const CUfunction f_fw = tc ? K.f_fwc : K.f_fwg, f_fv = tc ? K.f_fvc : K.f_fvg;
     if (!q4_launch(m, "q4_grp", K.f_grp, 1, 1, 256, &gp)) return false;
     const int w = K.ewT(T); const uint64_t gmax = K.fwm_gridT(T, G.sms) * (8 / w);
@@ -4616,11 +4529,7 @@ static bool q4_gmoe_blk(Q4Model& m, Q4State& S, int li, int B, std::vector<Q4Inj
     const unsigned g1 = (unsigned)std::min<uint64_t>(((uint64_t)np * nu13 + w - 1) / w, gmax);
     // the tiled kernel (both kinds in one launch) when the layer runs merged and its segments are whole pairs
     const bool xgt = mg && K.f_xgt && D.xgt_ok; const unsigned gx = (unsigned)std::max(1, G.sms) * 8;
-    if (xbf) {
-        XgbPH q{ a1, K.xbf, (unsigned long long)(K.xbf_gu / 2) };
-        if (!q4_launch(m, "q4_xgb_gu", K.f_xgb, gx, 1, 128, &q)) return false;
-    }
-    else if (xgt) { if (!(K.f_xgt8 ? q4_launch(m, "q4_xgt_gu", K.f_xgt8, gx / 2, 1, 256, &a1) : q4_launch(m, "q4_xgt_gu", K.f_xgt, gx, 1, 128, &a1))) return false; }
+    if (xgt) { if (!(K.f_xgt8 ? q4_launch(m, "q4_xgt_gu", K.f_xgt8, gx / 2, 1, 256, &a1) : q4_launch(m, "q4_xgt_gu", K.f_xgt, gx, 1, 128, &a1))) return false; }
     else {
     if (D.n_fx && (!q4_launch(m, "q4_fwg_gu", f_fw, g1, 1, 32 * w, &a1) || (D.n_fxo && !q4_launch(m, "q4_fwm_gu", K.f_fwm, g1, 1, 32 * w, &a1.p)))) return false;
     if (D.n_fv && !q4_launch(m, "q4_fvg_gu", f_fv, g1, 1, 32 * w, &a1)) return false;
@@ -4634,11 +4543,7 @@ static bool q4_gmoe_blk(Q4Model& m, Q4State& S, int li, int B, std::vector<Q4Inj
       if (!G.check(G.launch(K.f_eact, (unsigned)((I + 255) / 256), (unsigned)np, 1, 256, 1, 1, 0, FM_SCOMP(G), args), "q4_eact")) { set_err(G.err); return false; } G.n_launch++; }
     Q4MkGH a2{ Q4MkH{ D.t2, g.bSEL, np, KK, g.bEACT, I, 1, g.bYE2, H, nu2, P2, s2 * H, kinds, s2, mg ? 3 : 1 }, g.bGRP };
     const unsigned g2 = (unsigned)std::min<uint64_t>(((uint64_t)np * nu2 + w - 1) / w, gmax);
-    if (xbf) {
-        XgbPH q{ a2, K.xbf + (CUdeviceptr)((size_t)c.n_exp * K.xbf_gu), (unsigned long long)(K.xbf_dn / 2) };
-        if (!q4_launch(m, "q4_xgb_down", K.f_xgb, gx, 1, 128, &q)) return false;
-    }
-    else if (xgt) { if (!(K.f_xgt8 ? q4_launch(m, "q4_xgt_down", K.f_xgt8, gx / 2, 1, 256, &a2) : q4_launch(m, "q4_xgt_down", K.f_xgt, gx, 1, 128, &a2))) return false; }
+    if (xgt) { if (!(K.f_xgt8 ? q4_launch(m, "q4_xgt_down", K.f_xgt8, gx / 2, 1, 256, &a2) : q4_launch(m, "q4_xgt_down", K.f_xgt, gx, 1, 128, &a2))) return false; }
     else {
     if (D.n_fx && (!q4_launch(m, "q4_fwg_down", f_fw, g2, 1, 32 * w, &a2) || (D.n_fxo && !q4_launch(m, "q4_fwm_down", K.f_fwm, g2, 1, 32 * w, &a2.p)))) return false;
     if (D.n_fv && !q4_launch(m, "q4_fvg_down", f_fv, g2, 1, 32 * w, &a2)) return false;
@@ -5181,30 +5086,6 @@ static bool q4_blas_layer_prep(Q4Model& m, Q4GState& g, int li) {
     }
     g.wdec_frozen = true; return true;
 }
-// every expert of layer li written out as bf16 [m][n] (gate/up: experts 0 .. E-1 from xbf, then down), once per group read
-// layer by layer: the products of its blocks then read bf16 weights (q4_xgb) instead of decoding them per block and group
-static bool q4_xbf_layer(Q4Model& m, int li) {
-    Q4Gpu& K = *m.qg; GpuBackend& G = *m.gpu; const fm_q4_config& c = m.c; const Q4Layer& Ly = m.L[li];
-    if (!q4_xbf_ok(K)) return true;
-    if (!K.xbf) {
-        K.xbf_gu = ((size_t)2 * c.inter * c.hidden * 2 + 255) & ~(size_t)255; K.xbf_dn = ((size_t)c.hidden * c.inter * 2 + 255) & ~(size_t)255;
-        size_t fr = 0, tot = 0; G.api.cuMemGetInfo(&fr, &tot);
-        const size_t need = (size_t)c.n_exp * (K.xbf_gu + K.xbf_dn);
-        if ((double)fr < (double)need + 1.5e9 || !q4_galloc(G, K.allocs, K.xbf, need)) { K.xbf_fail = true; K.xbf = 0; set_err(""); return true; }
-    }
-    for (int e = 0; e < c.n_exp; e++) {
-        const FE8* Ms[2] = { Ly.gu[e], Ly.dn[e] };
-        for (int q = 0; q < 2; q++) {
-            FXJobHost h = q4_tmpl(K, Ms[q], q ? c.inter : c.hidden);
-            CUdeviceptr W = K.xbf + (q ? (CUdeviceptr)((size_t)c.n_exp * K.xbf_gu + (size_t)e * K.xbf_dn) : (CUdeviceptr)((size_t)e * K.xbf_gu));
-            const bool by_pair = K.f_unpack2 && h.n % 64 == 0 && (size_t)h.npairs * 64 == (size_t)h.n;
-            const unsigned units = (unsigned)(((h.m + 31) / 32) * (size_t)(by_pair ? h.npairs : h.nseg)); void* args[] = { &h, &W };
-            if (!G.check(G.launch(by_pair ? K.f_unpack2 : K.f_unpack, (units + 7) / 8, 1, 1, 256, 1, 1, 0, FM_SCOMP(G), args), "q4_unpack")) { set_err(G.err); return false; }
-            G.n_launch++;
-        }
-    }
-    K.xbf_layer = li; return true;
-}
 static int q4_read_layers(const Q4Model& m);
 static bool q4_gsuper_alloc(Q4Model& m, Q4State& S, size_t rows) {
     Q4GState& g = *S.g; if (g.s_rows >= rows) return true;
@@ -5225,7 +5106,7 @@ static void q4_gsuper_rows(Q4State& S, int ch, bool on) {
 static int q4_read_layers(const Q4Model& m) {
     const Q4Gpu& K = *m.qg; if (K.read_layers >= 0) return K.read_layers;
     for (uint8_t t : K.tier) if (t == 2 || t == 5) return 8192;
-    return q4_xbf_ok(K) ? 8192 : 0;                     // (the bf16 experts of a layer: written once per group)
+    return 0;
 }
 // blocks Ns (each one fits, q4_gblock_fits) of the tokens tok, from S.pos; the state does not move (the caller advances it
 // chunk by chunk with the MTP entries). Returns 0, 1 when the group cannot be read this way (the caller reads block by block)
@@ -5283,11 +5164,9 @@ static int q4_gsuper(Q4Model& m, Q4State& S, const int32_t* tok, const std::vect
     const Q4BlkPtr own = q4_blk_get(g); std::vector<Q4Inj> prev(Bmax);
     q4_tl_blk = &g;
     struct Reset { Q4GState& g; ~Reset() { q4_tl_blk = nullptr; g.wdec_frozen = false; g.wdec_used = 0; g.wdec_map.clear(); } } reset{ g };
-    const bool pf_ok = !g.stream && !K.prof;
-    struct XbfReset { Q4Gpu& K; ~XbfReset() { K.xbf_layer = -1; } } xbf_reset{ K };              // (a state on its own stream: other states share the copy stream)
+    const bool pf_ok = !g.stream && !K.prof;              // (a state on its own stream: other states share the copy stream)
     for (int li = 0; li < L; li++) {
         if (!q4_blas_layer_prep(m, g, li)) return -1;
-        if (!q4_xbf_layer(m, li)) return -1;
         if (!q4_xc_wait(m)) return -1;
         bool pf_done = false;
         for (const Blk& b : bl) {
