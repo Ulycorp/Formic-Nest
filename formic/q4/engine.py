@@ -312,7 +312,10 @@ class Q4Engine:
             extra = 0.65e6 * (1024 - 256)
             # only with experts in host memory: with every expert on the card the larger blocks gave 2 to 4 % (RTX 5090) and each new
             # block size is a CUDA graph to capture per decoding state, which a server with agents pays again and again
-            blk1024 = bool(getattr(self, "_blk_auto", False)) and xcb > 0 and not (tiers.get(pl.TIERS[3]) or od_gb > 0 or float(summary.get("od_bytes", 0.0)) > 0)
+            # NOT ON BY DEFAULT YET (FORMIC_Q4_READ_BLOCK_AUTO=1 to try it): taking the buffers from the expert cache made the native
+            # placement load experts on demand on a 12 GB card simulated on an RTX 5090 (block reading off, 90 tokens/s instead of 460).
+            # FORMIC_Q4_READ_BLOCK=1024 by hand gave x1.8 to x2 there when the card had room for the buffers: to measure on a real RTX 3060.
+            blk1024 = os.environ.get("FORMIC_Q4_READ_BLOCK_AUTO") == "1" and bool(getattr(self, "_blk_auto", False)) and xcb > 0 and not (tiers.get(pl.TIERS[3]) or od_gb > 0 or float(summary.get("od_bytes", 0.0)) > 0)
             if blk1024:
                 if xcb - extra >= 0.5 * xcb: xcb -= extra
                 else: blk1024 = False
