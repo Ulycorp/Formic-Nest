@@ -23,11 +23,12 @@ def main():
     ap.add_argument("--park-dir", default=None); ap.add_argument("--ctx", type=int, default=40960)
     ap.add_argument("--convs", type=int, default=8); ap.add_argument("--turns", type=int, default=4); ap.add_argument("--sys", type=int, default=2000)
     ap.add_argument("--min-len", type=int, default=2000); ap.add_argument("--max-len", type=int, default=30000); ap.add_argument("--gen", type=int, default=64)
-    ap.add_argument("--seed", type=int, default=7)
+    ap.add_argument("--seed", type=int, default=7); ap.add_argument("--fast", action="store_true", help="the default (fast) prompt reading instead of the exact one")
     ap.add_argument("--layers", type=int, default=None, help="tests only: truncated graph"); ap.add_argument("--plan", default="auto"); ap.add_argument("--od-gb", type=float, default=0.0)
     a = ap.parse_args()
     sys.path.insert(0, os.path.abspath(a.root))
-    os.environ["FORMIC_Q4_READ_TC"] = "0"; os.environ.setdefault("FORMIC_FX_CACHE", "1")
+    if not a.fast: os.environ["FORMIC_Q4_READ_TC"] = "0"                 # exact reading (comparable token for token); --fast: the default
+    os.environ.setdefault("FORMIC_FX_CACHE", "1")
     import numpy as np
     from formic.api.engine import Engine
     from formic.api.backend_q4 import Q4Backend
