@@ -2151,7 +2151,7 @@ __device__ __forceinline__ void mma_bf16_k16(float* d, u32 a0, u32 a1, u32 a2, u
 }
 extern "C" __global__ void __launch_bounds__(128) q4_xgt(MkG a) {
     __shared__ __align__(16) u16 Ws[64 * XGT_LD];
-    __shared__ __align__(16) u16 Xs[128 * XGT_LD];              // up to 128 tokens of a group (q4_grp with GS = 128)
+    __shared__ __align__(16) u16 Xs[64 * XGT_LD];
     const MkP& p = a.p;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, tt = warp >> 1, hh = warp & 1, gi8 = lane >> 2, ti = lane & 3;
     const Q4GrpE* GE = (const Q4GrpE*)(a.grp + 16); const int* pairs = a.grp + 16 + 3 * p.npair;
@@ -2166,14 +2166,14 @@ extern "C" __global__ void __launch_bounds__(128) q4_xgt(MkG a) {
         const int row = 64 * rt + 32 * tt + lane, dtile = 2 * rt + tt; const bool active = row < J.m;
         const float hs = active ? J.hs[row] : 0.f;
         const int c = ge.c, NT = (c + 7) >> 3, npairs = J.npairs, nseg = J.nseg;
-        // staging of the inputs: thread tid -> token tid, the 64 columns of the pair
-        const bool sok = tid < c;
-        const int kp = sok ? pairs[ge.s + tid] : 0;
-        const float* xr = p.X + (size_t)(p.xpair ? kp : kp / p.KK) * p.ldx;
-        u32* xw = (u32*)(Xs + (size_t)tid * XGT_LD);
-        float acc[16][4];
+        // staging of the inputs: thread tid -> token tid >> 1, 32 columns (tid & 1) of the pair
+        const int st = tid >> 1, sh = tid & 1; const bool sok = st < c;
+        const int kp = sok ? pairs[ge.s + st] : 0;
+        const float* xr = p.X + (size_t)(p.xpair ? kp : kp / p.KK) * p.ldx + 32 * sh;
+        u32* xw = (u32*)(Xs + (size_t)st * XGT_LD + 32 * sh);
+        float acc[8][4];
 #pragma unroll
-        for (int n = 0; n < 16; n++) { acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.f; }
+        for (int n = 0; n < 8; n++) { acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.f; }
         // decode state: F1XV wide / escape streams (wi, ei), F1X4 escape records (ei); reset at each segment (whole pairs)
         const int spp = kd == 2 ? (J.sbk >> 3) : (J.sbk >> 3);
         u32 wi = 0u, ei = 0u;
@@ -2230,26 +2230,25 @@ extern "C" __global__ void __launch_bounds__(128) q4_xgt(MkG a) {
                 }
             }
             // the inputs of the pair (fp32 -> bf16); then the decoded weights
-            u32 xo[32];
+            u32 xo[16];
             if (sok) {
                 const float4* xp = (const float4*)(xr + 64 * (size_t)pp);
 #pragma unroll
-                for (int i = 0; i < 16; i++) { const float4 v = __ldg(xp + i); xo[2 * i] = fy_pk(v.x, v.y); xo[2 * i + 1] = fy_pk(v.z, v.w); }
+                for (int i = 0; i < 8; i++) { const float4 v = __ldg(xp + i); xo[2 * i] = fy_pk(v.x, v.y); xo[2 * i + 1] = fy_pk(v.z, v.w); }
+            } else {
+#pragma unroll
+                for (int i = 0; i < 16; i++) xo[i] = 0u;
             }
             __syncthreads();                                      // the previous pair's products are done with Ws / Xs
 #pragma unroll
-            for (int i = 0; i < 4; i++) ((uint4*)wrow)[i] = make_uint4(o[4 * i], o[4 * i + 1], o[4 * i + 2], o[4 * i + 3]);
-            if (sok) {
-#pragma unroll
-                for (int i = 0; i < 8; i++) ((uint4*)xw)[i] = make_uint4(xo[4 * i], xo[4 * i + 1], xo[4 * i + 2], xo[4 * i + 3]);
-            }
+            for (int i = 0; i < 4; i++) { ((uint4*)wrow)[i] = make_uint4(o[4 * i], o[4 * i + 1], o[4 * i + 2], o[4 * i + 3]); ((uint4*)xw)[i] = make_uint4(xo[4 * i], xo[4 * i + 1], xo[4 * i + 2], xo[4 * i + 3]); }
             __syncthreads();
 #pragma unroll
             for (int ks = 0; ks < 4; ks++) {
                 u32 a0, a1, a2, a3;
                 ldsm_x4(a0, a1, a2, a3, Ws + (size_t)(16 * warp + (lane & 15)) * XGT_LD + 16 * ks + 8 * (lane >> 4));
 #pragma unroll
-                for (int n = 0; n < 16; n++) {
+                for (int n = 0; n < 8; n++) {
                     if (n >= NT) break;
                     u32 b0, b1;
                     ldsm_x2(b0, b1, Xs + (size_t)(8 * n + (lane & 7)) * XGT_LD + 16 * ks + 8 * ((lane >> 3) & 1));
@@ -2259,7 +2258,7 @@ extern "C" __global__ void __launch_bounds__(128) q4_xgt(MkG a) {
         }
         // rows 16 warp + gi8 (+ 8), tokens 8 n + 2 ti (+ 1)
 #pragma unroll
-        for (int n = 0; n < 16; n++) {
+        for (int n = 0; n < 8; n++) {
             if (n >= NT) break;
 #pragma unroll
             for (int e = 0; e < 4; e++) {
@@ -4376,7 +4375,7 @@ static bool q4_gmoe_blk(Q4Model& m, Q4State& S, int li, int B, std::vector<Q4Inj
     const int s13 = mg ? 1 : D.seg13, s2 = mg ? 1 : D.seg2;
     const int nu13 = (2 * I + 31) / 32 * s13, nu2 = (H + 31) / 32 * s2; const CUdeviceptr P1 = s13 > 1 ? g.bPE1 : 0, P2 = s2 > 1 ? g.bPE2 : 0;
     if (D.n_xc && !q4_xc_run(m, D, g.bSEL, np, K.xc_carver == &g ? K.xc_n_pf : 0)) return false;
-    Q4GrpPH gp{ g.bSEL, kinds, D.t13, g.bGRP, np, c.n_exp, (mg && K.f_xgt && D.xgt_ok) ? 128 : tc ? 64 : 8, 0 };
+    Q4GrpPH gp{ g.bSEL, kinds, D.t13, g.bGRP, np, c.n_exp, tc ? 64 : 8, 0 };
     const CUfunction f_fw = tc ? K.f_fwc : K.f_fwg, f_fv = tc ? K.f_fvc : K.f_fvg;
     if (!q4_launch(m, "q4_grp", K.f_grp, 1, 1, 256, &gp)) return false;
     const int w = K.ewT(T); const uint64_t gmax = K.fwm_gridT(T, G.sms) * (8 / w);
