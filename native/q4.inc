@@ -864,6 +864,15 @@ FM_API int fm_q4_state_load(void* p, void* s, const void* buf, int64_t n) {
     if (S.sn_pos > h.pos) S.sn_pos = -1;                           // the built-in snapshot was taken after this position: its tokens are forgotten
     return S.pos;
 }
+// experts per token (top-k of the router) for every later pass: set before the decoding states are first used (their pair
+// buffers are sized with it: a smaller value than at their creation still works, a larger one does not)
+FM_API int fm_q4_set_top_k(void* p, int k) {
+    Q4Model& m = Q4(p);
+    if (k < 1 || k > 64 || k > m.c.n_exp) { set_err("experts per token: 1 to 64, at most the number of experts"); return -1; }
+    m.c.top_k = k;
+    if (m.gpu) m.gpu->graph_epoch++;                               // graphs captured with another top-k are never launched again
+    return 0;
+}
 FM_API int fm_q4_state_pos(void* s) { return ((Q4State*)s)->pos; }
 FM_API int fm_q4_state_mtp_n(void* s) { return ((Q4State*)s)->mtp_n; }
 FM_API int fm_q4_state_set_mtp_n(void* s, int n) { Q4State& S = *(Q4State*)s; if (n < 0 || n > S.mtp_n) { set_err("bad MTP entry count"); return -1; } S.mtp_n = n; return 0; }

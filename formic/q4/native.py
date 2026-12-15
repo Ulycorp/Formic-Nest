@@ -51,7 +51,7 @@ def lib():
             "fm_q4_forward_ids": ([vp, vp, vp, i32, vp, vp, i32, i32], i32),
             "fm_q4_embed_cache": ([vp, ctypes.c_char_p, i32], i32),
             "fm_q4_ple_warm": ([vp, i32], i32), "fm_q4_set_spec": ([vp, f32, i32], None), "fm_q4_set_ondemand": ([vp, ctypes.c_double, ctypes.c_double], None),
-            "fm_q4_set_xcache": ([vp, ctypes.c_double], None), "fm_q4_xc_stats": ([vp, ctypes.POINTER(ctypes.c_double), i32, i32], i32),
+            "fm_q4_set_top_k": ([vp, i32], i32), "fm_q4_set_xcache": ([vp, ctypes.c_double], None), "fm_q4_xc_stats": ([vp, ctypes.POINTER(ctypes.c_double), i32, i32], i32),
             "fm_q4_spec_prefill": ([vp, vp, vp, i32, i32, vp, vp], i32), "fm_q4_spec_step": ([vp, vp, vp, i32, i32, vp, vp, vp], i32),
             "fm_q4_spec_prefill_logits": ([vp, vp, vp, i32, vp], i32),
             "fm_q4_feed": ([vp, vp, vp, i32, i32], i32), "fm_q4_vision_open": ([vp, ctypes.c_char_p, i32], i32), "fm_q4_has_vision": ([vp], i32),
@@ -106,9 +106,11 @@ def make_config(config_json, layers=None):
 class Q4Model(qn.Model):
     """Formic V2 package opened by the core. Same cache layout as the other models: <cache>/fe8_index_v1.bin, <cache>/fv1/."""
 
-    def __init__(self, core_dir, cache_dir, config, threads=0, page_bytes=65536, check_crc=False, mtp_dir=None, layers=None):
+    def __init__(self, core_dir, cache_dir, config, threads=0, page_bytes=65536, check_crc=False, mtp_dir=None, layers=None, top_k=None):
         self.pkg = core_dir; self.cache = cache_dir; self.package = Q4Package(core_dir, config=config)
-        self.c, self.cfg = make_config(self.package.config, layers)
+        self.c, self.cfg = make_config(self.package.config, layers); self.top_k_model = int(self.c["top_k"])
+        if top_k:                                                   # experts per token other than the model's (formic.q4.engine: experts)
+            self.cfg.top_k = int(top_k); self.c = dict(self.c); self.c["top_k"] = int(top_k)
         os.makedirs(cache_dir, exist_ok=True); self.mtp_dir = mtp_dir; self._states = []; self.ple = None
         L = lib()
         if int(threads) <= 0:
@@ -262,6 +264,11 @@ class Q4Model(qn.Model):
     def gpu_nop(self, n=700, blocks=1, graph=True, reps=50):
         """Microseconds per launch of an empty kernel (n launches in a CUDA graph, or direct): the floor of a launch."""
         return float(lib().fm_q4_gpu_nop(self.h, int(n), int(blocks), 1 if graph else 0, int(reps)))
+
+    def set_top_k(self, k):
+        """experts per token for every later pass (before the decoding states are first used)"""
+        if lib().fm_q4_set_top_k(self.h, int(k)) != 0: raise RuntimeError(qn._err())
+        self.c = dict(self.c); self.c["top_k"] = int(k)
 
     def gpu_option(self, name, value=None, compile=False):
         """Set one switch of the GPU graph live (value None: back to the environment / default). Same tokens whatever the value."""

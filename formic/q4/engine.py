@@ -202,7 +202,7 @@ def feed_prompt(m, S, toks, next_tok, cancel=None, chunk=256, on_progress=None):
 class Q4Engine:
     def __init__(self, pkg, cache, gpu=False, plan="auto", threads=0, ctx=4096, mtp=True, layers=None, counts=None, vram_gb=0.0, od_gb=0.0,
                  fixed_share=0.0, costs=None, device=0, ple_warm=None, log=None, vision=True, image_max_pixels=None, profile="auto", side_ctx=0, min_ctx=0,
-                 drafter=None, side_n=1):
+                 drafter=None, side_n=1, experts=None):
         """pkg: the package directory (coeur/, table_ple_4bits/, annexes/); cache: the directory written by
         `python -m formic.q4.cli prepare`. plan: placement of the experts on the GPU -- auto (from the free VRAM and RAM), fx,
         fv2, host, demand, auto-demand (formic.q4.placement). profile: "auto" applies the machine profile written by
@@ -213,14 +213,21 @@ class Q4Engine:
         how many such side states the server may keep (--slots N: N - 1), each of side_ctx positions, all set aside.
         min_ctx: with ctx "fit", the context is never smaller than this (a card too small for every expert gets a usable
         context anyway: a few more experts go to host memory). drafter: directory of a DFlash2 drafter (formic.q4.dflash; GPU
-        only; or $FORMIC_Q4_DRAFTER): it proposes up to 7 drafts per pass instead of the MTP block."""
+        only; or $FORMIC_Q4_DRAFTER): it proposes up to 7 drafts per pass instead of the MTP block.
+        experts: experts per token (top-k of the router), or "auto" (default; or $FORMIC_Q4_EXPERTS): 12 when every expert is on
+        the card -- measured on SuperGPQA questions answered directly, +3.3 points (on 600 questions never used to choose it) and
+        -3 % of perplexity on maths solutions, for 1 to 3 % of writing speed on an RTX 5090 -- and the model's 8 when experts stay
+        in host memory or on the CPU (each token would then bring more experts over the bus)."""
         log = log or (lambda *a: None); t0 = time.perf_counter()
         self.side_auto = side_ctx == "auto"; self.side_ctx = 0 if self.side_auto else int(side_ctx or 0); self.side_n = max(1, int(side_n or 1))
         self.pkg = pkg; self.cache = cache; self.layers = layers; auto_ctx = ctx in (None, 0, "0", "auto"); fit_ctx = ctx == "fit"
         self.ctx = 4096 if (auto_ctx or fit_ctx) else int(ctx); self.ctx_fit = None
         core = os.path.join(pkg, "coeur"); mdl = os.path.join(pkg, "annexes", "modele"); cfg = os.path.join(mdl, "config.json")
         mdir = os.path.join(pkg, "annexes", "mtp") if (mtp and os.path.isdir(os.path.join(pkg, "annexes", "mtp"))) else None
-        self.m = q4n.Q4Model(core, cache, cfg, threads=threads, mtp_dir=mdir, layers=layers)
+        ex = str(experts if experts not in (None, "") else os.environ.get("FORMIC_Q4_EXPERTS", "auto")).strip().lower()
+        self.experts_auto = ex == "auto" and bool(gpu)
+        k0 = 12 if self.experts_auto else (int(ex) if ex.isdigit() and int(ex) > 0 else None)
+        self.m = q4n.Q4Model(core, cache, cfg, threads=threads, mtp_dir=mdir, layers=layers, top_k=k0)
         try: self.m.open_cache()
         except RuntimeError as ex:
             if mdir and "mtp." in str(ex):                        # the views of the cache are those of another MTP block
@@ -302,6 +309,11 @@ class Q4Engine:
             self.device = self.m.gpu_graph(device=device, plan=plan_arr); self.placement = dict(summary, rapport=self.m.placement)
             log(f"GPU: {self.device} | placement: {json.dumps(self.placement, default=float)}")
             ex_ = summary.get("experts") or {}; out = {k: v for k, v in ex_.items() if k in (pl.TIERS[2], pl.TIERS[3], pl.TIERS[5])}
+            if self.experts_auto:                             # 12 experts per token only when the card holds every expert
+                off = sum((summary.get("share_of_uses") or {}).get(k, 0.0) for k in out) if out else 0.0
+                if off >= 0.005: self.m.set_top_k(self.m.top_k_model)
+                log(f"experts per token: {self.m.c['top_k']} " + ("(every expert on the card: 12 instead of the model's 8)" if off < 0.005 else
+                    f"(the model's {self.m.top_k_model}: {100 * off:.1f} % of the expert uses are off the card, 12 would bring more of them over the bus)"))
             if pl.TIERS[5] in ex_:
                 xs = self.m.xc_stats()
                 log(f"expert cache: {ex_[pl.TIERS[5]]} experts kept in host memory ({xs['host_bytes'] / 1e9:.1f} GB), {int(xs['slots'])} slots on the card "

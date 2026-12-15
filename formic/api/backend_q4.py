@@ -160,7 +160,7 @@ class Q4Backend:
             self.eng = Q4Engine(self.pkg, self.cache, gpu=self.backend != "cpu", plan=o.get("plan", "auto"), threads=self.threads, ctx=self.ctx_size,
                                 mtp=o.get("mtp", True), layers=o.get("layers"), vram_gb=float(o.get("vram_gb", 0.0)), od_gb=float(o.get("od_gb", 0.0)),
                                 log=self.log, vision=o.get("vision", True), image_max_pixels=o.get("image_max_pixels"), profile=o.get("profile", "auto"),
-                                side_ctx=self._side_ctx_opt(), min_ctx=int(o.get("min_ctx") or 0), drafter=o.get("drafter"),
+                                side_ctx=self._side_ctx_opt(), min_ctx=int(o.get("min_ctx") or 0), drafter=o.get("drafter"), experts=o.get("experts"),
                                 side_n=max(1, (self.slots_max or 2) - 1))
         except Exception as ex:
             self.load_error = f"{type(ex).__name__}: {ex}"
