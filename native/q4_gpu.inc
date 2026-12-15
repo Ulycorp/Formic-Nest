@@ -1272,6 +1272,14 @@ extern "C" __global__ void __launch_bounds__(256) q4_unpack2(const FXJob J, u16*
 extern "C" __global__ void q4_rbf(float* Y, unsigned long long n) {
     for (unsigned long long k = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x; k < n; k += (unsigned long long)gridDim.x * blockDim.x) Y[k] = bf16r(Y[k]);
 }
+// the PLE rows of the chunks of a stage, contiguous: row r = chunk r / 8 (bs1 bytes apart, rows after a 16-byte header, auxrec
+// floats apart), its first PE floats
+extern "C" __global__ void q4_pleg(const float* aux, unsigned long long bs1f, int auxrec, int PE, int rows, float* dst) {
+    for (unsigned long long k = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x; k < (unsigned long long)rows * PE; k += (unsigned long long)gridDim.x * blockDim.x) {
+        const int r = (int)(k / PE), j = (int)(k % PE);
+        dst[k] = aux[(unsigned long long)(r >> 3) * bs1f + 4 + (unsigned long long)(r & 7) * auxrec + j];
+    }
+}
 // fp32 rows (stride ldx) -> bf16 rows (stride n), the inputs of a cuBLAS product
 extern "C" __global__ void __launch_bounds__(256) q4_tobf(const float* X, int ldx, u16* Xb, int n, int rows) {
     const size_t tot = (size_t)rows * n;
@@ -2731,7 +2739,7 @@ struct Q4Gpu {
     int read_sub = 64;                                 // rows of a stage (a layer read stage by stage): 64, or 256 with cuBLAS (FORMIC_Q4_READ_SUB)
     std::unordered_map<const void*, CUdeviceptr> wkeep; size_t wkeep_bytes = 0;   // cuBLAS: bf16 copies of the dense matrices kept on the card
     uint64_t n_blas = 0, n_blas_miss = 0;              // products enqueued on cuBLAS / wide products left to the engine's kernels
-    CUfunction f_fvm = nullptr, f_hci = nullptr, f_amax[4] = { nullptr, nullptr, nullptr, nullptr }, f_topk[2] = { nullptr, nullptr }, f_qsc = nullptr, f_asc = nullptr, f_asm = nullptr, f_aval = nullptr, f_aout = nullptr, f_atc = nullptr, f_unpack = nullptr, f_unpack2 = nullptr, f_tobf = nullptr, f_rbf = nullptr, f_qsum = nullptr, f_xgt = nullptr; std::unordered_map<const FE8*, int> xv_off; int n_t4 = 0, n_fxv = 0; double fxv_exp_bytes = 0;
+    CUfunction f_fvm = nullptr, f_hci = nullptr, f_amax[4] = { nullptr, nullptr, nullptr, nullptr }, f_topk[2] = { nullptr, nullptr }, f_qsc = nullptr, f_asc = nullptr, f_asm = nullptr, f_aval = nullptr, f_aout = nullptr, f_atc = nullptr, f_unpack = nullptr, f_unpack2 = nullptr, f_tobf = nullptr, f_rbf = nullptr, f_qsum = nullptr, f_xgt = nullptr, f_pleg = nullptr; std::unordered_map<const FE8*, int> xv_off; int n_t4 = 0, n_fxv = 0; double fxv_exp_bytes = 0;
     // tier 3: experts loaded on demand. FV2 blobs uploaded from the page cache into an LRU cache of VRAM slots when the
     // routing of a layer asks for them (the pass then stops at each routing: one synchronisation per layer)
     struct OdSlot { int row = -1, e = -1; uint64_t tick = 0; };
@@ -2791,7 +2799,8 @@ struct Q4GState {
     // MTP entries of a block computed with it (q4_gmtp_blk): normalised streams / MX, normalised embeddings (stage rows), the
     // embeddings of the next tokens and the MTP pass inputs of the block (and their pinned staging); blk_mtp: the last block did them
     int w_rows = 0;                                     // rows of the stage buffers (w*)
-    CUdeviceptr wPKEY = 0, wPVAL = 0;                   // PLE keys / values of a stage (one strided-batched GEMM each)
+    CUdeviceptr wPKEY = 0, wPVAL = 0, wPROW = 0;        // (wPROW: the PLE rows of the stage, contiguous)
+                      // PLE keys / values of a stage (one strided-batched GEMM each)
     CUdeviceptr wQSC = 0;                               // indexer dot products of a stage, one tile of Q4_QSC_GT groups (cuBLAS scores)
     CUdeviceptr wIQN = 0, wSCG = 0;                     // indexer queries and group scores of a whole stage (the selection in one launch)
     CUdeviceptr wHNM = 0, wEN = 0, bME = 0, bMAUX = 0; float* bme_h = nullptr; uint8_t* bmaux_h = nullptr; bool mtp_blk_ok = false, blk_mtp = false;
@@ -3012,6 +3021,7 @@ static bool q4_gpu_compile(Q4Model& m) {
     if (a.cuModuleGetFunction(&K.f_rbf, K.mod, "q4_rbf") != 0) K.f_rbf = nullptr;
     K.blas_rbf = q4_env_int("FORMIC_Q4_READ_RBF", 0) != 0;      // off: same fidelity over 64 positions on an RTX 3060 (KL 0.0074 / 0.0046)
     if (a.cuModuleGetFunction(&K.f_qsum, K.mod, "q4_qsum") != 0) K.f_qsum = nullptr;
+    if (a.cuModuleGetFunction(&K.f_pleg, K.mod, "q4_pleg") != 0) K.f_pleg = nullptr;
     if (G.cc_major < 8 || q4_env_int("FORMIC_Q4_READ_XGT", 1) == 0 || a.cuModuleGetFunction(&K.f_xgt, K.mod, "q4_xgt") != 0) K.f_xgt = nullptr;
 
     // the split Gated DeltaNet of the block reading (CUDA, state column in registers): without it q4_gdn reads the blocks
@@ -4478,7 +4488,8 @@ static bool q4_gblk_alloc(Q4Model& m, Q4State& S, int chunks) {
             { &g.wQR, rows * QD }, { &g.wVIS, rows * (size_t)(c.idx_budget + c.idx_group) }, { &g.wNVIS, rows },
             { &g.wIQN, rows * (size_t)c.idx_heads * c.idx_hd }, { &g.wSCG, rows * (size_t)(g.max_ctx / c.idx_group + 1) },
             { &g.wQSC, K.read_blas ? rows * (size_t)c.idx_heads * Q4_QSC_GT : 0 },
-            { &g.wPKEY, (c.ple_layer > 0 && K.read_blas) ? rows * HC : 0 }, { &g.wPVAL, (c.ple_layer > 0 && K.read_blas) ? rows * (size_t)H : 0 } };
+            { &g.wPKEY, (c.ple_layer > 0 && K.read_blas) ? rows * HC : 0 }, { &g.wPVAL, (c.ple_layer > 0 && K.read_blas) ? rows * (size_t)H : 0 },
+            { &g.wPROW, (c.ple_layer > 0 && K.read_blas) ? rows * (size_t)c.ple_embed : 0 } };
         bool okw = true;
         for (auto& e : w) if (okw && !q4_balloc(m, g, *e.p, std::max<size_t>(e.n, 16) * 4)) okw = false;
         g.wide_ok = okw; g.w_rows = okw ? (int)rows : 0; if (!okw) set_err("");
@@ -4581,15 +4592,17 @@ static bool q4_qsc_blas(Q4Model& m, Q4GState& g, int slot, int N, int cgc) {
 }
 static bool q4_ple_batch(Q4Model& m, Q4GState& g, const Q4GLayer& D, int ch0, int B) {
     Q4Gpu& K = *m.qg; const fm_q4_config& c = m.c; GpuBackend& G = *m.gpu;
-    if (!K.read_blas || !K.read_tc || !g.blas || !g_q4blas.gemm_sb || !g.wPKEY || !g.wPVAL || !K.f_rbf || B * Q4_TG > g.w_rows) return false;
-    const int H = c.hidden, HC = c.hc_count * H, PE = c.ple_embed, TG = Q4_TG; const float al = 1.f, be = 0.f;
-    const CUdeviceptr rows = g.bAUX + (CUdeviceptr)((size_t)ch0 * g.bs[1] + 16); const long long sB = (long long)(g.bs[1] / 4);
+    if (!K.read_blas || !K.read_tc || !g.blas || !g.wPKEY || !g.wPVAL || !g.wPROW || !K.f_rbf || !K.f_pleg || B * Q4_TG > g.w_rows) return false;
+    const int H = c.hidden, HC = c.hc_count * H, PE = c.ple_embed, TG = Q4_TG, N = B * TG; const float al = 1.f, be = 0.f;
+    {   CUdeviceptr src = g.bAUX + (CUdeviceptr)((size_t)ch0 * g.bs[1]), dst = g.wPROW; unsigned long long bs1f = g.bs[1] / 4; int ar = g.auxrec, pe = PE, nr = N;
+        void* args[] = { &src, &bs1f, &ar, &pe, &nr, &dst };
+        if (!G.check(G.launch(K.f_pleg, (unsigned)std::min<long long>(4096, ((long long)N * PE + 255) / 256), 1, 1, 256, 1, 1, 0, FM_SCOMP(G), args), "q4_pleg")) { set_err(G.err); return false; } G.n_launch++; }
     int st;
     { Q4PScope ps(G, K, "q4_dense_ple"); g_q4blas.set_stream(g.blas, FM_SCOMP(G));
-      st = g_q4blas.gemm_sb(g.blas, 1, 0, HC, TG, PE, &al, (const void*)D.ple_key, 0, PE, 0ll, (const void*)rows, 0, g.auxrec, sB, &be, (void*)g.wPKEY, 0, HC, (long long)TG * HC, B, 75, -1);
-      if (st == 0) st = g_q4blas.gemm_sb(g.blas, 1, 0, H, TG, PE, &al, (const void*)D.ple_value, 0, PE, 0ll, (const void*)rows, 0, g.auxrec, sB, &be, (void*)g.wPVAL, 0, H, (long long)TG * H, B, 75, -1); }
-    if (st != 0) { g_q4blas.gemm_sb = nullptr; return false; }       // not available here: per chunk from now on
-    CUdeviceptr Y[2] = { g.wPKEY, g.wPVAL }; const unsigned long long ne[2] = { (unsigned long long)B * TG * HC, (unsigned long long)B * TG * H };
+      st = g_q4blas.gemm(g.blas, 1, 0, HC, N, PE, &al, (const void*)D.ple_key, 0, PE, (const void*)g.wPROW, 0, PE, &be, (void*)g.wPKEY, 0, HC, 75, -1);
+      if (st == 0) st = g_q4blas.gemm(g.blas, 1, 0, H, N, PE, &al, (const void*)D.ple_value, 0, PE, (const void*)g.wPROW, 0, PE, &be, (void*)g.wPVAL, 0, H, 75, -1); }
+    if (st != 0) return false;
+    CUdeviceptr Y[2] = { g.wPKEY, g.wPVAL }; const unsigned long long ne[2] = { (unsigned long long)N * HC, (unsigned long long)N * H };
     for (int i = 0; i < 2; i++) { CUdeviceptr y = Y[i]; unsigned long long n_ = ne[i]; void* args[] = { &y, &n_ };
         if (!G.check(G.launch(K.f_rbf, (unsigned)std::min<unsigned long long>(8192, (n_ + 255) / 256), 1, 1, 256, 1, 1, 0, FM_SCOMP(G), args), "q4_rbf")) { set_err(G.err); return false; } G.n_launch++; }
     return true;
@@ -4613,7 +4626,7 @@ static bool q4_gblock_layer(Q4Model& m, Q4State& S, int sg, int ch0, int B, int 
     const int GW = q4_row_group(K, W, N);
     // 1. [PLE], injection of the previous MoE, norms of the attention hyper-connection (and its injection weights)
     if (Ly.ple || GW == TG) {
-        // the PLE keys / values of every chunk of the stage by two strided-batched GEMMs (the rows of a chunk follow its
+        // the PLE keys / values of every chunk of the stage by one GEMM each on the rows gathered (q4_pleg; the rows of a chunk follow its
         // header; the chunks are bs[1] apart): before, two GEMMs of 8 rows per chunk (RTX 3060, 8K: 0.29 s of 8.9)
         const bool pb = Ly.ple && q4_ple_batch(m, g, D, ch0, B);
         for (int ch = 0; ch < B; ch++) {
