@@ -301,7 +301,9 @@ class Q4Engine:
             # RTX 3060: 0.88 GB of state with its block buffers for 16 384 positions, +0.09 GB over a prompt of 4 096 tokens; with
             # 0.35 GB of margin 83 MB stayed free after that prompt)
             reserve = 0.2e9 + self.kv_bytes() + self._df_bytes
-            if float(summary.get("xc_bytes", 0.0)) > 0: reserve = 0.5e9 + 1.08 * self.kv_bytes() + self.side_bytes() + self.block_bytes() + self._df_bytes
+            # (+0.3 GB since the cuBLAS reading, the layer-by-layer groups and the block MTP: 41 graphs per block size and cuBLAS's
+            # own allocations ran out of memory at a graph launch on an RTX 3060 with 0.5 GB)
+            if float(summary.get("xc_bytes", 0.0)) > 0: reserve = float(os.environ.get("FORMIC_Q4_XC_MARGIN_GB", "0.8")) * 1e9 + 1.08 * self.kv_bytes() + self.side_bytes() + self.block_bytes() + self._df_bytes
             self.m.set_ondemand(od_gb * 1e9 if od_gb > 0 else float(summary.get("od_bytes", 0.0)), reserve)
             # prompts read by blocks of 1 024 rows instead of 256 on cards of 10 GB and more (measured on an RTX 5090, 2026-12-15: +13 to
             # +16 % of reading with every expert on the card, x1.8 to x2 with a 12 GB card simulated: each expert of host memory is
