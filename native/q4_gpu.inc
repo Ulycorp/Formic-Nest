@@ -2708,7 +2708,7 @@ static void q4_read_switches(Q4Model& m) {
     K.read_wx = q4_env_int("FORMIC_Q4_READ_WX", 1) != 0;
     K.read_rows = q4_env_int("FORMIC_Q4_READ_ROWS", 1) != 0;
     { const int w = q4_env_int("FORMIC_Q4_READ_WIDE", K.read_tc ? 32 : K.read_wx ? 64 : 8); K.read_wide = (w == 8 || w == 16 || w == 32 || w == 64) ? w : 0; }
-    { const int rb = q4_env_int("FORMIC_Q4_READ_BLOCK", 256); K.read_block = rb <= Q4_TG ? 0 : std::min(1024, (rb / Q4_TG) * Q4_TG); }
+    { const int rb = q4_env_int("FORMIC_Q4_READ_BLOCK", 256); K.read_block = rb <= Q4_TG ? 0 : std::min(4096, (rb / Q4_TG) * Q4_TG); }
 }
 static bool q4_gpu_compile(Q4Model& m) {
     GpuBackend& G = *m.gpu; CudaApi& a = G.api; Q4Gpu& K = *m.qg;
@@ -3938,7 +3938,7 @@ static int q4_gchunk(Q4Model& m, Q4State& S, const int32_t* tok, int T, const fl
 // Same kernels on the same inputs in an order that respects every dependency: the bits of the pass-by-pass reading. What
 // the block brings is what can then be shared between its rows: an expert selected by several tokens is decoded once
 // (q4_gmoe_blk). The buffers that live across the layers are kept per chunk (Q4GState::b*); the others are scratch.
-static const int Q4_BLK_MAX = 1024;               // FORMIC_Q4_READ_BLOCK up to this (the default stays 256: 0.26 GB of buffers per state)
+static const int Q4_BLK_MAX = 4096;               // FORMIC_Q4_READ_BLOCK up to this (the default stays 256: 0.26 GB of buffers per state)
 static const int Q4_SUB = 64;                   // (historical) rows of a stage; the stage size in force is Q4Gpu::read_sub (FORMIC_Q4_READ_SUB)
 // the routed experts of layer `li` for the B chunks of a block at once, grouped by expert, then what q4_moe_b leaves per chunk
 // (shared down product, injection of the chunk). The per-chunk buffers are contiguous over the block: pair k of chunk ch is
