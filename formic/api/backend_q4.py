@@ -119,6 +119,7 @@ class Q4Session:
     def __init__(self, name, state, owned, ctx=0):
         self.name = name; self.owned = owned; self.slots = [Q4Slot("main", state, ctx, owned)]; self.side_failed = False
         self.parked = []             # Q4Parked: conversations waiting in host memory (or on disk) for a state
+        self.park_pool = []          # host buffers of conversations put back into a state, reused by the next parkings (pages already touched)
 
     @property
     def S(self): return self.slots[0].S
@@ -272,7 +273,7 @@ class Q4Backend:
         try:
             if slot.S.pos != len(slot.fed): return False           # what the slot says it holds is not what the state holds
             if slot.S.park_bytes() > max(self.park_budget, self.park_disk if self.park_dir else 0.0): return False
-            blob = slot.S.park()
+            blob = slot.S.park(self._pool_take(slot.S.park_bytes()))
         except (RuntimeError, MemoryError) as ex:
             self.counters["park_failures"] += 1; self.log(f"[parking] the {slot.name} conversation was not kept: {ex}"); return False
         for q in list(sess.parked):                                # an older copy of the same conversation (a prefix of it) goes
@@ -280,6 +281,22 @@ class Q4Backend:
         p = Q4Parked(slot, blob); sess.parked.append(p); self.parked_bytes += p.nbytes; self.counters["parks"] += 1
         self._park_budget(keep=p)
         return True
+
+    def _pool_take(self, n):
+        """the smallest reusable parking buffer of at least n bytes (taken out of the pool), else None"""
+        pool = getattr(self, "park_pool", None)
+        if not pool: return None
+        fit = [b for b in pool if b.size >= n]
+        if not fit: return None
+        b = min(fit, key=lambda x: x.size); pool.remove(b); return b
+
+    def _pool_put(self, blob):
+        """keep the buffer of a conversation put back into a state for the next parking (at most 3, the largest kept)"""
+        pool = getattr(self, "park_pool", None)
+        if pool is None or blob is None: return
+        b = blob.base if getattr(blob, "base", None) is not None and getattr(blob.base, "size", 0) >= blob.size else blob
+        if not hasattr(b, "size"): return
+        pool.append(b); pool.sort(key=lambda x: -x.size); del pool[3:]
 
     def _forget(self, sess, p):
         if p in sess.parked: sess.parked.remove(p)
@@ -313,6 +330,7 @@ class Q4Backend:
         """put a parked conversation back into the slot dst (whose own conversation was taken care of)"""
         dst.S.unpark(p.data())
         dst.fed = p.fed; dst.gen = p.gen; dst.cks = p.cks; dst.hot = p.hot; dst.used = time.time()
+        if p.blob is not None: self._pool_put(p.blob)
         self._forget(sess, p); self.counters["unparks"] += 1; self.counters["tokens_unparked"] += len(dst.fed)
 
     def _best_parked(self, sess, keys, images, pos, how):

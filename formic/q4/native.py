@@ -325,6 +325,19 @@ def _p(a):
     return a.ctypes.data_as(ctypes.c_void_p) if a is not None else None
 
 
+def _host_buffer(n):
+    """n bytes of host memory for a parked state: anonymous memory with transparent huge pages where the system allows them
+    (Linux, madvise mode). Touching fresh 4 KB pages costs seconds per GB on some hosts (vast.ai pod, 2026-12-15: 2.9 s for
+    0.87 GB, 0.72 s with 2 MB pages, 0.07 s for pages already touched: the server reuses its parking buffers)."""
+    try:
+        import mmap
+        mm = mmap.mmap(-1, max(1, int(n)))
+        if hasattr(mm, "madvise") and hasattr(mmap, "MADV_HUGEPAGE"): mm.madvise(mmap.MADV_HUGEPAGE)
+        return np.frombuffer(mm, np.uint8)[:n]
+    except Exception:
+        return np.empty(n, np.uint8)
+
+
 class Q4State:
     """Decoding state of the native graph (per-layer recurrent states, KV caches, PLE context); CPU or device copy."""
 
@@ -468,12 +481,14 @@ class Q4State:
 
     def park_bytes(self): return int(lib().fm_q4_state_park_bytes(self.m.h, self.h))
 
-    def park(self):
+    def park(self, out=None):
         """The whole state at its current position as bytes (numpy uint8): the checkpoint (67 MB) and the caches of every
-        position (about 27 KB each for Qwen4-35B-A3B). unpark() puts it into any state of this model whose context holds it."""
-        n = self.park_bytes(); buf = np.empty(n, np.uint8)
-        if lib().fm_q4_state_park(self.m.h, self.h, _p(buf), n) != n: raise RuntimeError(qn._err())
-        return buf
+        position (about 27 KB each for Qwen4-35B-A3B). unpark() puts it into any state of this model whose context holds it.
+        out: a buffer to reuse (a view of its first bytes is returned when it is large enough): host pages already touched,
+        which a new buffer is not (measured on a vast.ai pod: 11 s to park 0.87 GB into new 4 KB pages, 0.1 s to restore it)."""
+        n = self.park_bytes(); buf = out if (out is not None and out.size >= n) else _host_buffer(n)
+        if lib().fm_q4_state_park(self.m.h, self.h, _p(buf), int(buf.size)) != n: raise RuntimeError(qn._err())
+        return buf[:n]
 
     def unpark(self, buf):
         """This state becomes the parked one (the conversation it held is forgotten); returns its position."""

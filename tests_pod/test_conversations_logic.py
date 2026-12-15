@@ -29,7 +29,7 @@ class FakeState:
         self.toks = self.toks[:n]; return n
     def fork_from(self, src, n, ck): self.toks = list(src.toks[:n]); return self.load(ck)
     def park_bytes(self): return 8 * (len(self.toks) + 2) + 4096
-    def park(self): return np.array([7777, len(self.toks)] + self.toks + [0] * 512, np.int64)
+    def park(self, out=None): return np.array([7777, len(self.toks)] + self.toks + [0] * 512, np.int64)
     def unpark(self, buf):
         assert int(buf[0]) == 7777; n = int(buf[1])
         if n > self.max_ctx: raise RuntimeError("park: the state is too small")
