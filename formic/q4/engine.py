@@ -300,34 +300,33 @@ class Q4Engine:
             # memory (tier 5) also the buffers of the block reading and a margin for what grows with the reading (measured on an
             # RTX 3060: 0.88 GB of state with its block buffers for 16 384 positions, +0.09 GB over a prompt of 4 096 tokens; with
             # 0.35 GB of margin 83 MB stayed free after that prompt)
+            # Blocks of 1 024 rows (an expert's weights decoded once for 4 times more tokens): the default on cards of 10 GB and
+            # more, never with experts loaded on demand (no block reading there). Decided before the reserve below, which then
+            # holds their buffers (block_bytes reads self._rb_plan): with experts in host memory they come out of the expert
+            # cache (the experts of a group read layer by layer are copied once per group: the cache matters for the writing);
+            # else out of the free VRAM, checked once the weights are placed. FORMIC_Q4_READ_BLOCK_AUTO=0: blocks of 256.
+            tiers = summary.get("experts") or {}
+            blk1024 = os.environ.get("FORMIC_Q4_READ_BLOCK_AUTO", "1") != "0" and bool(getattr(self, "_blk_auto", False)) and not (tiers.get(pl.TIERS[3]) or od_gb > 0 or float(summary.get("od_bytes", 0.0)) > 0)
+            self._rb_plan = 1024 if blk1024 else None
             reserve = 0.2e9 + self.kv_bytes() + self._df_bytes
             # (+0.3 GB since the cuBLAS reading, the layer-by-layer groups and the block MTP: 41 graphs per block size and cuBLAS's
             # own allocations ran out of memory at a graph launch on an RTX 3060 with 0.5 GB)
-            if float(summary.get("xc_bytes", 0.0)) > 0: reserve = float(os.environ.get("FORMIC_Q4_XC_MARGIN_GB", "0.8")) * 1e9 + 1.08 * self.kv_bytes() + self.side_bytes() + self.block_bytes() + self._df_bytes
+            if float(summary.get("xc_bytes", 0.0)) > 0: reserve = float(os.environ.get("FORMIC_Q4_XC_MARGIN_GB", "1.0" if blk1024 else "0.8")) * 1e9 + 1.08 * self.kv_bytes() + self.side_bytes() + self.block_bytes() + self._df_bytes
             self.m.set_ondemand(od_gb * 1e9 if od_gb > 0 else float(summary.get("od_bytes", 0.0)), reserve)
             # prompts read by blocks of 1 024 rows instead of 256 on cards of 10 GB and more (measured on an RTX 5090, 2026-12-15: +13 to
             # +16 % of reading with every expert on the card, x1.8 to x2 with a 12 GB card simulated: each expert of host memory is
             # copied once per block, 4 times less often). Their buffers (+0.5 GB) never move experts to a slower tier: with experts in
             # host memory they come out of the expert cache; with every expert on the card only if the card has room left; never with
             # experts computed in host memory or loaded on demand (no block reading there).
-            tiers = summary.get("experts") or {}; xcb = float(os.environ.get("FORMIC_Q4_XC_GB", 0)) * 1e9 or float(summary.get("xc_bytes", 0.0))
-            # Blocks of 1 024 rows (an expert's weights decoded once for 4 times more tokens): the default on cards of 10 GB and
-            # more, never with experts loaded on demand (no block reading there). Their buffers: with experts in host memory, out
-            # of the expert cache (the experts of a group read layer by layer are copied once per group, so the cache matters for
-            # the writing only); else out of the free VRAM, checked once the weights are placed. 0.2 GB when every expert of the
-            # card is F1XV (merged units, no partials: the plans with experts in host memory), 0.5 GB otherwise.
-            # FORMIC_Q4_READ_BLOCK_AUTO=0: blocks of 256.
-            extra = (0.2e9 if xcb > 0 else 0.65e6 * (1024 - 256)) + 0.016e6 * (1024 - 256)
-            blk1024 = os.environ.get("FORMIC_Q4_READ_BLOCK_AUTO", "1") != "0" and bool(getattr(self, "_blk_auto", False)) and not (tiers.get(pl.TIERS[3]) or od_gb > 0 or float(summary.get("od_bytes", 0.0)) > 0)
-            if blk1024 and xcb > 0:
-                if xcb - extra >= 0.5 * xcb: xcb -= extra
-                else: blk1024 = False
+            xcb = float(os.environ.get("FORMIC_Q4_XC_GB", 0)) * 1e9 or float(summary.get("xc_bytes", 0.0))
+            extra = 0.0                                        # (the reserve above holds the buffers of the blocks of 1 024)
             self.m.set_xcache(xcb)
             self.device = self.m.gpu_graph(device=device, plan=plan_arr); self.placement = dict(summary, rapport=self.m.placement)
             log(f"GPU: {self.device} | placement: {json.dumps(self.placement, default=float)}")
             if blk1024 and xcb <= 0 and not auto_ctx:          # every expert on the card: the room left must hold the context asked for too
-                try: blk1024 = self.m.gpu_info()["free"] - 1.08 * self.kv_bytes() - self.side_bytes() - self.block_bytes() - extra > 1.0e9
+                try: blk1024 = self.m.gpu_info()["free"] - 1.08 * self.kv_bytes() - self.side_bytes() - self.block_bytes() > 1.0e9
                 except Exception: blk1024 = False
+                if not blk1024: self._rb_plan = None
             if blk1024: self.m.gpu_option("FORMIC_Q4_READ_BLOCK", 1024)
             self.blk1024 = blk1024
             # cuBLAS prompt reading: bf16 copies of the dense matrices kept on the card (about 3.2 GB) when it has the room for them
@@ -359,7 +358,7 @@ class Q4Engine:
                 # automatic context: the positions that fit in the VRAM left once the weights are placed (measured, not
                 # estimated), the plan having been made for the minimum context -- no speed is traded for context. A larger
                 # context is a choice: --ctx N, and the plan then moves experts out of their fastest format to make room.
-                fixed = 0.30e9 + 0.30e9 + (extra if blk1024 else 0.0)   # the rest of a state, its snapshot, the buffers (blocks of 1 024 rows); a margin
+                fixed = 0.30e9 + 0.30e9 + (0.65e6 * (1024 - 256) if blk1024 else 0.0)   # the rest of a state, its snapshot, the buffers (blocks of 1 024 rows); a margin
                 total = int(max(4096, min(self.max_positions, (self.m.gpu_info()["free"] - fixed) // self.bytes_per_position())))
                 if self.side_auto and total >= 24576:     # the side state takes a fifth of the positions (at most 32 768) and its own buffers
                     self.side_ctx = min(32768, total // (4 + self.side_n)); total -= self.side_n * (self.side_ctx + int(0.25e9 // self.bytes_per_position()))
@@ -424,7 +423,8 @@ class Q4Engine:
         # card gave that room to the experts and read every product with the engine kernels (RTX 3060, 15 Dec.: 0 cuBLAS products)
         try:
             # (the block size: the model's once its kernels exist, else what FORMIC_Q4_READ_BLOCK will make it)
-            rm = self.m.read_mode(); rb = int(rm.get("block") or min(4096, max(256, int(os.environ.get("FORMIC_Q4_READ_BLOCK", "256") or 256)))); card = self.m.gpu_card()
+            rm = self.m.read_mode(); card = self.m.gpu_card()
+            rb = int(getattr(self, "_rb_plan", None) or rm.get("block") or min(4096, max(256, int(os.environ.get("FORMIC_Q4_READ_BLOCK", "256") or 256))))
             # cuBLAS is decided when the kernels are compiled, after this estimate: what it will be (Tensor Cores, sm_80 and later)
             blas_on = rm.get("cublas") or (card[1] >= 80 and os.environ.get("FORMIC_Q4_READ_BLAS", "1") != "0" and os.environ.get("FORMIC_Q4_READ_TC", "1") != "0")
             blas = 0.25e9 + 0.016e6 * max(0, rb - 256) if blas_on else 0.0
