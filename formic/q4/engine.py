@@ -330,7 +330,7 @@ class Q4Engine:
                 if self.m.read_mode().get("cublas") and xcb <= 0:
                     cap = float(os.environ.get("FORMIC_Q4_BLAS_KEEP_GB", "8")) * 1e9
                     room = self.m.gpu_info()["free"] - (0.0 if auto_ctx else 1.08 * self.kv_bytes() + self.side_bytes()) - self.block_bytes() - float(os.environ.get("FORMIC_Q4_BLAS_KEEP_MARGIN_GB", "1.5")) * 1e9
-                    if min(cap, room) > 0.5e9: self.blas_kept = self.m.blas_keep(min(cap, room))
+                    if min(cap, room) > 0.1e9: self.blas_kept = self.m.blas_keep(min(cap, room))
                     if self.blas_kept: log(f"prompt reading: {self.blas_kept / 1e9:.1f} GB of bf16 dense weights kept on the card")
             except Exception as ex:
                 log(f"bf16 dense weights not kept: {ex}")
