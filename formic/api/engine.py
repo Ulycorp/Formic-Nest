@@ -90,7 +90,7 @@ class Engine:
                 raise EngineError(f"model {model!r}: choose among {MODELS}")
             self.be = None
         self._ids = itertools.count(1); self._streams = {}; self._cancelled = set(); self._lock = threading.Lock()
-        self._q = queue.Queue(); self._worker = None; self.sessions = {}
+        self._q = queue.Queue(); self._worker = None; self._extra = []; self.sessions = {}
         self.batcher = None
         self.counters = dict(requests=0, completed=0, cancelled=0, errors=0, prompt_tokens=0, generated_tokens=0)
         self.load_seconds = 0.0
@@ -142,6 +142,10 @@ class Engine:
         if self._worker is None:
             self._worker = threading.Thread(target=self._run, name="formic-engine", daemon=True); self._worker.start()
         self.session("default")
+        # parallel agents (Formic V2): more workers, each request in its own decoding state on its own CUDA stream
+        npar = int(getattr(self.be, "parallel", 1) or 1)
+        while len(self._extra) < npar - 1:
+            t = threading.Thread(target=self._run_extra, name=f"formic-engine-{len(self._extra) + 2}", daemon=True); t.start(); self._extra.append(t)
         self.profile = None
         if self.options.get("profile", "auto") != "off":          # W6: the machine profile measured by tune(), if any
             from .tune import load_profile, apply_profile
@@ -154,6 +158,9 @@ class Engine:
         return self
 
     def close(self):
+        for _ in self._extra: self._q.put(None)
+        for t in self._extra: t.join()
+        self._extra = []
         if self._worker is not None:
             self._q.put(None); self._worker.join(); self._worker = None
         if self.be is not None:
@@ -261,7 +268,7 @@ class Engine:
     # ------------------------------------------------------------------ worker
     def _call(self, fn):
         """run fn on the worker thread (it owns the CUDA context) and return its result"""
-        if self._worker is None or threading.current_thread() is self._worker:
+        if self._worker is None or threading.current_thread() is self._worker or threading.current_thread() in self._extra:
             return fn()
         box = {}; ev = threading.Event()
         self._q.put(("call", fn, (box, ev))); ev.wait()
@@ -321,6 +328,25 @@ class Engine:
                 deferred.append(job)                  # a request the batch path does not take: alone, after the batch
                 continue
             self._serve(req, st)
+
+    def _run_extra(self):
+        """an extra worker (parallel agents): requests and calls from the same queue, the CUDA context made current first"""
+        if hasattr(self.be, "thread_init"):
+            try: self.be.thread_init()
+            except Exception as ex: self.log(f"[worker: {ex}]")
+        while True:
+            job = self._q.get()
+            if job is None:
+                return
+            kind, a, b = job
+            if kind == "call":
+                box, ev = b
+                try:
+                    box["r"] = a()
+                except BaseException as ex:
+                    box["err"] = ex
+                ev.set(); continue
+            self._serve(a, b)
 
     # ---- event helpers shared by the single path (_serve) and the batch path (formic/api/scheduler.py)
     def _emit(self, st, evs):

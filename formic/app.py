@@ -53,6 +53,8 @@ def _engine_args(p):
     p.add_argument("--side-ctx", default="auto", help=argparse.SUPPRESS)
     p.add_argument("--experts", default=None, metavar="N|auto", help="Formic V2 Flash: experts per token. auto (default): 12 when the card holds every expert "
                    "(better answers for 1 to 3 %% of speed), else the model's 8")
+    p.add_argument("--parallel", default=None, metavar="N|auto|off", help="Formic V2 Flash (serve): requests decoded at the same time, each in "
+                   "its own conversation state (auto, the default: as many as --slots when every expert fits on the card; off: one at a time)")
     p.add_argument("--slots", type=int, default=None, metavar="N", help="Formic V2 Flash (serve): conversations kept on the GPU at once: "
                    "the main one and N - 1 smaller ones (default: 2). Others wait in host memory, see --park-gb")
     p.add_argument("--slot-ctx", type=int, default=None, metavar="TOKENS", help="Formic V2 Flash (serve): context of each extra conversation "

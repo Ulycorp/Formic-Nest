@@ -39,7 +39,7 @@ every image token carries the identity of its image, so a new image never reuses
 
 Not served yet for this model (the request is refused with a clear message): logprobs, repetition / presence / frequency
 penalties, logit_bias, allowed / banned token lists, response_format json_object / json_schema, constrain_tools, video, audio."""
-import os, time, tempfile
+import os, time, tempfile, threading
 from .types import EngineError
 from .output import Q4Output
 
@@ -68,6 +68,7 @@ class Q4Slot:
         self.cks = []                # [(position, checkpoint)] by increasing position; each is a prefix of `fed`
         self.hot = set()             # positions of the checkpoints a request restarted from: they are thinned last
         self.used = 0.0
+        self.busy = False            # a request is being served in it (parallel agents: never chosen by another request then)
 
     def clear(self):
         self.S.reset(); self.fed = []; self.gen = 0; self.cks = []; self.hot = set()
@@ -119,13 +120,16 @@ class Q4Session:
     def __init__(self, name, state, owned, ctx=0):
         self.name = name; self.owned = owned; self.slots = [Q4Slot("main", state, ctx, owned)]; self.side_failed = False
         self.parked = []             # Q4Parked: conversations waiting in host memory (or on disk) for a state
-        self.park_pool = []          # host buffers of conversations put back into a state, reused by the next parkings (pages already touched)
 
     @property
     def S(self): return self.slots[0].S
 
     @property
     def fed(self): return self.slots[0].fed
+
+
+class _NoSlot(Exception):
+    """every decoding state that could take the request serves another one (parallel agents): the request waits"""
 
 
 class Q4Backend:
@@ -146,6 +150,13 @@ class Q4Backend:
         self.park_dir = o.get("park_dir") or None; self.park_disk = max(0.0, float(o.get("park_disk_gb") if o.get("park_disk_gb") is not None else 64)) * 1e9
         self.park_min = max(1, int(o.get("park_min") or 512))                                    # shorter conversations are cheaper to read again
         self.parked_bytes = 0; self.parked_disk_bytes = 0
+        self.park_pool = []          # host buffers of conversations put back into a state, reused by the next parkings (pages already touched)
+        # parallel agents: requests served at once, each in its own decoding state on its own CUDA stream (one copy of the weights).
+        # parallel "auto" (default): as many as the states (--slots) when every expert is on the card and no drafter is used; "off": 1.
+        self.parallel_opt = str(o.get("parallel", "auto") or "auto").lower(); self.parallel = 1
+        self._mu = threading.Condition(threading.RLock())     # slots, parking, checkpoints and counters: taken briefly by each request
+        self._vmu = threading.Lock()                          # the vision tower (images): one request at a time
+        self.currents = {}           # requests being served (for /health)
         self.current = None          # the request being served (for /health): phase, tokens read, tokens written
         self.counters = dict(reuse=0, checkpoint=0, fresh=0, forks=0, checkpoints_taken=0, tokens_reused=0, tokens_read=0, unpark=0,
                              parks=0, unparks=0, park_failures=0, parked_forgotten=0, parked_spilled=0, tokens_unparked=0)
@@ -179,6 +190,22 @@ class Q4Backend:
         self.depth = (int(o["depth"]) if o.get("depth") is not None else self.eng.depth_default) if (self.m.mtp_on or self.eng.drafter is not None) else 0
         # adaptive depth (drafts chained while their joint probability stays above): the profile's, unless a depth is imposed
         self.min_prob = float(o["min_prob"]) if o.get("min_prob") is not None else (self.eng.min_prob_default if o.get("depth") is None else 0.0)
+        self.m.set_spec(min_prob=self.min_prob if self.depth else 0.0)
+        self.parallel = 1
+        if self.parallel_opt not in ("off", "0", "1", "false", "no") and self.eng.gpu and self.eng.drafter is None and self.max_slots() > 1 and hasattr(self.eng.S, "bind_thread"):
+            try:
+                self.eng.S.bind_thread(True); self.eng.S.bind_thread(False)
+                want = self.max_slots() if self.parallel_opt in ("auto", "on", "true", "yes") else max(1, int(self.parallel_opt))
+                self.parallel = max(1, min(want, self.max_slots()))
+            except (RuntimeError, ValueError) as ex:
+                self.log(f"[parallel agents off: {ex}]")
+        if self.parallel > 1: self.log(f"[parallel agents: up to {self.parallel} requests decoded at once, one per decoding state]")
+
+    def thread_init(self):
+        """a new worker thread of the engine: make the CUDA context current on it (parallel agents)"""
+        if self.eng is not None and self.eng.gpu and hasattr(self.eng.S, "bind_thread"):
+            try: self.eng.S.bind_thread(False)
+            except RuntimeError: pass
 
     def _side_ctx_opt(self):
         """side_ctx for the engine: slots=1 has no side state; slot_ctx (or side_ctx) sizes the side states; else auto"""
@@ -215,6 +242,7 @@ class Q4Backend:
         return dict(kind=self.kind, model_id=self.model_id, sessions=self.sessions, ctx=self.eng.ctx if self.eng else None, side_ctx=self.side_ctx,
                     slots=self.max_slots() if self.eng else self.slots_max,
                     checkpoint_step=self.ck_step, checkpoints_max=self.ck_max, checkpoint_bytes=self.ck_bytes, prefix_reuse=dict(self.counters), current=self.current,
+                    parallel=self.parallel, requests_now=[dict(v) for v in list(self.currents.values())],
                     parking=dict(budget_bytes=self.park_budget, host_bytes=self.parked_bytes, disk_bytes=self.parked_disk_bytes, directory=self.park_dir,
                                  conversations=len(parked), on_disk=sum(1 for p in parked if p.path)))
 
@@ -345,7 +373,7 @@ class Q4Backend:
         """A slot for a conversation that leaves its state, or comes back from parking: an empty side slot, a new one, the least
         recently used side slot (its conversation parked), and with main_ok the main one last. fits(slot): the request fits;
         hold: positions the conversation already has."""
-        main = sess.slots[0]; ok = lambda sl: sl is not exclude and fits(sl) and hold + 2 <= sl.ctx
+        main = sess.slots[0]; ok = lambda sl: sl is not exclude and not sl.busy and fits(sl) and hold + 2 <= sl.ctx
         side = [sl for sl in sess.slots[1:] if ok(sl)]
         for sl in side:
             if not sl.fed: return sl
@@ -359,10 +387,12 @@ class Q4Backend:
         """checkpoint of a slot at its current position (kept sorted; the same position is not taken twice)"""
         pos = len(slot.fed)
         if pos < 16 or (slot.cks and slot.cks[-1][0] >= pos): return
-        blob = slot.S.checkpoint(); slot.cks.append((pos, blob)); self.ck_bytes = int(blob.nbytes); self.counters["checkpoints_taken"] += 1
-        if self.ck_max is None:                                   # a quarter of the free memory, 8 to 48 checkpoints
-            self.ck_max = int(max(8, min(48, 0.25 * self.eng.free_ram() / max(1, self.ck_bytes))))
-        self._thin()
+        blob = slot.S.checkpoint()                                # the slot's own state (its stream): outside the lock
+        with self._mu:
+            slot.cks.append((pos, blob)); self.ck_bytes = int(blob.nbytes); self.counters["checkpoints_taken"] += 1
+            if self.ck_max is None:                               # a quarter of the free memory, 8 to 48 checkpoints
+                self.ck_max = int(max(8, min(48, 0.25 * self.eng.free_ram() / max(1, self.ck_bytes))))
+            self._thin()
 
     def _thin(self, keep_recent=6):
         """Over the budget: drop, in the slot that has the most, the checkpoint whose neighbours are the closest (the coverage
@@ -385,7 +415,9 @@ class Q4Backend:
         # without a limit expects the context: it would otherwise be cut without notice at the end of the smaller slot)
         room = lambda sl: 0 if sl is main else max(head(sl), need if need is not None else sl.ctx // 2)
         fits = lambda sl: n + 2 + room(sl) <= sl.ctx
-        best = lambda: max(((sl, sl.plan(keys, images)) for sl in sess.slots), key=lambda v: (v[1][0], v[1][1] == "reuse", v[0] is main))
+        free = lambda: [sl for sl in sess.slots if not sl.busy]
+        if not free() and self._new_slot(sess) is None: raise _NoSlot()
+        best = lambda: max(((sl, sl.plan(keys, images)) for sl in free()), key=lambda v: (v[1][0], v[1][1] == "reuse", v[0] is main))
         src, (pos, how, ck, l) = best()
         # a parked conversation that the prompt continues further than any state: back into a state (an empty or the least
         # recently used side slot, the main one when it only fits there), then served there as if it had never left
@@ -416,6 +448,7 @@ class Q4Backend:
                 if sp is not None: dst = sp
                 else: self._take(sess, src)                        # served in src: the conversation it held is parked
         elif src is not main and not fits(src):
+            if main.busy: raise _NoSlot()                          # (parallel agents) the main state serves another request: wait for it
             dst = main; self._take(sess, main)                     # the side conversation outgrew its slot: it moves to the main one
         if dst is src:
             if how == "checkpoint": src.rollback(ck)
@@ -529,7 +562,8 @@ class Q4Backend:
     def generate(self, req, sess, on_events, cancelled):
         from ..q4.engine import run_generation, feed_prompt
         self._ready(); self.check(req)
-        pr = self.render(req); ids = pr.ids; keys = pr.keys; n = len(ids)
+        with self._vmu: pr = self.render(req)                  # images go through the vision tower one request at a time
+        ids = pr.ids; keys = pr.keys; n = len(ids)
         if n < 1:
             raise EngineError("empty prompt")
         if n + 2 > self.eng.ctx:
@@ -537,22 +571,46 @@ class Q4Backend:
                               f"goes up to {self.eng.max_positions})", code="context_length_exceeded")
         t0 = time.perf_counter(); images = [(im["start"], im["start"] + im["n"]) for im in (pr.images or [])] if pr.multimodal else []
         req_max = int(req.max_tokens); need = req_max if req_max < self.eng.ctx else None    # None: no limit (up to the context)
+        with self._mu:                                     # the slot: chosen, brought to the prompt and taken under the lock
+            while True:
+                try:
+                    slot, how, common = self._place(sess, keys, images, need); break
+                except _NoSlot:                            # (parallel agents) every state that could serve it is busy: wait
+                    if cancelled(): raise EngineError("cancelled while waiting for a decoding state", "server_error")
+                    self._mu.wait(timeout=1.0)
+                except RuntimeError as ex:
+                    for sl in sess.slots:                  # the parked conversations stay: they do not depend on the states
+                        if not sl.busy: sl.clear()
+                    raise EngineError(str(ex), "server_error")
+            slot.busy = True; slot.gen = 0                 # what the slot holds is now the prompt of this request
+            S = slot.S; ctx = slot.ctx; slot.used = time.time(); reused = len(slot.fed)
+            self.counters[how if how in self.counters else "checkpoint"] += 1; self.counters["tokens_reused"] += reused; self.counters["tokens_read"] += n - reused
+        par = self.parallel > 1
+        if par:
+            try: S.bind_thread(True)                       # this request's launches on the slot's own stream
+            except RuntimeError as ex:
+                with self._mu: slot.busy = False; self._mu.notify_all()
+                raise EngineError(str(ex), "server_error")
         try:
-            slot, how, common = self._place(sess, keys, images, need)
-        except RuntimeError as ex:
-            for sl in sess.slots: sl.clear()                       # the parked conversations stay: they do not depend on the states
-            raise EngineError(str(ex), "server_error")
-        slot.gen = 0                                       # what the slot holds is now the prompt of this request
-        S = slot.S; ctx = slot.ctx; slot.used = time.time(); reused = len(slot.fed)
+            return self._serve_slot(req, sess, slot, how, common, pr, ids, keys, n, images, S, ctx, reused, t0, on_events, cancelled)
+        finally:
+            if par:
+                try: S.bind_thread(False)
+                except RuntimeError: pass
+            with self._mu:
+                slot.busy = False; self.currents.pop(id(slot), None); self._mu.notify_all()
+
+    def _serve_slot(self, req, sess, slot, how, common, pr, ids, keys, n, images, S, ctx, reused, t0, on_events, cancelled):
+        from ..q4.engine import run_generation
         max_new = max(1, min(int(req.max_tokens), ctx - n - 2))
         parser = Q4Output(self.tok, ids, req.stop, None if req.tool_choice == "none" else req.tools)
-        self.counters[how if how in self.counters else "checkpoint"] += 1; self.counters["tokens_reused"] += reused; self.counters["tokens_read"] += n - reused
         stop_ids = set(self.tok.stop_ids) | {int(t) for t in (req.stop_token_ids or [])}
         samp = self.sampling(req); depth = 0 if req.speculation == "off" else self.depth
         seed = req.sampling.seed if req.sampling.seed is not None else int.from_bytes(os.urandom(4), "little")
         vis0 = self.eng.mm.vision_s if self.eng.mm else 0.0; nvis = 0
         cur = self.current = dict(request=getattr(req, "request_id", None), phase="reading", prompt_tokens=n, cache=reused, processed=0, generated=0, slot=slot.name,
                                   mode=how, started=time.time())
+        self.currents[id(slot)] = cur
 
         def progress(force=False):
             cur["processed"] = len(slot.fed) - reused; now = time.perf_counter()
@@ -564,7 +622,9 @@ class Q4Backend:
             if pr.multimodal:                              # 3D positions and visual features of the part about to be read
                 from ..q4.multimodal import InputError
                 try:
-                    cur["phase"] = "images"; nvis = self.eng.mm.arm(S, pr, len(slot.fed)); cur["phase"] = "reading"
+                    cur["phase"] = "images"
+                    with self._vmu: nvis = self.eng.mm.arm(S, pr, len(slot.fed))
+                    cur["phase"] = "reading"
                 except InputError as ex:
                     raise EngineError(str(ex))
             # ---- the prompt but its last token, by slices (a long prompt can be cancelled on the way), a checkpoint at every
@@ -592,7 +652,7 @@ class Q4Backend:
             def on_token(t):
                 cur["generated"] += 1
                 on_events([dict(kind="token", token_ids=[int(t)])] + parser.feed(t))
-            self.m.set_spec(min_prob=self.min_prob if depth else 0.0)
+            if self.parallel == 1: self.m.set_spec(min_prob=self.min_prob if depth else 0.0)   # parallel: set once at load (shared by the requests)
             out, stt, fed = run_generation(self.m, S, [ids[-1]], max_new, samp["temperature"], samp["top_p"], samp["top_k"], samp["min_p"], seed, depth,
                                            stop_ids, on_token, cancel=lambda: parser.stopped or cancelled(), draft_min_prob=self.min_prob if depth else 0.0,
                                            drafter=self.eng.drafter)
@@ -602,7 +662,10 @@ class Q4Backend:
             if slot is not sess.slots[0]:
                 # the side slot failed (on a card the experts fill, its buffers may not fit: "q4 alloc (VRAM)"): it is given up
                 # for the session, so the next requests are served in the main slot instead of failing the same way every time
-                sess.side_failed = True; sess.slots.remove(slot); self.log(f"[prefix] second slot given up: {ex}")
+                with self._mu:
+                    sess.side_failed = True
+                    if slot in sess.slots: sess.slots.remove(slot)
+                self.log(f"[prefix] second slot given up: {ex}")
                 try:
                     slot.S.close()
                 except Exception:
