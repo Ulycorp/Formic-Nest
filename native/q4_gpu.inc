@@ -2818,7 +2818,7 @@ static bool q4_gpu_compile(Q4Model& m) {
 
     // the split Gated DeltaNet of the block reading (CUDA, state column in registers): without it q4_gdn reads the blocks
     if (a.cuModuleGetFunction(&K.f_gdp, K.mod, "q4_gdp") != 0 || a.cuModuleGetFunction(&K.f_gdr, K.mod, "q4_gdr") != 0 || a.cuModuleGetFunction(&K.f_gdo, K.mod, "q4_gdo") != 0) K.f_gdp = K.f_gdr = K.f_gdo = nullptr;
-    if (a.cuModuleGetFunction(&K.f_gdrf, K.mod, "q4_gdrf") != 0) K.f_gdrf = nullptr;
+    if (q4_env_int("FORMIC_Q4_READ_GDRF", 1) == 0 || a.cuModuleGetFunction(&K.f_gdrf, K.mod, "q4_gdrf") != 0) K.f_gdrf = nullptr;
     for (int t = 1; t <= 8; t++) {
         if (!G.check(a.cuModuleGetFunction(&K.f_fw6[t], K.mod, ("q4_fw6_t" + std::to_string(t)).c_str()), "q4 get function")) { set_err(G.err); return false; }
         int nb = 0; K.fw6_occ[t] = a.cuOccupancyMaxActiveBlocksPerMultiprocessor && a.cuOccupancyMaxActiveBlocksPerMultiprocessor(&nb, K.f_fw6[t], 256, 0) == 0 && nb > 0 ? nb : 4;
