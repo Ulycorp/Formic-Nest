@@ -2184,13 +2184,11 @@ extern "C" __global__ void __launch_bounds__(128) q4_xgt(MkG a) {
         // decode state: F1XV wide / escape streams (wi, ei), F1X4 escape records (ei); reset at each segment (whole pairs)
         const int spp = kd == 2 ? (J.sbk >> 3) : (J.sbk >> 3);
         u32 wi = 0u, ei = 0u;
-        // the inputs of a pair are requested one pair ahead (before the products of the current one): their wait overlaps them
-        u32 xo[16];
-        if (sok) {
-            const float4* xp = (const float4*)xr;
+        // the inputs of a pair are requested one pair ahead (before the products of the current one, converted when they are
+        // stored): their wait overlaps the products
+        float4 xv[8];
 #pragma unroll
-            for (int i = 0; i < 8; i++) { const float4 v = __ldg(xp + i); xo[2 * i] = fy_pk(v.x, v.y); xo[2 * i + 1] = fy_pk(v.z, v.w); }
-        }
+        for (int i = 0; i < 8; i++) xv[i] = sok ? __ldg((const float4*)xr + i) : make_float4(0.f, 0.f, 0.f, 0.f);
         for (int pp = 0; pp < npairs; pp++) {
             if (spp > 0 && pp % spp == 0 && active) {
                 const int seg = pp / spp;
@@ -2245,15 +2243,15 @@ extern "C" __global__ void __launch_bounds__(128) q4_xgt(MkG a) {
             }
             __syncthreads();                                      // the previous pair's products are done with Ws / Xs
 #pragma unroll
-            for (int i = 0; i < 4; i++) { ((uint4*)wrow)[i] = make_uint4(o[4 * i], o[4 * i + 1], o[4 * i + 2], o[4 * i + 3]); ((uint4*)xw)[i] = sok ? make_uint4(xo[4 * i], xo[4 * i + 1], xo[4 * i + 2], xo[4 * i + 3]) : make_uint4(0u, 0u, 0u, 0u); }
+            for (int i = 0; i < 4; i++) {
+                ((uint4*)wrow)[i] = make_uint4(o[4 * i], o[4 * i + 1], o[4 * i + 2], o[4 * i + 3]);
+                ((uint4*)xw)[i] = make_uint4(fy_pk(xv[2 * i].x, xv[2 * i].y), fy_pk(xv[2 * i].z, xv[2 * i].w), fy_pk(xv[2 * i + 1].x, xv[2 * i + 1].y), fy_pk(xv[2 * i + 1].z, xv[2 * i + 1].w));
+            }
             __syncthreads();
-            if (sok && pp + 1 < npairs) {                         // the next pair's inputs
+            if (sok && pp + 1 < npairs) {                         // the next pair's inputs, in flight during the products
                 const float4* xp = (const float4*)(xr + 64 * (size_t)(pp + 1));
-                float4 v[8];
 #pragma unroll
-                for (int i = 0; i < 8; i++) v[i] = __ldg(xp + i);
-#pragma unroll
-                for (int i = 0; i < 8; i++) { xo[2 * i] = fy_pk(v[i].x, v[i].y); xo[2 * i + 1] = fy_pk(v[i].z, v[i].w); }
+                for (int i = 0; i < 8; i++) xv[i] = __ldg(xp + i);
             }
 #pragma unroll
             for (int ks = 0; ks < 4; ks++) {
