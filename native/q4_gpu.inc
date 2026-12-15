@@ -836,6 +836,19 @@ extern "C" __global__ void __launch_bounds__(1024) q4_qsc(QselP p) {
     }
     if (lane == 0) p.scg[(size_t)to * p.ldscg + g] = __fdiv_rn(sm, dv);
 }
+// the indexer scores of a stage from a GEMM (block reading with cuBLAS): C [(row, head)][group of the tile] = the dot products,
+// then score = sum over the heads of relu / sqrt(hd), as q4_qsc, for the complete groups of each row. grid (rows, chunks of 256)
+struct QsumP { const float* C; int ldc, ih, G, kmax, g0, ng; const int* pos; float* scg; int ldscg; float dv; };
+extern "C" __global__ void __launch_bounds__(256) q4_qsum(QsumP p) {
+    const int to = blockIdx.x, e = p.pos[0] + to, cg = (e + 1) / p.G;
+    if (cg <= p.kmax) return;
+    const int g1 = min(cg, p.g0 + p.ng);
+    for (int g = p.g0 + blockIdx.y * blockDim.x + threadIdx.x; g < g1; g += gridDim.y * blockDim.x) {
+        float sm = 0.f;
+        for (int h = 0; h < p.ih; h++) { const float d = p.C[((size_t)to * p.ih + h) * p.ldc + (g - p.g0)]; sm = __fadd_rn(sm, d > 0.f ? d : 0.f); }
+        p.scg[(size_t)to * p.ldscg + g] = __fdiv_rn(sm, p.dv);
+    }
+}
 // selection: one block of 1024 threads per query token. The threshold (the kmax-th largest score) is found on the score
 // bits (scores are >= +0, so their bit patterns are ordered), 4 bits per round from the top: every thread counts, among the
 // groups of its contiguous chunk, those at or above each of the 15 candidate prefixes; the counts are summed over the warp
@@ -2478,6 +2491,7 @@ struct GdrPH { q4p gv, gq, gk, gg, ssm, go; int32_t T, nk, nv, kd, vd; };
 struct GdoPH { q4p go, gz, gw, core; QRedH q; q4p conv; int32_t T, nk, nv, kd, vd, K, sig; float eps; };
 struct QprepPH { QRedH q, k, v; q4p IQ; int32_t ldiq; q4p qn, kn, iqn, ikn, rope; int32_t ldr; q4p Qr, Iqn, kc, vc, ik, kg, pos; int32_t T, nh, nkv, hd, rd, ih, ihd, G, t_out; float eps; };
 struct QselPH { q4p Iqn, kg, pos; int32_t t_out, ih, ihd, G, kmax; q4p scg; int32_t ldscg; q4p vis, nvis; int32_t ldvis; };
+struct QsumPH { q4p C; int32_t ldc, ih, G, kmax, g0, ng; q4p pos, scg; int32_t ldscg; float dv; };
 struct AttnPH4 { q4p Qr; QRedH q; q4p kc, vc, vis, nvis; int32_t ldvis; q4p pos; int32_t t_out, nh, nkv, hd, maxk, nbmax; float scale; q4p sc, part, core; int32_t ldcore; };
 struct RoutePH4 { q4p lgt, X; int32_t ldx, H, E, KK; q4p sel, wt, ord, cnt, sgw, sgv; QRedH g, u; q4p sa; int32_t SI; float rp; int32_t kmin; };
 struct EactPH { Q4MkH p; q4p act; int32_t I; };
@@ -2526,6 +2540,7 @@ struct Q4Gpu {
     bool read_tc = false;                              // block reading: dense products on the Tensor Cores (FORMIC_Q4_READ_TC)
     bool read_atc = true;                              // ... and the QSA attention of a stage in one Tensor-Core launch (q4_atc; FORMIC_Q4_READ_ATC=0: the four kernels)
     float route_p = 0.f; int route_kmin = 0;           // dynamic routing (FORMIC_Q4_ROUTE_P, FORMIC_Q4_ROUTE_KMIN; research): see q4_route
+    int qsc_blas = 1;                                   // block reading: the indexer scores by cuBLAS (FORMIC_Q4_READ_QBLAS=0: q4_qsc)
     int dense_blas = 1;                                 // block reading: the fp32 matrices by cuBLAS (FORMIC_Q4_READ_DBLAS=0: the engine kernel)
     bool read_bsel = true;                              // block reading: the indexer selection of a stage in one launch (FORMIC_Q4_READ_BSEL)
     int read_layers = -1;                               // rows of a group read layer by layer (FORMIC_Q4_READ_LAYERS; -1: automatic, 0: off)
@@ -2533,7 +2548,7 @@ struct Q4Gpu {
     int read_sub = 64;                                 // rows of a stage (a layer read stage by stage): 64, or 256 with cuBLAS (FORMIC_Q4_READ_SUB)
     std::unordered_map<const void*, CUdeviceptr> wkeep; size_t wkeep_bytes = 0;   // cuBLAS: bf16 copies of the dense matrices kept on the card
     uint64_t n_blas = 0, n_blas_miss = 0;              // products enqueued on cuBLAS / wide products left to the engine's kernels
-    CUfunction f_fvm = nullptr, f_hci = nullptr, f_amax[4] = { nullptr, nullptr, nullptr, nullptr }, f_topk[2] = { nullptr, nullptr }, f_qsc = nullptr, f_asc = nullptr, f_asm = nullptr, f_aval = nullptr, f_aout = nullptr, f_atc = nullptr, f_unpack = nullptr, f_unpack2 = nullptr, f_tobf = nullptr, f_rbf = nullptr; std::unordered_map<const FE8*, int> xv_off; int n_t4 = 0, n_fxv = 0; double fxv_exp_bytes = 0;
+    CUfunction f_fvm = nullptr, f_hci = nullptr, f_amax[4] = { nullptr, nullptr, nullptr, nullptr }, f_topk[2] = { nullptr, nullptr }, f_qsc = nullptr, f_asc = nullptr, f_asm = nullptr, f_aval = nullptr, f_aout = nullptr, f_atc = nullptr, f_unpack = nullptr, f_unpack2 = nullptr, f_tobf = nullptr, f_rbf = nullptr, f_qsum = nullptr; std::unordered_map<const FE8*, int> xv_off; int n_t4 = 0, n_fxv = 0; double fxv_exp_bytes = 0;
     // tier 3: experts loaded on demand. FV2 blobs uploaded from the page cache into an LRU cache of VRAM slots when the
     // routing of a layer asks for them (the pass then stops at each routing: one synchronisation per layer)
     struct OdSlot { int row = -1, e = -1; uint64_t tick = 0; };
@@ -2586,6 +2601,7 @@ struct Q4GState {
     // MTP entries of a block computed with it (q4_gmtp_blk): normalised streams / MX, normalised embeddings (stage rows), the
     // embeddings of the next tokens and the MTP pass inputs of the block (and their pinned staging); blk_mtp: the last block did them
     int w_rows = 0;                                     // rows of the stage buffers (w*)
+    CUdeviceptr wQSC = 0;                               // indexer dot products of a stage, one tile of Q4_QSC_GT groups (cuBLAS scores)
     CUdeviceptr wIQN = 0, wSCG = 0;                     // indexer queries and group scores of a whole stage (the selection in one launch)
     CUdeviceptr wHNM = 0, wEN = 0, bME = 0, bMAUX = 0; float* bme_h = nullptr; uint8_t* bmaux_h = nullptr; bool mtp_blk_ok = false, blk_mtp = false;
     GpuBackend* G = nullptr; int max_ctx = 0, maxk = 0, nbmax = 0;
@@ -2760,6 +2776,7 @@ static void q4_read_switches(Q4Model& m) {
     { const int v = q4_env_int("FORMIC_Q4_READ_LAYERS", -1); K.read_layers = v < 0 ? -1 : (v / Q4_TG) * Q4_TG; }
     K.read_bsel = q4_env_int("FORMIC_Q4_READ_BSEL", 1) != 0;
     K.dense_blas = q4_env_int("FORMIC_Q4_READ_DBLAS", 1) != 0 ? 1 : 0;
+    K.qsc_blas = q4_env_int("FORMIC_Q4_READ_QBLAS", 1) != 0 ? 1 : 0;
 }
 static bool q4_gpu_compile(Q4Model& m) {
     GpuBackend& G = *m.gpu; CudaApi& a = G.api; Q4Gpu& K = *m.qg;
@@ -2797,6 +2814,7 @@ static bool q4_gpu_compile(Q4Model& m) {
     if (a.cuModuleGetFunction(&K.f_unpack, K.mod, "q4_unpack") != 0 || a.cuModuleGetFunction(&K.f_tobf, K.mod, "q4_tobf") != 0) K.f_unpack = K.f_tobf = nullptr;
     if (a.cuModuleGetFunction(&K.f_unpack2, K.mod, "q4_unpack2") != 0) K.f_unpack2 = nullptr;
     if (a.cuModuleGetFunction(&K.f_rbf, K.mod, "q4_rbf") != 0) K.f_rbf = nullptr;
+    if (a.cuModuleGetFunction(&K.f_qsum, K.mod, "q4_qsum") != 0) K.f_qsum = nullptr;
 
     // the split Gated DeltaNet of the block reading (CUDA, state column in registers): without it q4_gdn reads the blocks
     if (a.cuModuleGetFunction(&K.f_gdp, K.mod, "q4_gdp") != 0 || a.cuModuleGetFunction(&K.f_gdr, K.mod, "q4_gdr") != 0 || a.cuModuleGetFunction(&K.f_gdo, K.mod, "q4_gdo") != 0) K.f_gdp = K.f_gdr = K.f_gdo = nullptr;
@@ -3995,6 +4013,7 @@ static int q4_gchunk(Q4Model& m, Q4State& S, const int32_t* tok, int T, const fl
 // Same kernels on the same inputs in an order that respects every dependency: the bits of the pass-by-pass reading. What
 // the block brings is what can then be shared between its rows: an expert selected by several tokens is decoded once
 // (q4_gmoe_blk). The buffers that live across the layers are kept per chunk (Q4GState::b*); the others are scratch.
+static const int Q4_QSC_GT = 4096;               // groups per tile of the cuBLAS indexer scores
 static const int Q4_BLK_MAX = 4096;               // FORMIC_Q4_READ_BLOCK up to this (the default stays 256: 0.26 GB of buffers per state)
 static const int Q4_SUB = 64;                   // (historical) rows of a stage; the stage size in force is Q4Gpu::read_sub (FORMIC_Q4_READ_SUB)
 // the routed experts of layer `li` for the B chunks of a block at once, grouped by expert, then what q4_moe_b leaves per chunk
@@ -4159,7 +4178,8 @@ static bool q4_gblk_alloc(Q4Model& m, Q4State& S, int chunks) {
             { &g.wYSD, rall * H }, { &g.wPSD, K.psd_seg * rall * H },
             { &g.wGV, rows * VD }, { &g.wGZ, rows * VD }, { &g.wGO, rows * VD }, { &g.wGQ, rows * (size_t)c.lin_nk * c.lin_dk }, { &g.wGK, rows * (size_t)c.lin_nk * c.lin_dk }, { &g.wGG, rows * nv * 2 },
             { &g.wQR, rows * QD }, { &g.wVIS, rows * (size_t)(c.idx_budget + c.idx_group) }, { &g.wNVIS, rows },
-            { &g.wIQN, rows * (size_t)c.idx_heads * c.idx_hd }, { &g.wSCG, rows * (size_t)(g.max_ctx / c.idx_group + 1) } };
+            { &g.wIQN, rows * (size_t)c.idx_heads * c.idx_hd }, { &g.wSCG, rows * (size_t)(g.max_ctx / c.idx_group + 1) },
+            { &g.wQSC, K.read_blas ? rows * (size_t)c.idx_heads * Q4_QSC_GT : 0 } };
         bool okw = true;
         for (auto& e : w) if (okw && !q4_galloc(G, g.allocs, *e.p, std::max<size_t>(e.n, 16) * 4, &g.dev_bytes)) okw = false;
         g.wide_ok = okw; g.w_rows = okw ? (int)rows : 0; if (!okw) set_err("");
@@ -4237,6 +4257,25 @@ static bool q4_hc_blk(Q4Model& m, Q4State& S, const Q4HC& h, int ch0, int B, int
 }
 // layer sg (0 .. L - 1) for the chunks [ch0, ch0 + B) of a block: from the injection of the previous MoE (prev) to the routing.
 // The stage buffers (w*) hold these chunks only, from their first row; the block buffers (b*) hold the whole block.
+// the indexer scores of the N stage rows (queries wIQN, positions from g.AUX) against the groups [0, cgc) of the cache slot, by
+// tiles of Q4_QSC_GT groups: an fp32 GEMM (the dot products) then q4_qsum. Before: q4_qsc, one warp per (row, group) with FFMA,
+// 0.46 s of 14.5 at 8K on an RTX 3060 and quadratic in the prompt. Returns false when it cannot (the caller uses q4_qsc).
+static bool q4_qsc_blas(Q4Model& m, Q4GState& g, int slot, int N, int cgc) {
+    Q4Gpu& K = *m.qg; const fm_q4_config& c = m.c; GpuBackend& G = *m.gpu;
+    if (!K.read_blas || !g.blas || !g.wQSC || !K.f_qsum || K.qsc_blas == 0 || N > g.w_rows) return false;
+    const int ih = c.idx_heads, ihd = c.idx_hd; const float al = 1.f, be = 0.f;
+    for (int g0 = 0; g0 < cgc; g0 += Q4_QSC_GT) {
+        const int ng = std::min(Q4_QSC_GT, cgc - g0); int st;
+        { Q4PScope ps(G, K, "lin_qsc");
+          g_q4blas.set_stream(g.blas, FM_SCOMP(G));
+          st = g_q4blas.gemm(g.blas, 1, 0, ng, N * ih, ihd, &al, (const void*)(g.kg[slot] + (CUdeviceptr)((size_t)g0 * ihd * 4)), 0, ihd, (const void*)g.wIQN, 0, ihd,
+                             &be, (void*)g.wQSC, 0, Q4_QSC_GT, 68 /* fp32 */, -1); }
+        if (st != 0) { K.qsc_blas = 0; return g0 == 0 ? false : (set_err("cuBLAS indexer scores failed"), false); }
+        QsumPH q{ g.wQSC, Q4_QSC_GT, ih, c.idx_group, c.idx_budget / c.idx_group, g0, ng, g.AUX, g.wSCG, g.max_ctx / c.idx_group + 1, __builtin_sqrtf((float)ihd) };
+        if (!q4_launch(m, "q4_qsum", K.f_qsum, (unsigned)N, (unsigned)std::max(1, std::min(16, (ng + 255) / 256)), 256, &q)) return false;
+    }
+    return true;
+}
 static bool q4_gblock_layer(Q4Model& m, Q4State& S, int sg, int ch0, int B, int W, bool beyond, std::vector<Q4Inj>& prev) {
     Q4Gpu& K = *m.qg; Q4GState& g = *S.g; const fm_q4_config& c = m.c; const Q4Layer& Ly = m.L[sg]; const Q4GLayer& D = K.L[sg];
     const int H = c.hidden, hc = c.hc_count, HC = hc * H, KK = c.top_k, SI = c.shared_inter, TG = Q4_TG, N = B * TG, E = c.n_exp;
@@ -4312,7 +4351,8 @@ static bool q4_gblock_layer(Q4Model& m, Q4State& S, int sg, int ch0, int B, int 
             chunk(0, cld);
             QselPH s{ g.wIQN, g.kg[Ly.slot], g.AUX, 0, c.idx_heads, c.idx_hd, c.idx_group, c.idx_budget / c.idx_group, g.wSCG, g.max_ctx / c.idx_group + 1, g.wVIS, g.wNVIS, ldvis };
             const int cgc = std::min(g.max_ctx / c.idx_group + 1, std::max(1, g.cg_cap));
-            if (!q4_launch(m, "q4_qsc", K.f_qsc, N, (unsigned)((cgc + 31) / 32), 1024, &s) || !q4_launch(m, "q4_qsel", K.f_qsel, N, 1, 1024, &s)) return done(false);
+            if (!q4_qsc_blas(m, g, Ly.slot, N, cgc) && !q4_launch(m, "q4_qsc", K.f_qsc, N, (unsigned)((cgc + 31) / 32), 1024, &s)) return done(false);
+            if (!q4_launch(m, "q4_qsel", K.f_qsel, N, 1, 1024, &s)) return done(false);
         }
         if (atc) {                                            // every row's caches and visible list are there: the attention of the N rows
             chunk(0, cld);                                    // AUX of the first chunk: the positions of the rows follow it
