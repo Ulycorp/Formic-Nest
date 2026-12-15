@@ -23,6 +23,15 @@ Only the history counts as thrown away, not the last answer: a harness sends it 
 conversation goes on in the main state however long that answer was (an agent that thinks 10 000 tokens per turn used to be
 copied to the side state and back). And the side state takes a request only when its answer fits there as asked (max_tokens,
 or half of the side state when the request sets no limit): it never cuts an answer that the main state would have let through.
+More conversations than states (option `slots`: N states, the main one and N - 1 side states of `slot_ctx` positions; default:
+the main state and one side state as above). A conversation that has to give its state to another one is PARKED: its whole
+state (fm_q4_state_park: recurrent states and the caches of every position, about 27 KB per position + 67 MB) goes to host
+memory, with its tokens and checkpoints, instead of being thrown away. A later request that continues it further than any
+state does is served after putting it back into a state (fm_q4_state_unpark: a fraction of a second for 32 768 positions,
+where reading them again took minutes); the answer is the one the conversation would have had in its own state, bit for bit.
+Parked conversations are kept within `park_gb` of host memory (default: a quarter of the free memory at load, at most 32 GB;
+0 = no parking), the least recently used first out -- to the directory `park_dir` when one is given (within `park_disk_gb`),
+else forgotten (they are then read again from the start, as before).
 
 Images and documents (formic/q4/multimodal.py): image parts (OpenAI image_url with a data: URL), file parts (PDF: text of each
 page, pages without text read as images; Word .docx; text files). The prefix of a conversation is compared on keys in which
@@ -30,7 +39,7 @@ every image token carries the identity of its image, so a new image never reuses
 
 Not served yet for this model (the request is refused with a clear message): logprobs, repetition / presence / frequency
 penalties, logit_bias, allowed / banned token lists, response_format json_object / json_schema, constrain_tools, video, audio."""
-import os, time
+import os, time, tempfile
 from .types import EngineError
 from .output import Q4Output
 
@@ -79,9 +88,37 @@ class Q4Slot:
         return (self.cks[best][0], "checkpoint", best, l) if best is not None else (0, "fresh", None, l)
 
 
+class Q4Parked:
+    """A conversation that gave its decoding state to another one: its whole state (fm_q4_state_park) in host memory, or in a
+    file of the parking directory, with what its slot knew (tokens, checkpoints). Q4Slot.plan works on it unchanged."""
+
+    def __init__(self, slot, blob):
+        self.name = slot.name; self.fed = list(slot.fed); self.gen = slot.gen; self.cks = list(slot.cks); self.hot = set(slot.hot)
+        self.used = slot.used or time.time(); self.blob = blob; self.path = None; self.nbytes = int(blob.nbytes); self.pos = len(self.fed)
+
+    plan = Q4Slot.plan
+
+    def data(self):
+        if self.blob is not None: return self.blob
+        import numpy as np
+        return np.fromfile(self.path, self.dtype)
+
+    def spill(self, d):
+        """to the parking directory (the host copy is freed)"""
+        os.makedirs(d, exist_ok=True); fd, path = tempfile.mkstemp(prefix="formic_park_", suffix=".bin", dir=d); os.close(fd)
+        self.dtype = self.blob.dtype; self.blob.tofile(path); self.path = path; self.blob = None
+
+    def forget(self):
+        if self.path:
+            try: os.remove(self.path)
+            except OSError: pass
+        self.blob = None; self.path = None
+
+
 class Q4Session:
     def __init__(self, name, state, owned, ctx=0):
         self.name = name; self.owned = owned; self.slots = [Q4Slot("main", state, ctx, owned)]; self.side_failed = False
+        self.parked = []             # Q4Parked: conversations waiting in host memory (or on disk) for a state
 
     @property
     def S(self): return self.slots[0].S
@@ -102,8 +139,15 @@ class Q4Backend:
         o = self.options
         self.ck_step = max(64, int(o.get("checkpoint_step") or 2048)); self.ck_max = int(o["checkpoints"]) if o.get("checkpoints") is not None else None
         self.fork_min = max(1, int(o.get("fork_min") or 2048)); self.side_ctx = o.get("side_ctx"); self.ck_bytes = 0
+        sl = o.get("slots"); self.slots_max = None if sl in (None, "", "auto") else max(1, int(sl))    # None: the main state + one side state
+        self.slot_ctx = o.get("slot_ctx")                                                        # positions of each side state (None: side_ctx)
+        pg = o.get("park_gb"); self.park_budget = None if pg in (None, "", "auto") else max(0.0, float(pg)) * 1e9   # None: from the free memory at load
+        self.park_dir = o.get("park_dir") or None; self.park_disk = max(0.0, float(o.get("park_disk_gb") if o.get("park_disk_gb") is not None else 64)) * 1e9
+        self.park_min = max(1, int(o.get("park_min") or 512))                                    # shorter conversations are cheaper to read again
+        self.parked_bytes = 0; self.parked_disk_bytes = 0
         self.current = None          # the request being served (for /health): phase, tokens read, tokens written
-        self.counters = dict(reuse=0, checkpoint=0, fresh=0, forks=0, checkpoints_taken=0, tokens_reused=0, tokens_read=0)
+        self.counters = dict(reuse=0, checkpoint=0, fresh=0, forks=0, checkpoints_taken=0, tokens_reused=0, tokens_read=0, unpark=0,
+                             parks=0, unparks=0, park_failures=0, parked_forgotten=0, parked_spilled=0, tokens_unparked=0)
 
     # ------------------------------------------------------------------ lifecycle
     def bind(self):
@@ -115,16 +159,34 @@ class Q4Backend:
             self.eng = Q4Engine(self.pkg, self.cache, gpu=self.backend != "cpu", plan=o.get("plan", "auto"), threads=self.threads, ctx=self.ctx_size,
                                 mtp=o.get("mtp", True), layers=o.get("layers"), vram_gb=float(o.get("vram_gb", 0.0)), od_gb=float(o.get("od_gb", 0.0)),
                                 log=self.log, vision=o.get("vision", True), image_max_pixels=o.get("image_max_pixels"), profile=o.get("profile", "auto"),
-                                side_ctx="auto" if self.side_ctx is None else self.side_ctx, min_ctx=int(o.get("min_ctx") or 0), drafter=o.get("drafter"))
+                                side_ctx=self._side_ctx_opt(), min_ctx=int(o.get("min_ctx") or 0), drafter=o.get("drafter"),
+                                side_n=max(1, (self.slots_max or 2) - 1))
         except Exception as ex:
             self.load_error = f"{type(ex).__name__}: {ex}"
             raise
         self.tok = self.eng.tok; self.eos = set(self.tok.stop_ids); self.m = self.eng.m; self.side_ctx = self.eng.side_ctx
+        from ..q4.native import Q4State
+        if (self.slots_max or 0) > 1 and not self.side_ctx:
+            self.log(f"[{self.slots_max} decoding states asked, but the context leaves no positions for the side states: one state "
+                     f"(give --slot-ctx, or a smaller --ctx)]")
+        if not Q4State.can_park(): self.park_budget = 0.0
+        elif self.park_budget is None: self.park_budget = min(32e9, 0.25 * self.eng.free_ram())
+        if self.park_budget: self.log(f"[parking: up to {self.park_budget / 1e9:.1f} GB of host memory for the conversations waiting for a state"
+                                      + (f", then {self.park_dir}" if self.park_dir else "") + "]")
         if o.get("auto_tune") and self.eng.gpu and self.eng.profile is None and o.get("profile", "auto") != "off":
             self.log("[no profile for this machine: automatic tuning]"); self.eng.auto_tune(log=self.log)
         self.depth = (int(o["depth"]) if o.get("depth") is not None else self.eng.depth_default) if (self.m.mtp_on or self.eng.drafter is not None) else 0
         # adaptive depth (drafts chained while their joint probability stays above): the profile's, unless a depth is imposed
         self.min_prob = float(o["min_prob"]) if o.get("min_prob") is not None else (self.eng.min_prob_default if o.get("depth") is None else 0.0)
+
+    def _side_ctx_opt(self):
+        """side_ctx for the engine: slots=1 has no side state; slot_ctx (or side_ctx) sizes the side states; else auto"""
+        if self.slots_max == 1: return 0
+        v = self.slot_ctx if self.slot_ctx not in (None, "", "auto") else self.side_ctx
+        return "auto" if v in (None, "", "auto") else int(v)
+
+    def max_slots(self):
+        return self.slots_max if self.slots_max is not None else (2 if self.side_ctx else 1)
 
     def _ready(self):
         if self.eng is None:
@@ -148,8 +210,12 @@ class Q4Backend:
                     load_seconds=round(e.load_s, 1))
 
     def info(self):
+        parked = [p for se in getattr(self, "_sessions", []) for p in se.parked]
         return dict(kind=self.kind, model_id=self.model_id, sessions=self.sessions, ctx=self.eng.ctx if self.eng else None, side_ctx=self.side_ctx,
-                    checkpoint_step=self.ck_step, checkpoints_max=self.ck_max, checkpoint_bytes=self.ck_bytes, prefix_reuse=dict(self.counters), current=self.current)
+                    slots=self.max_slots() if self.eng else self.slots_max,
+                    checkpoint_step=self.ck_step, checkpoints_max=self.ck_max, checkpoint_bytes=self.ck_bytes, prefix_reuse=dict(self.counters), current=self.current,
+                    parking=dict(budget_bytes=self.park_budget, host_bytes=self.parked_bytes, disk_bytes=self.parked_disk_bytes, directory=self.park_dir,
+                                 conversations=len(parked), on_disk=sum(1 for p in parked if p.path)))
 
     def decode(self, ids, skip_special=False):
         return self.tok.decode([int(t) for t in ids], skip_special) if self.tok else ""
@@ -170,6 +236,7 @@ class Q4Backend:
         return sess
 
     def release_session(self, sess):
+        for p in list(sess.parked): self._forget(sess, p)
         for sl in sess.slots:
             if sl.owned:
                 sl.S.close()
@@ -178,20 +245,97 @@ class Q4Backend:
 
     def reset(self, sess=None):
         if sess is not None:
+            for p in list(sess.parked): self._forget(sess, p)
             for sl in sess.slots:
                 sl.clear()
 
     # ------------------------------------------------------------------ checkpoints and slots
-    def _side(self, sess):
-        """the side slot of a session (created at its first use; None when the server has none or the device has no room)"""
-        if len(sess.slots) > 1: return sess.slots[1]
-        if not self.side_ctx or sess.side_failed: return None
+    def _new_slot(self, sess):
+        """one more side state for the session (up to max_slots; None when the server has none or the device has no room)"""
+        if len(sess.slots) >= self.max_slots() or not self.side_ctx or sess.side_failed: return None
         try:
             st = self.m.new_state(int(self.side_ctx)); st.set_read_block(64)       # half the block buffers of the main state
-            sess.slots.append(Q4Slot("side", st, self.side_ctx, True))
+            sl = Q4Slot("side" if len(sess.slots) == 1 else f"side{len(sess.slots)}", st, self.side_ctx, True); sess.slots.append(sl)
         except RuntimeError as ex:
-            sess.side_failed = True; self.log(f"[prefix] no second slot: {ex}"); return None
-        return sess.slots[1]
+            sess.side_failed = True; self.log(f"[prefix] no more decoding states ({len(sess.slots)}): {ex}"); return None
+        return sl
+
+    def _side(self, sess):
+        """the side slot of a session (created at its first use; None when the server has none or the device has no room)"""
+        return sess.slots[1] if len(sess.slots) > 1 else self._new_slot(sess)
+
+    # ------------------------------------------------------------------ parking (more conversations than states)
+    def _park(self, sess, slot):
+        """Keep the conversation a slot holds, whole, in host memory before the slot is given to another one. False when it is
+        not kept (parking off, too short to be worth it, no memory): the slot is then overwritten as before."""
+        if not self.park_budget or len(slot.fed) < self.park_min: return False
+        try:
+            if slot.S.pos != len(slot.fed): return False           # what the slot says it holds is not what the state holds
+            if slot.S.park_bytes() > max(self.park_budget, self.park_disk if self.park_dir else 0.0): return False
+            blob = slot.S.park()
+        except (RuntimeError, MemoryError) as ex:
+            self.counters["park_failures"] += 1; self.log(f"[parking] the {slot.name} conversation was not kept: {ex}"); return False
+        for q in list(sess.parked):                                # an older copy of the same conversation (a prefix of it) goes
+            if q.pos <= len(slot.fed) and _lcp(q.fed, slot.fed) == q.pos: self._forget(sess, q)
+        p = Q4Parked(slot, blob); sess.parked.append(p); self.parked_bytes += p.nbytes; self.counters["parks"] += 1
+        self._park_budget(keep=p)
+        return True
+
+    def _forget(self, sess, p):
+        if p in sess.parked: sess.parked.remove(p)
+        if p.path: self.parked_disk_bytes -= p.nbytes
+        elif p.blob is not None: self.parked_bytes -= p.nbytes
+        p.forget()
+
+    def _park_budget(self, keep=None):
+        """the least recently used parked conversations leave the host memory: to the parking directory, else forgotten"""
+        allp = lambda: [(se, q) for se in getattr(self, "_sessions", []) for q in se.parked]
+        while self.parked_bytes > self.park_budget:
+            ram = [(se, q) for se, q in allp() if q.blob is not None and q is not keep] or [(se, q) for se, q in allp() if q.blob is not None]
+            if not ram: break
+            se, q = min(ram, key=lambda v: v[1].used)
+            if self.park_dir and q.nbytes <= self.park_disk:
+                while self.parked_disk_bytes + q.nbytes > self.park_disk:
+                    disk = [(s2, q2) for s2, q2 in allp() if q2.path]
+                    if not disk: break
+                    s2, q2 = min(disk, key=lambda v: v[1].used); self._forget(s2, q2); self.counters["parked_forgotten"] += 1
+                try:
+                    q.spill(self.park_dir); self.parked_bytes -= q.nbytes; self.parked_disk_bytes += q.nbytes; self.counters["parked_spilled"] += 1; continue
+                except OSError as ex:
+                    self.log(f"[parking] cannot write to {self.park_dir}: {ex}")
+            self._forget(se, q); self.counters["parked_forgotten"] += 1
+
+    def _take(self, sess, slot):
+        """the slot is about to be given to another conversation: the one it holds is parked (or lost, as before)"""
+        if slot.fed: self._park(sess, slot)
+
+    def _unpark(self, sess, p, dst):
+        """put a parked conversation back into the slot dst (whose own conversation was taken care of)"""
+        dst.S.unpark(p.data())
+        dst.fed = p.fed; dst.gen = p.gen; dst.cks = p.cks; dst.hot = p.hot; dst.used = time.time()
+        self._forget(sess, p); self.counters["unparks"] += 1; self.counters["tokens_unparked"] += len(dst.fed)
+
+    def _best_parked(self, sess, keys, images, pos, how):
+        """the parked conversation that the prompt continues further than the states do (by more than a few hundred tokens)"""
+        best = None; bp = (pos + 256, False)
+        for q in sess.parked:
+            qp, qh, _, _ = q.plan(keys, images)
+            if (qp, qh == "reuse") > bp: best, bp = q, (qp, qh == "reuse")
+        return best
+
+    def _spare(self, sess, fits, hold=0, exclude=None, main_ok=False):
+        """A slot for a conversation that leaves its state, or comes back from parking: an empty side slot, a new one, the least
+        recently used side slot (its conversation parked), and with main_ok the main one last. fits(slot): the request fits;
+        hold: positions the conversation already has."""
+        main = sess.slots[0]; ok = lambda sl: sl is not exclude and fits(sl) and hold + 2 <= sl.ctx
+        side = [sl for sl in sess.slots[1:] if ok(sl)]
+        for sl in side:
+            if not sl.fed: return sl
+        new = self._new_slot(sess)
+        if new is not None and ok(new): return new
+        if side: sl = min(side, key=lambda x: x.used); self._take(sess, sl); return sl
+        if main_ok and ok(main): self._take(sess, main); return main
+        return None
 
     def _checkpoint(self, slot):
         """checkpoint of a slot at its current position (kept sorted; the same position is not taken twice)"""
@@ -206,7 +350,7 @@ class Q4Backend:
         """Over the budget: drop, in the slot that has the most, the checkpoint whose neighbours are the closest (the coverage
         stays even); the last `keep_recent` of a slot are kept while older ones remain (edits come near the end), and those a
         request already restarted from go last (the end of a system prompt shared by every conversation is one of them)."""
-        slots = [sl for se in getattr(self, "_sessions", []) for sl in se.slots]
+        slots = [sl for se in getattr(self, "_sessions", []) for sl in list(se.slots) + list(se.parked)]       # parked conversations keep theirs
         while sum(len({id(b) for _, b in sl.cks}) for sl in slots) > max(2, self.ck_max or 2):
             sl = max(slots, key=lambda x: len(x.cks)); n = len(sl.cks)
             if n <= 1: break
@@ -219,22 +363,42 @@ class Q4Backend:
         prefix with what the slot held). See the module docstring. need: the tokens the request asks to write (max_tokens),
         None when it sets no limit."""
         n = len(keys); main = sess.slots[0]; head = lambda sl: 0 if sl is main else min(4096, sl.ctx // 4)
-        # the side slot only when the answer fits in it as asked: an explicit max_tokens, else half of the slot (a request
+        # a side slot only when the answer fits in it as asked: an explicit max_tokens, else half of the slot (a request
         # without a limit expects the context: it would otherwise be cut without notice at the end of the smaller slot)
         room = lambda sl: 0 if sl is main else max(head(sl), need if need is not None else sl.ctx // 2)
         fits = lambda sl: n + 2 + room(sl) <= sl.ctx
-        plans = {sl.name: (sl, sl.plan(keys, images)) for sl in sess.slots}
-        src, (pos, how, ck, l) = max(plans.values(), key=lambda v: (v[1][0], v[1][1] == "reuse", v[0] is main))
+        best = lambda: max(((sl, sl.plan(keys, images)) for sl in sess.slots), key=lambda v: (v[1][0], v[1][1] == "reuse", v[0] is main))
+        src, (pos, how, ck, l) = best()
+        # a parked conversation that the prompt continues further than any state: back into a state (an empty or the least
+        # recently used side slot, the main one when it only fits there), then served there as if it had never left
+        pk = self._best_parked(sess, keys, images, pos, how) if sess.parked else None
+        if pk is not None:
+            dst = self._spare(sess, fits, hold=pk.pos, main_ok=True)
+            if dst is not None:
+                try:
+                    self._unpark(sess, pk, dst)
+                except RuntimeError as ex:
+                    self.log(f"[parking] the parked conversation could not come back ({ex}): it is read again"); self._forget(sess, pk); dst.clear()
+                else:
+                    pos, how, ck, l = dst.plan(keys, images)
+                    if how == "checkpoint": dst.rollback(ck)
+                    elif how == "fresh": dst.clear()
+                    self.counters["unpark"] += 1
+                    return dst, how, l
+                src, (pos, how, ck, l) = best()
         dst = src
-        if src is main:
-            # tokens of the main conversation this request would discard -- its history only: the last answer, which the
-            # harness sends back rewritten (without the reasoning), is the same conversation going on, not another one
-            lost = (len(main.fed) - main.gen) - pos
-            if lost >= self.fork_min and how != "reuse":
-                side = self._side(sess)
-                if side is not None and fits(side): dst = side
-        elif not fits(src):
-            dst = main                                            # the side conversation outgrew its slot: it moves to the main one
+        if how != "reuse" and (src is main or fits(src)):
+            # tokens of the conversation held by src that this request would discard -- its history only: the last answer,
+            # which the harness sends back rewritten (without the reasoning), is the same conversation going on, not another one
+            # (with parking, another conversation costs little to keep: its history after the common prefix l -- not after the
+            # checkpoint the request restarts from, which can be up to a checkpoint step before an edit -- decides, from park_min)
+            lost = (len(src.fed) - src.gen) - (l if self.park_budget else pos)
+            if lost >= (self.park_min if self.park_budget else self.fork_min):
+                sp = self._spare(sess, fits, exclude=src)          # an empty side slot, a new one, or the least recently used one
+                if sp is not None: dst = sp
+                else: self._take(sess, src)                        # served in src: the conversation it held is parked
+        elif src is not main and not fits(src):
+            dst = main; self._take(sess, main)                     # the side conversation outgrew its slot: it moves to the main one
         if dst is src:
             if how == "checkpoint": src.rollback(ck)
             elif how == "fresh": src.clear()
@@ -248,6 +412,7 @@ class Q4Backend:
             except RuntimeError as ex:
                 self.log(f"[prefix] copy to the {dst.name} slot failed ({ex}): request served in the {src.name} slot")
                 if dst is not main: sess.side_failed = True; sess.slots.remove(dst); dst.S.close()
+                else: dst.clear()                                 # partly overwritten: what it held was parked (or is lost, as before)
                 if not (n + 2 <= src.ctx): raise
                 src.rollback(ck); return src, "checkpoint", l
             dst.fed = list(src.fed[:pos]); dst.gen = 0; dst.cks = [c for c in src.cks if c[0] <= pos]; dst.hot = {pos}; src.hot.add(pos); self.counters["forks"] += 1
@@ -357,7 +522,8 @@ class Q4Backend:
         try:
             slot, how, common = self._place(sess, keys, images, need)
         except RuntimeError as ex:
-            self.reset(sess); raise EngineError(str(ex), "server_error")
+            for sl in sess.slots: sl.clear()                       # the parked conversations stay: they do not depend on the states
+            raise EngineError(str(ex), "server_error")
         slot.gen = 0                                       # what the slot holds is now the prompt of this request
         S = slot.S; ctx = slot.ctx; slot.used = time.time(); reused = len(slot.fed)
         max_new = max(1, min(int(req.max_tokens), ctx - n - 2))

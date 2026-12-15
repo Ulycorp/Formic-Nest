@@ -208,7 +208,8 @@ def cmd_serve(a):
     log = lambda s: print(s, file=sys.stderr, flush=True)
     be = Q4Backend(a.pkg, a.cache, backend="auto" if a.gpu else "cpu", ctx_size=a.ctx, threads=a.threads,
                    options=dict(plan=a.plan, vram_gb=a.vram_gb, od_gb=a.od_gb, mtp=not a.no_mtp, layers=a.test_layers, depth=a.depth, model_id=a.model_id, profile=a.profile, auto_tune=a.auto_tune, checkpoints=a.checkpoints, checkpoint_step=a.checkpoint_step,
-                                side_ctx=None if a.side_ctx == "auto" else int(a.side_ctx)), log=log)
+                                side_ctx=None if a.side_ctx == "auto" else int(a.side_ctx), slots=a.slots, slot_ctx=a.slot_ctx, park_gb=a.park_gb,
+                                park_dir=a.park_dir, park_disk_gb=a.park_disk_gb), log=log)
     try:
         api = Engine.from_backend(be, log=log, options=dict(profile="off"))
     except Exception as ex:
@@ -238,6 +239,11 @@ def main(argv=None):
     p.add_argument("--checkpoints", type=int, default=None, help="checkpoints kept along the conversations (67 MB of host memory each; default: from the free memory, 8 to 48)")
     p.add_argument("--checkpoint-step", type=int, default=2048, help="a checkpoint every that many tokens while a prompt is read")
     p.add_argument("--side-ctx", default="auto", help="positions of the second decoding state (titles, sub-agents, another chat): auto, 0 (none) or a number")
+    p.add_argument("--slots", type=int, default=None, help="decoding states: the main one and N - 1 side states (default: 2 = main + side)")
+    p.add_argument("--slot-ctx", type=int, default=None, help="positions of each side state (default: --side-ctx)")
+    p.add_argument("--park-gb", type=float, default=None, help="host memory for parked conversations, kept whole (default: a quarter of the free memory, at most 32; 0: off)")
+    p.add_argument("--park-dir", default=None, help="directory for parked conversations once --park-gb is full (default: none: forgotten)")
+    p.add_argument("--park-disk-gb", type=float, default=None, help="disk budget of --park-dir (default: 64)")
     p.add_argument("--depth", type=int, default=None, help="MTP drafts verified per pass (0: no speculation; default: the machine profile's, else 1); the output does not depend on it")
     p.set_defaults(ctx="auto")
     p = sub.add_parser("tune", help="measure the fastest exact settings on this machine and write its profile"); _common(p)
