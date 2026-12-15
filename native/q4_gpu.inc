@@ -2615,6 +2615,8 @@ static void q4_read_switches(Q4Model& m) {
     // Reading on the Tensor Cores: the default where they exist (sm_80 and later). Not bit-identical to the reference (see
     // Q4_WIDEC); FORMIC_Q4_READ_TC=0 (--read-exact) reads by the same blocks with the exact products. The decoding never uses it.
     K.read_tc = G.cc_major >= 8 && q4_env_int("FORMIC_Q4_READ_TC", 1) != 0; K.read_atc = q4_env_int("FORMIC_Q4_READ_ATC", 1) != 0;
+    K.read_blas = K.read_tc && K.f_unpack && K.f_tobf && q4_env_int("FORMIC_Q4_READ_BLAS", 1) != 0 && q4_blas_load();
+    K.blas_mb = (size_t)std::max(32, q4_env_int("FORMIC_Q4_BLAS_MB", 160));
     { const char* rp = getenv("FORMIC_Q4_ROUTE_P"); K.route_p = rp ? (float)atof(rp) : 0.f; K.route_kmin = q4_env_int("FORMIC_Q4_ROUTE_KMIN", 8); }
     K.gdn_split = q4_env_int("FORMIC_Q4_GDN_SPLIT", 1) != 0;
     K.gdn_heads = std::max(0, q4_env_int("FORMIC_Q4_GDN_HEADS", 0)); K.gdn_rows = std::max(0, q4_env_int("FORMIC_Q4_GDN_ROWS", 0));
@@ -2659,8 +2661,7 @@ static bool q4_gpu_compile(Q4Model& m) {
     // the Tensor-Core attention of the block reading (sm_80 and later, CUDA only): without it the four attention kernels
     if (a.cuModuleGetFunction(&K.f_atc, K.mod, "q4_atc") != 0) K.f_atc = nullptr;
     if (a.cuModuleGetFunction(&K.f_unpack, K.mod, "q4_unpack") != 0 || a.cuModuleGetFunction(&K.f_tobf, K.mod, "q4_tobf") != 0) K.f_unpack = K.f_tobf = nullptr;
-    K.read_blas = K.read_tc && K.f_unpack && K.f_tobf && q4_env_int("FORMIC_Q4_READ_BLAS", 1) != 0 && q4_blas_load();
-    K.blas_mb = (size_t)std::max(32, q4_env_int("FORMIC_Q4_BLAS_MB", 160));
+
     // the split Gated DeltaNet of the block reading (CUDA, state column in registers): without it q4_gdn reads the blocks
     if (a.cuModuleGetFunction(&K.f_gdp, K.mod, "q4_gdp") != 0 || a.cuModuleGetFunction(&K.f_gdr, K.mod, "q4_gdr") != 0 || a.cuModuleGetFunction(&K.f_gdo, K.mod, "q4_gdo") != 0) K.f_gdp = K.f_gdr = K.f_gdo = nullptr;
     for (int t = 1; t <= 8; t++) {
