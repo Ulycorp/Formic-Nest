@@ -273,10 +273,8 @@ class Q4Engine:
                 if costs is None and self.profile.get("costs"): costs = tuple(self.profile["costs"])
                 log(f"machine profile {self.profile.get('id')} ({self.profile.get('date')}): {len(done)} settings, MTP depth {tn.depth_label(self.depth_default, self.min_prob_default)}"
                     + (f", costs {list(costs)}" if self.profile.get("costs") else ""))
-            if "FORMIC_Q4_READ_BLOCK" not in os.environ:           # prompts read by blocks of 1 024 rows on cards of 10 GB and more: measured on
-                try: big = self.m.gpu_card()[2] >= 10e9             # an RTX 5090 (2026-12-15), +13 to +16 % of reading against 256 rows with every
-                except Exception: big = False                       # expert on the card, x1.8 to x2 with a 12 GB card simulated (experts in host
-                if big: self.m.gpu_option("FORMIC_Q4_READ_BLOCK", 1024)   # memory: each is copied once per block, 4 times less often)
+            try: self._blk_auto = "FORMIC_Q4_READ_BLOCK" not in os.environ and self.m.gpu_card()[2] >= 10e9   # blocks of 1 024 rows: decided
+            except Exception: self._blk_auto = False                                                            # once the experts are placed
             costs = tuple(costs) if costs is not None else tn.COSTS_DEFAULT; self.costs = costs
             # ctx "fit": the largest context that keeps every expert in VRAM (F1X4, or F1XV -- 11 % smaller, read as directly --
             # where needed): about twice the context of "auto" for a few percent of speed, and none of the slowdown of experts
@@ -305,9 +303,24 @@ class Q4Engine:
             reserve = 0.2e9 + self.kv_bytes() + self._df_bytes
             if float(summary.get("xc_bytes", 0.0)) > 0: reserve = 0.5e9 + 1.08 * self.kv_bytes() + self.side_bytes() + self.block_bytes() + self._df_bytes
             self.m.set_ondemand(od_gb * 1e9 if od_gb > 0 else float(summary.get("od_bytes", 0.0)), reserve)
-            self.m.set_xcache(float(os.environ.get("FORMIC_Q4_XC_GB", 0)) * 1e9 or float(summary.get("xc_bytes", 0.0)))
+            # prompts read by blocks of 1 024 rows instead of 256 on cards of 10 GB and more (measured on an RTX 5090, 2026-12-15: +13 to
+            # +16 % of reading with every expert on the card, x1.8 to x2 with a 12 GB card simulated: each expert of host memory is
+            # copied once per block, 4 times less often). Their buffers (+0.5 GB) never move experts to a slower tier: with experts in
+            # host memory they come out of the expert cache; with every expert on the card only if the card has room left; never with
+            # experts computed in host memory or loaded on demand (no block reading there).
+            tiers = summary.get("experts") or {}; xcb = float(os.environ.get("FORMIC_Q4_XC_GB", 0)) * 1e9 or float(summary.get("xc_bytes", 0.0))
+            extra = 0.65e6 * (1024 - 256)
+            blk1024 = bool(getattr(self, "_blk_auto", False)) and not (tiers.get(pl.TIERS[2]) or tiers.get(pl.TIERS[3]) or od_gb > 0 or float(summary.get("od_bytes", 0.0)) > 0)
+            if blk1024 and xcb > 0:
+                if xcb - extra >= 0.5 * xcb: xcb -= extra
+                else: blk1024 = False
+            self.m.set_xcache(xcb)
             self.device = self.m.gpu_graph(device=device, plan=plan_arr); self.placement = dict(summary, rapport=self.m.placement)
             log(f"GPU: {self.device} | placement: {json.dumps(self.placement, default=float)}")
+            if blk1024 and xcb <= 0:                          # every expert on the card: the larger buffers only if the card has room left
+                try: blk1024 = self.m.gpu_info()["free"] - 1.08 * self.kv_bytes() - self.side_bytes() - 1.0e9 > extra
+                except Exception: blk1024 = False
+            if blk1024: self.m.gpu_option("FORMIC_Q4_READ_BLOCK", 1024)
             ex_ = summary.get("experts") or {}; out = {k: v for k, v in ex_.items() if k in (pl.TIERS[2], pl.TIERS[3], pl.TIERS[5])}
             if self.experts_auto:                             # 12 experts per token only when the card holds every expert
                 off = sum((summary.get("share_of_uses") or {}).get(k, 0.0) for k in out) if out else 0.0
@@ -326,7 +339,7 @@ class Q4Engine:
                 # automatic context: the positions that fit in the VRAM left once the weights are placed (measured, not
                 # estimated), the plan having been made for the minimum context -- no speed is traded for context. A larger
                 # context is a choice: --ctx N, and the plan then moves experts out of their fastest format to make room.
-                fixed = 0.30e9 + 0.30e9                   # the rest of a decoding state, its snapshot, the buffers; a margin
+                fixed = 0.30e9 + 0.30e9 + (extra if blk1024 else 0.0)   # the rest of a state, its snapshot, the buffers (blocks of 1 024 rows); a margin
                 total = int(max(4096, min(self.max_positions, (self.m.gpu_info()["free"] - fixed) // self.bytes_per_position())))
                 if self.side_auto and total >= 24576:     # the side state takes a fifth of the positions (at most 32 768) and its own buffers
                     self.side_ctx = min(32768, total // (4 + self.side_n)); total -= self.side_n * (self.side_ctx + int(0.25e9 // self.bytes_per_position()))
