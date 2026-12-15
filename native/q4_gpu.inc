@@ -672,13 +672,12 @@ extern "C" __global__ void __launch_bounds__(128) q4_gdr(GdrP p) {
 // accumulators and fma instead of one serial chain of 128 rounded adds each (the latency of a token / 4). Never the decoding.
 extern "C" __global__ void __launch_bounds__(128) q4_gdrf(GdrP p) {
     const int h = blockIdx.x, j = threadIdx.x, vd = p.vd, kd = p.kd, nv = p.nv, kh = h / (nv / p.nk), KD = p.nk * kd, NV = nv * vd;
-    __shared__ float qs[Q4_GDR_TB * Q4_SREG], ks[Q4_GDR_TB * Q4_SREG], ggs[Q4_GDR_TB * 2];
+    __shared__ float qs[Q4_GDR_TB * Q4_SREG], ks[Q4_GDR_TB * Q4_SREG], ggs[Q4_GDR_TB * 2], avs[Q4_GDR_TB * 128];
     float* Sg = p.ssm + (size_t)h * kd * vd + j;
     float Sr[Q4_SREG];
 #pragma unroll
     for (int i = 0; i < Q4_SREG; i++) Sr[i] = Sg[(size_t)i * vd];
-    // the gates and this column's values of the tile are loaded with q / k: no load waits inside the token loop
-    float avs[Q4_GDR_TB];
+    // the gates and the values of the tile are loaded with q / k (shared memory: a register array spilled, 3.7x slower)
     for (int t0 = 0; t0 < p.T; t0 += Q4_GDR_TB) {
         const int nt = min(Q4_GDR_TB, p.T - t0);
         __syncthreads();
@@ -687,14 +686,11 @@ extern "C" __global__ void __launch_bounds__(128) q4_gdrf(GdrP p) {
             qs[i] = p.gq[o]; ks[i] = p.gk[o];
         }
         if (j < 2 * nt) ggs[j] = p.gg[((size_t)(t0 + (j >> 1)) * nv + h) * 2 + (j & 1)];
-#pragma unroll
-        for (int u = 0; u < Q4_GDR_TB; u++) avs[u] = u < nt ? p.gv[(size_t)(t0 + u) * NV + h * vd + j] : 0.f;
+        for (int u = 0; u < nt; u++) avs[u * 128 + j] = p.gv[(size_t)(t0 + u) * NV + h * vd + j];
         __syncthreads();
-#pragma unroll
-        for (int u = 0; u < Q4_GDR_TB; u++) {
-            if (u >= nt) break;
+        for (int u = 0; u < nt; u++) {
             const int t = t0 + u; const float* kk = ks + u * Q4_SREG; const float* qq = qs + u * Q4_SREG;
-            const float dec = ggs[2 * u], bt = ggs[2 * u + 1], av = avs[u];
+            const float dec = ggs[2 * u], bt = ggs[2 * u + 1], av = avs[u * 128 + j];
             float k4[4] = { 0.f, 0.f, 0.f, 0.f }, o4[4] = { 0.f, 0.f, 0.f, 0.f };
 #pragma unroll
             for (int i = 0; i < Q4_SREG; i++) { Sr[i] *= dec; k4[i & 3] = fmaf(Sr[i], kk[i], k4[i & 3]); }
