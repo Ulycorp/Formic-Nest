@@ -1279,8 +1279,10 @@ FM_API int fm_q4_feed(void* p, void* s, const int32_t* tokens, int n, int next_t
         if (rb >= 2 * Q4_TG) N = size_at(n - t0);
         // several blocks read layer by layer (q4_gsuper): the blocks this loop would read one after the other, up to
         // q4_read_layers rows; the state advances chunk by chunk afterwards, with the MTP entries, as below
+        // (from two blocks of any size: a prompt of 2 047 rows with blocks of 1 024 is 1 024 + 512 + 256 + ..., read block by
+        // block it brought every expert of host memory over the bus for each of them -- 264 instead of 479 tokens/s, RTX 3060)
         const int glim = (gpu && N) ? q4_read_layers(m) : 0;
-        if (glim >= 2 * N && n - t0 >= 2 * N) {
+        if (glim >= N && n - t0 > N) {
             std::vector<int> Ns; int rows = 0;
             for (int u = t0; u < n;) {
                 int Nb = size_at(n - u);

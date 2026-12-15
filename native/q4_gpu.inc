@@ -2580,7 +2580,7 @@ struct Q4Gpu {
     bool read_tc = false;                              // block reading: dense products on the Tensor Cores (FORMIC_Q4_READ_TC)
     bool read_atc = true;                              // ... and the QSA attention of a stage in one Tensor-Core launch (q4_atc; FORMIC_Q4_READ_ATC=0: the four kernels)
     float route_p = 0.f; int route_kmin = 0;           // dynamic routing (FORMIC_Q4_ROUTE_P, FORMIC_Q4_ROUTE_KMIN; research): see q4_route
-    bool blas_rbf = true;                               // cuBLAS outputs rounded to bf16 (FORMIC_Q4_READ_RBF=0: left in fp32)
+    bool blas_rbf = false;                              // cuBLAS outputs rounded to bf16 (FORMIC_Q4_READ_RBF=1; default: left in fp32)
     int qsc_blas = 1;                                   // block reading: the indexer scores by cuBLAS (FORMIC_Q4_READ_QBLAS=0: q4_qsc)
     bool read_mseg = true;                              // block reading: the grouped experts by row tile, all segments at once (FORMIC_Q4_READ_MSEG)
     int dense_blas = 1;                                 // block reading: the fp32 matrices by cuBLAS (FORMIC_Q4_READ_DBLAS=0: the engine kernel)
@@ -2859,7 +2859,7 @@ static bool q4_gpu_compile(Q4Model& m) {
     if (a.cuModuleGetFunction(&K.f_unpack, K.mod, "q4_unpack") != 0 || a.cuModuleGetFunction(&K.f_tobf, K.mod, "q4_tobf") != 0) K.f_unpack = K.f_tobf = nullptr;
     if (a.cuModuleGetFunction(&K.f_unpack2, K.mod, "q4_unpack2") != 0) K.f_unpack2 = nullptr;
     if (a.cuModuleGetFunction(&K.f_rbf, K.mod, "q4_rbf") != 0) K.f_rbf = nullptr;
-    K.blas_rbf = q4_env_int("FORMIC_Q4_READ_RBF", 1) != 0;
+    K.blas_rbf = q4_env_int("FORMIC_Q4_READ_RBF", 0) != 0;      // off: same fidelity over 64 positions on an RTX 3060 (KL 0.0074 / 0.0046)
     if (a.cuModuleGetFunction(&K.f_qsum, K.mod, "q4_qsum") != 0) K.f_qsum = nullptr;
 
     // the split Gated DeltaNet of the block reading (CUDA, state column in registers): without it q4_gdn reads the blocks
