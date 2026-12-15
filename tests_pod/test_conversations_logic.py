@@ -91,6 +91,35 @@ def scenario(name, slots, park_gb, n_conv, turns, park_dir=None, park_disk_gb=No
     return good and ok, be, sess
 
 
+def compat_with_base(base="2e0a904"):
+    """With parking off and the default 2 states, the routing must be the base commit's, request for request (git needed)."""
+    import subprocess, types
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    try: src = subprocess.run(["git", "-C", root, "show", f"{base}:formic/api/backend_q4.py"], capture_output=True, text=True, check=True).stdout
+    except Exception as ex: print(f"SKIP compatibility with {base}: {ex}"); return True
+    old = types.ModuleType("formic.api.backend_q4_base"); old.__package__ = "formic.api"; exec(compile(src, "base", "exec"), old.__dict__)
+    import formic.api.backend_q4 as new
+    good = True
+    for seed in (3, 4, 5):
+        logs = []
+        for B in (old, new):
+            rng = random.Random(seed); be = B.Q4Backend("pkg", "cache", options=dict(park_gb=0))
+            be.eng = FakeEng(65536); be.m = FakeModel(); be.side_ctx = 16384
+            if hasattr(be, "park_budget"): be.park_budget = 0.0
+            sess = B.Q4Session("default", FakeState(65536), False, 65536); be._sessions = [sess]
+            system = [rng.randrange(0, 999) for _ in range(3000)]; hist = {c: list(system) for c in range(4)}; log = []
+            for t in range(6):
+                for c in range(4):
+                    hist[c] += [rng.randrange(0, 999) for _ in range(300 + 50 * c)]
+                    if rng.random() < 0.15 and len(hist[c]) > 5000: hist[c] = hist[c][:len(hist[c]) - 1500] + hist[c][-300:]   # edits
+                    if len(hist[c]) + 600 > (65536 if c == 0 else 16384) - 4200: continue
+                    out, read, how, sl = serve(be, sess, hist[c], rng=rng); hist[c] += out; log.append((read, how, sl))
+            logs.append(log)
+        same = logs[0] == logs[1]; good &= same
+        print(("PASS " if same else "FAIL ") + f"parking off, 2 states: same routing as {base}, request for request (seed {seed}, {len(logs[0])} requests)", flush=True)
+    return good
+
+
 def main():
     ok = True
     r, _, _ = scenario("2 states (default), 3 agents, parking", None, "auto", 3, 5); ok &= r
@@ -121,6 +150,7 @@ def main():
     _, read, how, sl = serve(be, sess, h3, rng=rng)
     good = how == "checkpoint" and sl == "main" and be.counters["parks"] == 0
     print(("PASS " if good else "FAIL ") + f"edit near the end: {how} in {sl}, {read} tokens read, parks {be.counters['parks']}", flush=True); ok &= good
+    ok &= compat_with_base()
     print("RESULT:", "all pass" if ok else "FAILURES", flush=True)
     return 0 if ok else 1
 
