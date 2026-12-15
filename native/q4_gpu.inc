@@ -2280,131 +2280,6 @@ extern "C" __global__ void __launch_bounds__(128) q4_xgt(MkG a) {
         __syncthreads();                                          // Ws / Xs free for the next unit of this block
     }
 }
-// The same with tiles of 128 rows and 8 warps (FORMIC_Q4_READ_XGT=2): the inputs of a group are read and staged once per 128
-// rows instead of 64, half the blocks, the same synchronisations per pair for twice the products
-extern "C" __global__ void __launch_bounds__(256) q4_xgt8(MkG a) {
-    __shared__ __align__(16) u16 Ws[128 * XGT_LD];
-    __shared__ __align__(16) u16 Xs[64 * XGT_LD];
-    const MkP& p = a.p;
-    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, tt = warp >> 1, hh = warp & 1, gi8 = lane >> 2, ti = lane & 3;
-    const Q4GrpE* GE = (const Q4GrpE*)(a.grp + 16); const int* pairs = a.grp + 16 + 3 * p.npair;
-    const int ngrp = a.grp[0], ntile = (p.m + 127) / 128;
-    u32* wrow = (u32*)(Ws + (size_t)(32 * tt + lane) * XGT_LD + 32 * hh);          // this lane's 32 decoded weights (16 words)
-    for (int u = blockIdx.x; u < ngrp * ntile; u += gridDim.x) {
-        const int g = u / ntile, rt = u - g * ntile;
-        const Q4GrpE ge = GE[g];
-        const int kd = p.kind ? p.kind[ge.e] : 0;
-        const FXJob J = p.tmpl[ge.e];
-        if (kd == 1 || (kd == 0 && J.pad0 != 0)) continue;   // FV2 / FX6 / FX8 experts: never launched with them (host)
-        const int row = 128 * rt + 32 * tt + lane, dtile = 4 * rt + tt; const bool active = row < J.m;
-        const float hs = active ? J.hs[row] : 0.f;
-        const int c = ge.c, NT = (c + 7) >> 3, npairs = J.npairs, nseg = J.nseg;
-        // staging of the inputs: thread tid -> token tid >> 2, 16 columns (tid & 3) of the pair
-        const int st = tid >> 2, sh = tid & 3; const bool sok = st < c;
-        const int kp = sok ? pairs[ge.s + st] : 0;
-        const float* xr = p.X + (size_t)(p.xpair ? kp : kp / p.KK) * p.ldx + 16 * sh;
-        u32* xw = (u32*)(Xs + (size_t)st * XGT_LD + 16 * sh);
-        float acc[8][4];
-#pragma unroll
-        for (int n = 0; n < 8; n++) { acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.f; }
-        // decode state: F1XV wide / escape streams (wi, ei), F1X4 escape records (ei); reset at each segment (whole pairs)
-        const int spp = kd == 2 ? (J.sbk >> 3) : (J.sbk >> 3);
-        u32 wi = 0u, ei = 0u;
-        // the inputs of a pair are requested one pair ahead (before the products of the current one, converted when they are
-        // stored): their wait overlaps the products
-        float4 xv[4];
-#pragma unroll
-        for (int i = 0; i < 4; i++) xv[i] = sok ? __ldg((const float4*)xr + i) : make_float4(0.f, 0.f, 0.f, 0.f);
-        for (int pp = 0; pp < npairs; pp++) {
-            if (spp > 0 && pp % spp == 0 && active) {
-                const int seg = pp / spp;
-                if (kd == 2) { const u32 pf = ((const unsigned short*)(J.excb + 2 * (size_t)J.m))[(size_t)row * nseg + seg];
-                               wi = J.excb[2 * (size_t)row] + (pf & 255u); ei = J.excb[2 * (size_t)row + 1] + (pf >> 8); }
-                else ei = J.excb[(size_t)row * nseg + seg];
-            }
-            u32 o[16];
-            if (kd == 2) {                                        // F1XV: words 3 h, 3 h + 1, 3 h + 2 of my half, word 6 = meta
-                const u32* base = J.data + ((size_t)dtile * npairs + pp) * (7 * 32) + lane;
-                const u32 w0 = __ldg(base + (3 * hh) * 32), w1 = __ldg(base + (3 * hh + 1) * 32), w2 = __ldg(base + (3 * hh + 2) * 32), meta = __ldg(base + 6 * 32);
-                const u32 f0 = (meta >> 24) & 1u, f1 = (meta >> 25) & 1u, e0 = (meta >> 26) & 1u, e1 = (meta >> 27) & 1u;
-                const bool myw = hh ? f1 : f0; const bool ise = (meta >> (26 + hh)) & 1u;
-                const u32 ww = (myw && active) ? __ldg(J.exc + wi + (hh && f0 ? 1u : 0u)) : 0u;
-                const signed char* e = (const signed char*)(J.exc + J.pad1) + (size_t)(ei + (hh && e0 ? 1u : 0u)) * 32;
-                wi += f0 + f1; ei += e0 + e1;
-                const int vmin = (int)(signed char)((meta >> (8 * hh)) & 255u);
-#pragma unroll
-                for (int q = 0; q < 4; q++) {
-                    const int cb = (int)((meta >> (16 + 4 * hh + q)) & 1u);
-                    float uf[8];
-                    if (!ise) {
-                        u32 x = ((q >> 1 ? w1 : w0) >> (16 * (q & 1))) & 0xffffu, yb = (w2 >> (8 * q)) & 255u, yw = (ww >> (8 * q)) & 255u;
-                        x = (x | (x << 8)) & 0x00ff00ffu; x = (x | (x << 4)) & 0x0f0f0f0fu; x = (x | (x << 2)) & 0x33333333u;
-                        yb = (yb | (yb << 12)) & 0x000f000fu; yb = (yb | (yb << 6)) & 0x03030303u; yb = (yb | (yb << 3)) & 0x11111111u;
-                        yw = (yw | (yw << 12)) & 0x000f000fu; yw = (yw | (yw << 6)) & 0x03030303u; yw = (yw | (yw << 3)) & 0x11111111u;
-                        const u32 nib = x | (yb << 2) | (yw << 3);
-#pragma unroll
-                        for (int i = 0; i < 8; i++) uf[i] = __fmul_rn(__int2float_rn(2 * (vmin + (int)((nib >> (4 * i)) & 15u)) + cb), hs);
-                    } else {
-#pragma unroll
-                        for (int i = 0; i < 8; i++) uf[i] = __fmul_rn(__int2float_rn(2 * (int)e[8 * q + i] + cb), hs);
-                    }
-#pragma unroll
-                    for (int i = 0; i < 4; i++) o[4 * q + i] = active ? fy_pk(uf[2 * i], uf[2 * i + 1]) : 0u;
-                }
-            } else {                                              // F1X4: words 4 h .. 4 h + 3 of my half, word 8 = meta
-                const u32* base = J.data + ((size_t)dtile * npairs + pp) * (9 * 32) + lane;
-                const u32 meta = __ldg(base + 8 * 32);
-                const u32 e0 = (meta >> 24) & 1u, e1 = (meta >> 25) & 1u; const bool esc = (meta >> (24 + hh)) & 1u;
-                const u32 rec = ei + (hh && e0 ? 1u : 0u); ei += e0 + e1;
-                const int off0 = 2 * (int)(signed char)((meta >> (8 * hh)) & 255u);
-#pragma unroll
-                for (int q = 0; q < 4; q++) {
-                    const int cb = (int)((meta >> (16 + 4 * hh + q)) & 1u);
-                    u32 pk[FMM_PK];
-                    if (!esc) fw_dec(__ldg(base + (4 * hh + q) * 32), off0 + cb, hs, pk);
-                    else fw_dec_esc((const signed char*)(J.exc + (size_t)rec * 8) + q * 8, cb, hs, pk);
-#pragma unroll
-                    for (int i = 0; i < 4; i++) o[4 * q + i] = active ? pk[i] : 0u;
-                }
-            }
-            __syncthreads();                                      // the previous pair's products are done with Ws / Xs
-#pragma unroll
-            for (int i = 0; i < 4; i++) ((uint4*)wrow)[i] = make_uint4(o[4 * i], o[4 * i + 1], o[4 * i + 2], o[4 * i + 3]);
-#pragma unroll
-            for (int i = 0; i < 2; i++)
-                ((uint4*)xw)[i] = make_uint4(fy_pk(xv[2 * i].x, xv[2 * i].y), fy_pk(xv[2 * i].z, xv[2 * i].w), fy_pk(xv[2 * i + 1].x, xv[2 * i + 1].y), fy_pk(xv[2 * i + 1].z, xv[2 * i + 1].w));
-            __syncthreads();
-            if (sok && pp + 1 < npairs) {                         // the next pair's inputs, in flight during the products
-                const float4* xp = (const float4*)(xr + 64 * (size_t)(pp + 1));
-#pragma unroll
-                for (int i = 0; i < 4; i++) xv[i] = __ldg(xp + i);
-            }
-#pragma unroll
-            for (int ks = 0; ks < 4; ks++) {
-                u32 a0, a1, a2, a3;
-                ldsm_x4(a0, a1, a2, a3, Ws + (size_t)(16 * warp + (lane & 15)) * XGT_LD + 16 * ks + 8 * (lane >> 4));
-#pragma unroll
-                for (int n = 0; n < 8; n++) {
-                    if (n >= NT) break;
-                    u32 b0, b1;
-                    ldsm_x2(b0, b1, Xs + (size_t)(8 * n + (lane & 7)) * XGT_LD + 16 * ks + 8 * ((lane >> 3) & 1));
-                    mma_bf16_k16(acc[n], a0, a1, a2, a3, b0, b1);
-                }
-            }
-        }
-        // rows 16 warp + gi8 (+ 8), tokens 8 n + 2 ti (+ 1)
-#pragma unroll
-        for (int n = 0; n < 8; n++) {
-            if (n >= NT) break;
-#pragma unroll
-            for (int e = 0; e < 4; e++) {
-                const int r = 128 * rt + 16 * warp + gi8 + 8 * (e >> 1), t = 8 * n + 2 * ti + (e & 1);
-                if (t < c && r < J.m) p.Y[(size_t)pairs[ge.s + t] * p.m + r] = bf16r(acc[n][e]);
-            }
-        }
-        __syncthreads();                                          // Ws / Xs free for the next unit of this block
-    }
-}
 #endif
 // ---- routed experts kept as FV2 (rANS, the 2.9 bits per weight of the package): mixed placements for the machines that
 // cannot hold every expert at fixed width. One block of 32 warps per (pair, 32 tiles of 32 rows): the block loads the four
@@ -2876,7 +2751,7 @@ struct Q4Gpu {
     int read_sub = 64;                                 // rows of a stage (a layer read stage by stage): 64, or 256 with cuBLAS (FORMIC_Q4_READ_SUB)
     std::unordered_map<const void*, CUdeviceptr> wkeep; size_t wkeep_bytes = 0;   // cuBLAS: bf16 copies of the dense matrices kept on the card
     uint64_t n_blas = 0, n_blas_miss = 0;              // products enqueued on cuBLAS / wide products left to the engine's kernels
-    CUfunction f_fvm = nullptr, f_hci = nullptr, f_amax[4] = { nullptr, nullptr, nullptr, nullptr }, f_topk[2] = { nullptr, nullptr }, f_qsc = nullptr, f_asc = nullptr, f_asm = nullptr, f_aval = nullptr, f_aout = nullptr, f_atc = nullptr, f_unpack = nullptr, f_unpack2 = nullptr, f_tobf = nullptr, f_rbf = nullptr, f_qsum = nullptr, f_xgt = nullptr, f_pleg = nullptr, f_xgt8 = nullptr; std::unordered_map<const FE8*, int> xv_off; int n_t4 = 0, n_fxv = 0; double fxv_exp_bytes = 0;
+    CUfunction f_fvm = nullptr, f_hci = nullptr, f_amax[4] = { nullptr, nullptr, nullptr, nullptr }, f_topk[2] = { nullptr, nullptr }, f_qsc = nullptr, f_asc = nullptr, f_asm = nullptr, f_aval = nullptr, f_aout = nullptr, f_atc = nullptr, f_unpack = nullptr, f_unpack2 = nullptr, f_tobf = nullptr, f_rbf = nullptr, f_qsum = nullptr, f_xgt = nullptr, f_pleg = nullptr; std::unordered_map<const FE8*, int> xv_off; int n_t4 = 0, n_fxv = 0; double fxv_exp_bytes = 0;
     // tier 3: experts loaded on demand. FV2 blobs uploaded from the page cache into an LRU cache of VRAM slots when the
     // routing of a layer asks for them (the pass then stops at each routing: one synchronisation per layer)
     struct OdSlot { int row = -1, e = -1; uint64_t tick = 0; };
@@ -3162,7 +3037,6 @@ static bool q4_gpu_compile(Q4Model& m) {
     if (a.cuModuleGetFunction(&K.f_qsum, K.mod, "q4_qsum") != 0) K.f_qsum = nullptr;
     if (a.cuModuleGetFunction(&K.f_pleg, K.mod, "q4_pleg") != 0) K.f_pleg = nullptr;
     if (G.cc_major < 8 || q4_env_int("FORMIC_Q4_READ_XGT", 1) == 0 || a.cuModuleGetFunction(&K.f_xgt, K.mod, "q4_xgt") != 0) K.f_xgt = nullptr;
-    if (!K.f_xgt || q4_env_int("FORMIC_Q4_READ_XGT", 1) != 2 || a.cuModuleGetFunction(&K.f_xgt8, K.mod, "q4_xgt8") != 0) K.f_xgt8 = nullptr;
 
     // the split Gated DeltaNet of the block reading (CUDA, state column in registers): without it q4_gdn reads the blocks
     if (a.cuModuleGetFunction(&K.f_gdp, K.mod, "q4_gdp") != 0 || a.cuModuleGetFunction(&K.f_gdr, K.mod, "q4_gdr") != 0 || a.cuModuleGetFunction(&K.f_gdo, K.mod, "q4_gdo") != 0) K.f_gdp = K.f_gdr = K.f_gdo = nullptr;
@@ -4529,7 +4403,7 @@ static bool q4_gmoe_blk(Q4Model& m, Q4State& S, int li, int B, std::vector<Q4Inj
     const unsigned g1 = (unsigned)std::min<uint64_t>(((uint64_t)np * nu13 + w - 1) / w, gmax);
     // the tiled kernel (both kinds in one launch) when the layer runs merged and its segments are whole pairs
     const bool xgt = mg && K.f_xgt && D.xgt_ok; const unsigned gx = (unsigned)std::max(1, G.sms) * 8;
-    if (xgt) { if (!(K.f_xgt8 ? q4_launch(m, "q4_xgt_gu", K.f_xgt8, gx / 2, 1, 256, &a1) : q4_launch(m, "q4_xgt_gu", K.f_xgt, gx, 1, 128, &a1))) return false; }
+    if (xgt) { if (!q4_launch(m, "q4_xgt_gu", K.f_xgt, gx, 1, 128, &a1)) return false; }
     else {
     if (D.n_fx && (!q4_launch(m, "q4_fwg_gu", f_fw, g1, 1, 32 * w, &a1) || (D.n_fxo && !q4_launch(m, "q4_fwm_gu", K.f_fwm, g1, 1, 32 * w, &a1.p)))) return false;
     if (D.n_fv && !q4_launch(m, "q4_fvg_gu", f_fv, g1, 1, 32 * w, &a1)) return false;
@@ -4543,7 +4417,7 @@ static bool q4_gmoe_blk(Q4Model& m, Q4State& S, int li, int B, std::vector<Q4Inj
       if (!G.check(G.launch(K.f_eact, (unsigned)((I + 255) / 256), (unsigned)np, 1, 256, 1, 1, 0, FM_SCOMP(G), args), "q4_eact")) { set_err(G.err); return false; } G.n_launch++; }
     Q4MkGH a2{ Q4MkH{ D.t2, g.bSEL, np, KK, g.bEACT, I, 1, g.bYE2, H, nu2, P2, s2 * H, kinds, s2, mg ? 3 : 1 }, g.bGRP };
     const unsigned g2 = (unsigned)std::min<uint64_t>(((uint64_t)np * nu2 + w - 1) / w, gmax);
-    if (xgt) { if (!(K.f_xgt8 ? q4_launch(m, "q4_xgt_down", K.f_xgt8, gx / 2, 1, 256, &a2) : q4_launch(m, "q4_xgt_down", K.f_xgt, gx, 1, 128, &a2))) return false; }
+    if (xgt) { if (!q4_launch(m, "q4_xgt_down", K.f_xgt, gx, 1, 128, &a2)) return false; }
     else {
     if (D.n_fx && (!q4_launch(m, "q4_fwg_down", f_fw, g2, 1, 32 * w, &a2) || (D.n_fxo && !q4_launch(m, "q4_fwm_down", K.f_fwm, g2, 1, 32 * w, &a2.p)))) return false;
     if (D.n_fv && !q4_launch(m, "q4_fvg_down", f_fv, g2, 1, 32 * w, &a2)) return false;
