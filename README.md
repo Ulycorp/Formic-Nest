@@ -210,6 +210,10 @@ the figures of your own machine.
 |---|---|
 | `--ctx N` | Context size in tokens (`65536` or `64k`). Default `auto`. A larger context leaves less room on the card for the experts. |
 | `--exact-read` | V2 Flash: read prompts with the exact products, bit-identical to the reference (slower; by default they are read on the Tensor Cores). |
+| `--experts auto\|8\|12` | V2 Flash: experts per token. `auto` (default): 12 when the card holds every expert (better on function calling, a few % slower), else the model's 8. |
+| `--parallel N\|auto\|off` | V2 Flash, `serve`: requests decoded at the same time, each in its own conversation state. |
+| `--slots N`, `--slot-ctx N` | V2 Flash, `serve`: conversations kept on the card at once, and the context of each extra one. |
+| `--park-gb N`, `--park-dir DIR` | V2 Flash, `serve`: system memory (then a directory) for the conversations waiting for a place on the card, so they are not read again. |
 | `--host`, `--port`, `--api-key` | `serve`: where to listen, and the key required from clients. |
 | `--gpu N` | Use GPU number N (one server uses one GPU; see `docs/API.md` for several). |
 | `--vram-gb N` | Limit the graphics memory the model may use. |
