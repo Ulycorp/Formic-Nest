@@ -201,17 +201,17 @@ long answers:
 
 On 12 and 16 GB cards the engine keeps part of the experts in system memory. With an RTX 3090 **limited** to that much
 memory, writing reached 92 to 106 tokens/s at 12 GB and 106 to 122 at 16 GB. A real **RTX 3060 (12 GB)**, on a PCIe 3.0
-machine, writes 43 to 46 tokens/s (greedy, draft tokens on, 8,400 of the 10,240 experts in system memory). Run
+machine, writes 42 to 45 tokens/s (greedy, draft tokens on, 8,400 of the 10,240 experts in system memory). Run
 `formic bench` to get the figures of your own machine.
 
 **Reading prompts** (version 0.5.0, RTX 3060 12 GB, default settings, a fresh prompt each time):
 
 | Prompt | Reading | Version 0.4.0 |
 |---|---|---|
-| 2,000 tokens | 740 tokens/s | about 150 tokens/s |
-| 8,000 tokens | 780 tokens/s | about 150 tokens/s |
-| 32,000 tokens | 900 tokens/s | |
-| 1,000 tokens added to a 16,000-token conversation (an agent's tool result) | 490 tokens/s | 130 tokens/s |
+| 2,000 tokens | 760 tokens/s | about 150 tokens/s |
+| 8,000 tokens | 810 tokens/s | about 150 tokens/s |
+| 32,000 tokens | 950 tokens/s | |
+| 1,000 tokens added to a 16,000-token conversation (an agent's tool result) | 500 tokens/s | 130 tokens/s |
 
 Prompts are read by blocks of 1,024 tokens on the Tensor Cores (NVIDIA cuBLAS for the dense products); when experts live in
 system memory the blocks go through the model layer by layer, so that each of these experts crosses the bus once per 8,192
