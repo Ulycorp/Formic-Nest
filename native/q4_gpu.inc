@@ -961,6 +961,113 @@ extern "C" __global__ void __launch_bounds__(512) q4_aout(AttnP p) {
     const float gate = qred(p.q, to, h * 2 * hd + hd + i);              // the q product holds the query tokens only
     p.core[(size_t)to * p.ldcore + (size_t)h * hd + i] = bf16r(__fmul_rn(bf16r(acc), bf16r(fm_sigmoidf(gate))));
 }
+// ---- QSA attention of the block reading on the Tensor Cores (FORMIC_Q4_READ_TC; never the decoding): q4_asc + q4_asm + q4_aval
+// + q4_aout in one launch, for all the rows of a stage (up to Q4_SUB) at once. One block of 4 warps per (query token, kv head);
+// the 8 query heads that share the kv head are the 8 columns of the mma, so nothing is padded: scores transposed S^T = K Q^T
+// (16 keys x 8 heads per mma tile, k = head dims), online softmax per head, values as O^T += V^T P^T (16 dims x 8 heads, k =
+// keys). The visible keys (vis list, or 0 .. e) go by chunks of 16 to the warps in turn, staged in shared memory (keys, then
+// values in the same buffer); the four partial results are merged in shared memory, then the output gate as q4_aout.
+// bf16 queries, unnormalised bf16 probabilities, fp32 sums in the order of the instructions: NOT bit-identical to the four
+// kernels. Head dim 256 and 8 query heads per kv head only (the host checks; other shapes keep the four kernels). The gate
+// rows of a wide q product: p.q is the window of row 0 (T = launch width W), row `to` is in window to / W.
+#if __CUDA_ARCH__ >= 800
+extern "C" __global__ void __launch_bounds__(128) q4_atc(AttnP p) {
+    constexpr int HD = 256, KS = HD / 8, RQ = 8, CK = 16;
+    const int bx = blockIdx.x, to = bx / p.nkv, g = bx % p.nkv, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, gi = lane >> 2, ti = lane & 3;
+    const int t = p.t_out + to, e = p.pos[0] + t; const int* vis = p.vis ? p.vis + (size_t)to * p.ldvis : 0; const int nk = vis ? p.nvis[to] : e + 1;
+    __shared__ __align__(16) u16 sq[RQ * HD];                 // the 8 queries, bf16 [head][dim]
+    __shared__ __align__(16) u16 sbuf[4][CK * HD];            // per warp: 16 keys, then 16 values, bf16 [key][dim]; at the end O^T partials (fp32)
+    __shared__ __align__(16) u16 sp[4][CK * RQ];              // per warp: P^T of the chunk, bf16 [key][head]
+    __shared__ float smx[4][RQ], ssm[4][RQ];
+    const float* qq = p.Qr + ((size_t)to * p.nh + (size_t)g * RQ) * HD;
+    for (int i = tid; i < RQ * HD; i += blockDim.x) sq[i] = (u16)(__float_as_uint(bf16r(qq[i])) >> 16);
+    __syncthreads();
+    u32 qb[KS];                                               // B fragments of Q^T: dims 8 ks + 2 ti (+1) of head gi
+#pragma unroll
+    for (int ks = 0; ks < KS; ks++) qb[ks] = *(const u32*)(sq + gi * HD + ks * 8 + 2 * ti);
+    const float NEG = -__int_as_float(0x7f800000);
+    float mr0 = NEG, mr1 = NEG, lr0 = 0.f, lr1 = 0.f;         // running max / sum of heads 2 ti and 2 ti + 1
+    float o[HD / 16][4];
+#pragma unroll
+    for (int mt = 0; mt < HD / 16; mt++) { o[mt][0] = o[mt][1] = o[mt][2] = o[mt][3] = 0.f; }
+    u16* kv = sbuf[warp]; u16* pp = sp[warp];
+    const size_t kst = (size_t)p.nkv * HD;
+    for (int c0 = warp * CK; c0 < nk; c0 += 4 * CK) {
+        // keys of the chunk: 16 rows of 256 bf16 = 512 loads of 16 bytes (zeros past the visible keys)
+        for (int j = lane; j < CK * (HD / 8); j += 32) {
+            const int r = j / (HD / 8), c = j % (HD / 8), kk = c0 + r; uint4 v = make_uint4(0u, 0u, 0u, 0u);
+            if (kk < nk) v = *((const uint4*)(p.kc + (size_t)(vis ? vis[kk] : kk) * kst + (size_t)g * HD) + c);
+            *((uint4*)kv + j) = v;
+        }
+        __syncwarp();
+        float s[4] = { 0.f, 0.f, 0.f, 0.f };
+#pragma unroll
+        for (int ks = 0; ks < KS; ks++) {
+            const u32 a0 = *(const u32*)(kv + gi * HD + ks * 8 + 2 * ti), a1 = *(const u32*)(kv + (gi + 8) * HD + ks * 8 + 2 * ti);
+            mma_bf16_k8(s, a0, a1, qb[ks]);
+        }
+        const bool v0 = c0 + gi < nk, v1 = c0 + gi + 8 < nk;   // s[0], s[1]: key gi, heads 2 ti, 2 ti + 1; s[2], s[3]: key gi + 8
+        s[0] = v0 ? s[0] * p.scale : NEG; s[1] = v0 ? s[1] * p.scale : NEG; s[2] = v1 ? s[2] * p.scale : NEG; s[3] = v1 ? s[3] * p.scale : NEG;
+        float mx0 = fmaxf(s[0], s[2]), mx1 = fmaxf(s[1], s[3]);
+#pragma unroll
+        for (int x = 4; x < 32; x <<= 1) { mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffffu, mx0, x)); mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, x)); }
+        const float mn0 = fmaxf(mr0, mx0), mn1 = fmaxf(mr1, mx1);             // key c0 is visible: the maxima are finite
+        const float al0 = mr0 == NEG ? 0.f : fm_expf(mr0 - mn0), al1 = mr1 == NEG ? 0.f : fm_expf(mr1 - mn1);
+        const float p00 = v0 ? fm_expf(s[0] - mn0) : 0.f, p01 = v0 ? fm_expf(s[1] - mn1) : 0.f, p10 = v1 ? fm_expf(s[2] - mn0) : 0.f, p11 = v1 ? fm_expf(s[3] - mn1) : 0.f;
+        const u16 b00 = (u16)(__float_as_uint(bf16r(p00)) >> 16), b01 = (u16)(__float_as_uint(bf16r(p01)) >> 16);
+        const u16 b10 = (u16)(__float_as_uint(bf16r(p10)) >> 16), b11 = (u16)(__float_as_uint(bf16r(p11)) >> 16);
+        float ps0 = __uint_as_float((u32)b00 << 16) + __uint_as_float((u32)b10 << 16), ps1 = __uint_as_float((u32)b01 << 16) + __uint_as_float((u32)b11 << 16);
+#pragma unroll
+        for (int x = 4; x < 32; x <<= 1) { ps0 += __shfl_xor_sync(0xffffffffu, ps0, x); ps1 += __shfl_xor_sync(0xffffffffu, ps1, x); }
+        lr0 = lr0 * al0 + ps0; lr1 = lr1 * al1 + ps1; mr0 = mn0; mr1 = mn1;
+#pragma unroll
+        for (int mt = 0; mt < HD / 16; mt++) { o[mt][0] *= al0; o[mt][1] *= al1; o[mt][2] *= al0; o[mt][3] *= al1; }
+        pp[gi * RQ + 2 * ti] = b00; pp[gi * RQ + 2 * ti + 1] = b01; pp[(gi + 8) * RQ + 2 * ti] = b10; pp[(gi + 8) * RQ + 2 * ti + 1] = b11;
+        __syncwarp();                                         // every lane is done with the keys: the values take their place
+        for (int j = lane; j < CK * (HD / 8); j += 32) {
+            const int r = j / (HD / 8), c = j % (HD / 8), kk = c0 + r; uint4 v = make_uint4(0u, 0u, 0u, 0u);
+            if (kk < nk) v = *((const uint4*)(p.vc + (size_t)(vis ? vis[kk] : kk) * kst + (size_t)g * HD) + c);
+            *((uint4*)kv + j) = v;
+        }
+        __syncwarp();
+#pragma unroll
+        for (int kb = 0; kb < CK / 8; kb++) {                 // keys 8 kb .. 8 kb + 7: B = P^T (keys x heads), A = V^T (dims x keys)
+            const int k0 = kb * 8 + 2 * ti;
+            const u32 b0 = (u32)pp[k0 * RQ + gi] | ((u32)pp[(k0 + 1) * RQ + gi] << 16);
+#pragma unroll
+            for (int mt = 0; mt < HD / 16; mt++) {
+                const int d0 = mt * 16 + gi;
+                const u32 a0 = (u32)kv[k0 * HD + d0] | ((u32)kv[(k0 + 1) * HD + d0] << 16);
+                const u32 a1 = (u32)kv[k0 * HD + d0 + 8] | ((u32)kv[(k0 + 1) * HD + d0 + 8] << 16);
+                mma_bf16_k8(o[mt], a0, a1, b0);
+            }
+        }
+        __syncwarp();
+    }
+    // merge the 4 warps: maxima and sums per head, then the O^T partials (fp32, [warp][dim][head]) in the key / value buffers
+    if (gi == 0) { smx[warp][2 * ti] = mr0; smx[warp][2 * ti + 1] = mr1; ssm[warp][2 * ti] = lr0; ssm[warp][2 * ti + 1] = lr1; }
+    __syncthreads();
+    float* ob = (float*)&sbuf[0][0];                          // 4 x 256 x 8 floats = the 32 KB of the four buffers
+#pragma unroll
+    for (int mt = 0; mt < HD / 16; mt++) {
+        const int d0 = mt * 16 + gi; float* w = ob + (size_t)warp * HD * RQ;
+        w[d0 * RQ + 2 * ti] = o[mt][0]; w[d0 * RQ + 2 * ti + 1] = o[mt][1]; w[(d0 + 8) * RQ + 2 * ti] = o[mt][2]; w[(d0 + 8) * RQ + 2 * ti + 1] = o[mt][3];
+    }
+    __syncthreads();
+    QRed gq = p.q; int tl = to;
+    if (gq.nseg > 1) { const int j = to / gq.T; tl = to - j * gq.T; gq.P += (size_t)j * gq.nseg * gq.T * gq.m; }
+    for (int x = tid; x < RQ * HD; x += blockDim.x) {
+        const int n = x / HD, i = x % HD, h = g * RQ + n;
+        float M = NEG;
+        for (int w = 0; w < 4; w++) M = fmaxf(M, smx[w][n]);
+        float num = 0.f, den = 0.f;
+        for (int w = 0; w < 4; w++) if (smx[w][n] != NEG) { const float f = fm_expf(smx[w][n] - M); num += f * ob[((size_t)w * HD + i) * RQ + n]; den += f * ssm[w][n]; }
+        const float acc = den > 0.f ? num / den : 0.f;
+        const float gate = qred(gq, tl, h * 2 * HD + HD + i);
+        p.core[(size_t)to * p.ldcore + (size_t)h * HD + i] = bf16r(__fmul_rn(bf16r(acc), bf16r(fm_sigmoidf(gate))));
+    }
+}
+#endif
 // ---- MoE routing of each token (grid T): router logits (read: q4_dense computed them), softmax in fp32 (denominator: 32 interleaved
 // partials), top-k by decreasing probability (rank of each expert in the strict order = its turn; ties: lowest expert),
 // weights renormalised over the selection and rounded; ord[r] = slot of the r-th smallest selected expert; selection
@@ -2207,7 +2314,8 @@ struct Q4Gpu {
     bool wx_ok(int wi) const { return read_wx && wx_all && wi >= 1 && f_wx[0][wi - 1] && f_wx[1][wi - 1] && f_wx[2][wi - 1]; }
     CUfunction f_widec[3][3] = { { nullptr } }; int widec_occ[3][3] = { { 0 } }; // the same on the Tensor Cores: [format][16, 32, 64] (not bit-identical)
     bool read_tc = false;                              // block reading: dense products on the Tensor Cores (FORMIC_Q4_READ_TC)
-    CUfunction f_fvm = nullptr, f_hci = nullptr, f_amax[4] = { nullptr, nullptr, nullptr, nullptr }, f_topk[2] = { nullptr, nullptr }, f_qsc = nullptr, f_asc = nullptr, f_asm = nullptr, f_aval = nullptr, f_aout = nullptr; std::unordered_map<const FE8*, int> xv_off; int n_t4 = 0, n_fxv = 0; double fxv_exp_bytes = 0;
+    bool read_atc = true;                              // ... and the QSA attention of a stage in one Tensor-Core launch (q4_atc; FORMIC_Q4_READ_ATC=0: the four kernels)
+    CUfunction f_fvm = nullptr, f_hci = nullptr, f_amax[4] = { nullptr, nullptr, nullptr, nullptr }, f_topk[2] = { nullptr, nullptr }, f_qsc = nullptr, f_asc = nullptr, f_asm = nullptr, f_aval = nullptr, f_aout = nullptr, f_atc = nullptr; std::unordered_map<const FE8*, int> xv_off; int n_t4 = 0, n_fxv = 0; double fxv_exp_bytes = 0;
     // tier 3: experts loaded on demand. FV2 blobs uploaded from the page cache into an LRU cache of VRAM slots when the
     // routing of a layer asks for them (the pass then stops at each routing: one synchronisation per layer)
     struct OdSlot { int row = -1, e = -1; uint64_t tick = 0; };
@@ -2272,6 +2380,7 @@ struct Q4GState {
     // block read stage by stage (q4_gblock_layer): what a dense product of the whole block writes, and the rows the stages hand to each other
     CUdeviceptr wHN = 0, wSD = 0, wYD = 0, wPD = 0, wYU = 0, wPU = 0, wINJ0 = 0, wYA = 0, wPA = 0, wYB = 0, wPB = 0, wYC = 0, wPC = 0, wYO = 0, wPO = 0, wCORE = 0, wIQ = 0,
                 wYSG = 0, wPSG = 0, wYSU = 0, wPSU = 0, wRLG = 0, wYSD = 0, wPSD = 0; bool wide_ok = false;
+    CUdeviceptr wQR = 0, wVIS = 0, wNVIS = 0;           // q4_atc: queries and visible lists of every row of a stage
     CUdeviceptr wGV = 0, wGZ = 0, wGO = 0, wGQ = 0, wGK = 0, wGG = 0;      // split Gated DeltaNet: per (row, head) values between its three kernels
     float* bx_h = nullptr; uint8_t* baux_h = nullptr; bool blk_fail = false;
     struct Gr { CUgraphExec ex = nullptr; uint64_t epoch = 0; };
@@ -2378,7 +2487,7 @@ static void q4_read_switches(Q4Model& m) {
     { const int v = q4_env_int("FORMIC_Q4_HCU_SPLIT", 1); K.hcu_split = std::max(0, v); }
     // Reading on the Tensor Cores: the default where they exist (sm_80 and later). Not bit-identical to the reference (see
     // Q4_WIDEC); FORMIC_Q4_READ_TC=0 (--read-exact) reads by the same blocks with the exact products. The decoding never uses it.
-    K.read_tc = G.cc_major >= 8 && q4_env_int("FORMIC_Q4_READ_TC", 1) != 0;
+    K.read_tc = G.cc_major >= 8 && q4_env_int("FORMIC_Q4_READ_TC", 1) != 0; K.read_atc = q4_env_int("FORMIC_Q4_READ_ATC", 1) != 0;
     K.gdn_split = q4_env_int("FORMIC_Q4_GDN_SPLIT", 1) != 0;
     K.gdn_heads = std::max(0, q4_env_int("FORMIC_Q4_GDN_HEADS", 0)); K.gdn_rows = std::max(0, q4_env_int("FORMIC_Q4_GDN_ROWS", 0));
     // S5: the exact block reading by the kernels that share the inputs (q4_wx*, FORMIC_Q4_READ_WX=0: the per-lane kernels of 8
@@ -2419,6 +2528,8 @@ static bool q4_gpu_compile(Q4Model& m) {
     for (auto& e : fs) if (!G.check(a.cuModuleGetFunction(e.f, K.mod, e.n), "q4 get function")) { set_err(G.err + " " + e.n); return false; }
     // the expert cache (tier 5) exists on CUDA only (not in the Metal module): without its kernels no placement uses it
     if (a.cuModuleGetFunction(&K.f_xcm, K.mod, "q4_xcm") != 0 || a.cuModuleGetFunction(&K.f_xcc, K.mod, "q4_xcc") != 0) K.f_xcm = K.f_xcc = nullptr;
+    // the Tensor-Core attention of the block reading (sm_80 and later, CUDA only): without it the four attention kernels
+    if (a.cuModuleGetFunction(&K.f_atc, K.mod, "q4_atc") != 0) K.f_atc = nullptr;
     // the split Gated DeltaNet of the block reading (CUDA, state column in registers): without it q4_gdn reads the blocks
     if (a.cuModuleGetFunction(&K.f_gdp, K.mod, "q4_gdp") != 0 || a.cuModuleGetFunction(&K.f_gdr, K.mod, "q4_gdr") != 0 || a.cuModuleGetFunction(&K.f_gdo, K.mod, "q4_gdo") != 0) K.f_gdp = K.f_gdr = K.f_gdo = nullptr;
     for (int t = 1; t <= 8; t++) {
@@ -3252,22 +3363,25 @@ static bool q4_moe_g(Q4Model& m, Q4GState& g, const Q4Layer& Ly, const Q4GLayer&
 // rope records). beyond: a query of the pass has more complete groups than the indexer budget.
 // the attention itself, once q / k / v (rq, rkv) and the indexer projections (g.IQ) of the rows are there: caches written, visible
 // set, scores, values -> g.CORE rows (To of them). Shared by the pass (q4_qsa_g) and by the block reading (q4_gblock_layer).
-static bool q4_qsa_core(Q4Model& m, Q4GState& g, const Q4GLayer& D, int slot, int T, int t_out, CUdeviceptr aux, bool beyond, const QRedH& rq, const QRedH* rkv) {
+// qr / vis / nvis (q4_atc of the block reading): where the queries and the visible lists of these rows go, and no attention here
+static bool q4_qsa_core(Q4Model& m, Q4GState& g, const Q4GLayer& D, int slot, int T, int t_out, CUdeviceptr aux, bool beyond, const QRedH& rq, const QRedH* rkv,
+                        CUdeviceptr qr = 0, CUdeviceptr vis = 0, CUdeviceptr nvis = 0) {
     GpuBackend& G = *m.gpu; Q4Gpu& K = *m.qg; const fm_q4_config& c = m.c;
     const int nh = c.n_heads, nkv = c.n_kv, hd = c.head_dim, QD = nh * hd, ihd = c.idx_hd, IQD = (c.idx_heads + 1) * ihd, To = T - t_out;
     QprepPH p{}; p.q = rq; p.k = rkv[0]; p.v = rkv[1]; p.IQ = g.IQ; p.ldiq = IQD; p.qn = D.q_norm; p.kn = D.k_norm; p.iqn = D.idx_qn; p.ikn = D.idx_kn;
     p.rope = aux + 16 + (CUdeviceptr)((size_t)c.ple_embed * 4); p.ldr = g.auxrec;
-    p.Qr = g.QR; p.Iqn = g.IQN; p.kc = g.kc[slot]; p.vc = g.vc[slot]; p.ik = g.ik[slot]; p.kg = g.kg[slot]; p.pos = aux;
+    p.Qr = qr ? qr : g.QR; p.Iqn = g.IQN; p.kc = g.kc[slot]; p.vc = g.vc[slot]; p.ik = g.ik[slot]; p.kg = g.kg[slot]; p.pos = aux;
     p.T = T; p.nh = nh; p.nkv = nkv; p.hd = hd; p.rd = c.rot_dim; p.ih = c.idx_heads; p.ihd = ihd; p.G = c.idx_group; p.t_out = t_out; p.eps = c.eps;
     { Q4PScope ps(G, K, "q4_qprep"); void* args[] = { &p };
       if (!G.check(G.launch(K.f_qprep, (unsigned)T, (unsigned)(nh + nkv + c.idx_heads + 1), 1, 32, 1, 1, 0, G.s_comp, args), "q4_qprep")) { set_err(G.err); return false; } G.n_launch++; }
     if (To <= 0) return true;
     const int ldvis = c.idx_budget + c.idx_group;
     if (beyond) {
-        QselPH s{ g.IQN, g.kg[slot], aux, t_out, c.idx_heads, ihd, c.idx_group, c.idx_budget / c.idx_group, g.SCG, g.max_ctx / c.idx_group + 1, g.VIS, g.NVIS, ldvis };
+        QselPH s{ g.IQN, g.kg[slot], aux, t_out, c.idx_heads, ihd, c.idx_group, c.idx_budget / c.idx_group, g.SCG, g.max_ctx / c.idx_group + 1, vis ? vis : g.VIS, nvis ? nvis : g.NVIS, ldvis };
         const int cgc = std::min(g.max_ctx / c.idx_group + 1, std::max(1, g.cg_cap));
         if (!q4_launch(m, "q4_qsc", K.f_qsc, To, (unsigned)((cgc + 31) / 32), 1024, &s) || !q4_launch(m, "q4_qsel", K.f_qsel, To, 1, 1024, &s)) return false;
     }
+    if (qr) return true;
     AttnPH4 a{}; a.Qr = g.QR; a.q = rq; a.kc = g.kc[slot]; a.vc = g.vc[slot]; a.vis = beyond ? g.VIS : 0; a.nvis = beyond ? g.NVIS : 0; a.ldvis = ldvis; a.pos = aux;
     a.t_out = t_out; a.nh = nh; a.nkv = nkv; a.hd = hd; a.maxk = g.maxk; a.nbmax = g.nbmax; a.scale = 1.0f / sqrtf((float)hd); a.sc = g.ASC; a.part = g.APART; a.core = g.CORE; a.ldcore = QD;
     return q4_launch(m, "q4_asc", K.f_asc, To * nkv, (unsigned)((g.maxk + 31) / 32), 1024, &a) && q4_launch(m, "q4_asm", K.f_asm, To * nh, 1, 1024, &a)
@@ -3709,7 +3823,8 @@ static bool q4_gblk_alloc(Q4Model& m, Q4State& S, int chunks) {
             { &g.wPC, K.pc_seg * rows * KVD }, { &g.wYO, rows * H }, { &g.wPO, K.po_seg * rows * H }, { &g.wCORE, rows * std::max(VD, QD) }, { &g.wIQ, rows * IQD },
             { &g.wYSG, rows * SI }, { &g.wPSG, K.psg_seg * rows * SI }, { &g.wYSU, rows * SI }, { &g.wPSU, K.psg_seg * rows * SI }, { &g.wRLG, rows * (size_t)c.n_exp },
             { &g.wYSD, rall * H }, { &g.wPSD, K.psd_seg * rall * H },
-            { &g.wGV, rows * VD }, { &g.wGZ, rows * VD }, { &g.wGO, rows * VD }, { &g.wGQ, rows * (size_t)c.lin_nk * c.lin_dk }, { &g.wGK, rows * (size_t)c.lin_nk * c.lin_dk }, { &g.wGG, rows * nv * 2 } };
+            { &g.wGV, rows * VD }, { &g.wGZ, rows * VD }, { &g.wGO, rows * VD }, { &g.wGQ, rows * (size_t)c.lin_nk * c.lin_dk }, { &g.wGK, rows * (size_t)c.lin_nk * c.lin_dk }, { &g.wGG, rows * nv * 2 },
+            { &g.wQR, rows * QD }, { &g.wVIS, rows * (size_t)(c.idx_budget + c.idx_group) }, { &g.wNVIS, rows } };
         bool okw = true;
         for (auto& e : w) if (okw && !q4_galloc(G, g.allocs, *e.p, std::max<size_t>(e.n, 16) * 4, &g.dev_bytes)) okw = false;
         g.wide_ok = okw; if (!okw) set_err("");
@@ -3816,9 +3931,19 @@ static bool q4_gblock_layer(Q4Model& m, Q4State& S, int sg, int ch0, int B, int 
         QJ j3[3] = { { Ly.q, MIX0, H, g.wYA, g.wPA }, { Ly.k, MIX0, H, g.wYB, g.wPB }, { Ly.v, MIX0, H, g.wYC, g.wPC } }; Q4WRed w3[3];
         if (!q4_lin_wide(m, "lin_qsa_qkv", j3, 3, N, W, w3)) return done(false);
         if (!q4_dense_g(m, "q4_dense_idx", D.idx_qk, IQD, H, MIX0, H, N, g.wIQ, IQD)) return done(false);
+        const bool atc = K.read_tc && K.read_atc && K.f_atc && g.wQR && c.head_dim == 256 && c.n_kv > 0 && c.n_heads == 8 * c.n_kv;
+        const int ldvis = c.idx_budget + c.idx_group;
         for (int ch = 0; ch < B; ch++) {
-            chunk(ch, cld); const QRedH rq = q4_wred(w3[0], ch * TG), rkv[2] = { q4_wred(w3[1], ch * TG), q4_wred(w3[2], ch * TG) };
-            if (!q4_qsa_core(m, g, D, Ly.slot, TG, 0, g.AUX, beyond, rq, rkv)) return done(false);
+            chunk(ch, cld); const QRedH rq = q4_wred(w3[0], ch * TG), rkv[2] = { q4_wred(w3[1], ch * TG), q4_wred(w3[2], ch * TG) }; const size_t r0 = (size_t)ch * TG;
+            if (atc) { if (!q4_qsa_core(m, g, D, Ly.slot, TG, 0, g.AUX, beyond, rq, rkv, g.wQR + (CUdeviceptr)(r0 * QD * 4), g.wVIS + (CUdeviceptr)(r0 * ldvis * 4), g.wNVIS + (CUdeviceptr)(r0 * 4))) return done(false); }
+            else if (!q4_qsa_core(m, g, D, Ly.slot, TG, 0, g.AUX, beyond, rq, rkv)) return done(false);
+        }
+        if (atc) {                                            // every row's caches and visible list are there: the attention of the N rows
+            chunk(0, cld);                                    // AUX of the first chunk: the positions of the rows follow it
+            AttnPH4 a{}; a.Qr = g.wQR; a.q = q4_wred(w3[0], 0); a.kc = g.kc[Ly.slot]; a.vc = g.vc[Ly.slot]; a.vis = beyond ? g.wVIS : 0; a.nvis = beyond ? g.wNVIS : 0;
+            a.ldvis = ldvis; a.pos = g.AUX; a.t_out = 0; a.nh = c.n_heads; a.nkv = c.n_kv; a.hd = c.head_dim; a.maxk = g.maxk; a.nbmax = g.nbmax;
+            a.scale = 1.0f / sqrtf((float)c.head_dim); a.sc = g.ASC; a.part = g.APART; a.core = g.wCORE; a.ldcore = QD;
+            if (!q4_launch(m, "q4_atc", K.f_atc, (unsigned)(N * c.n_kv), 1, 128, &a)) return done(false);
         }
         QJ jo{ Ly.o, g.wCORE, QD, g.wYO, g.wPO };
         if (!q4_lin_wide(m, "lin_qsa_o", &jo, 1, N, W, &wo)) return done(false);
