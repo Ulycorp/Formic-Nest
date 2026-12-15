@@ -4051,16 +4051,18 @@ static bool q4_hc_blk(Q4Model& m, Q4State& S, const Q4HC& h, int ch0, int B, int
     if (!q4_lin_wide(m, "lin_hc_down", &jd, 1, N, W, &wd)) return false;
     // the row kernels by groups of GW rows (q4_hcs, q4_mix: one block per row), the rows of one dense launch: a launch per chunk of
     // 8 rows kept 8 blocks on the card (measured on the RTX 3090: 40 800 launches of each for 4 096 tokens). Same rows, same values.
-    const int GW = q4_row_group(K, W, N);
-    for (int r0 = 0; r0 < N; r0 += GW) {
+    // cuBLAS products (one segment, rows contiguous): the row kernels take the whole stage in one launch
+    const int GW = q4_row_group(K, W, N), GWd = wd.nseg <= 1 ? N : GW;
+    for (int r0 = 0; r0 < N; r0 += GWd) {
         HcsPH sp{ q4_wred(wd, r0), g.wSD + (CUdeviceptr)((size_t)r0 * R * 4), R, hc };
-        if (!q4_launch(m, "q4_hcs", K.f_hcs, GW, 1, 256, &sp)) return false;
+        if (!q4_launch(m, "q4_hcs", K.f_hcs, GWd, 1, 256, &sp)) return false;
     }
     QJ ju{ h.up, g.wSD, R, g.wYU, g.wPU };
     if (!q4_lin_wide(m, "lin_hc_up", &ju, 1, N, W, &wu)) return false;
-    for (int r0 = 0; r0 < N; r0 += GW) {
+    const int GWu = wu.nseg <= 1 ? N : GW;
+    for (int r0 = 0; r0 < N; r0 += GWu) {
         MixPH x{ q4_wred(wu, r0), g.wHN + (CUdeviceptr)((size_t)r0 * HC * 4), g.bMIXED + (CUdeviceptr)((size_t)(ch0 + r0 / TG) * g.bs[2]), H, hc };
-        if (!q4_launch(m, "q4_mix", K.f_mix, GW, 1, 1024, &x)) return false;
+        if (!q4_launch(m, "q4_mix", K.f_mix, GWu, 1, 1024, &x)) return false;
     }
     return true;
 }
@@ -4095,9 +4097,10 @@ static bool q4_gblock_layer(Q4Model& m, Q4State& S, int sg, int ch0, int B, int 
             if (!q4_hcn_g(m, g, prev[ch0 + ch], g.X, TG, D.hca.norm, D.hca.inj, g.INJ[0])) return done(false);
         }
     } else {
-        for (int r0 = 0; r0 < N; r0 += GW) {
+        const int GWi = (prev[ch0].mode == 0 || prev[ch0].sh.nseg <= 1) ? N : GW;     // the previous MoE's shared down by cuBLAS: contiguous
+        for (int r0 = 0; r0 < N; r0 += GWi) {
             chunk(r0 / TG, cld);
-            if (!q4_hcn_g(m, g, prev[ch0 + r0 / TG], g.X, GW, D.hca.norm, D.hca.inj, g.INJ[0])) return done(false);
+            if (!q4_hcn_g(m, g, prev[ch0 + r0 / TG], g.X, GWi, D.hca.norm, D.hca.inj, g.INJ[0])) return done(false);
         }
     }
     // 2. hyper-connection -> MIXED
@@ -4139,19 +4142,21 @@ static bool q4_gblock_layer(Q4Model& m, Q4State& S, int sg, int ch0, int B, int 
         if (!q4_lin_wide(m, "lin_qsa_o", &jo, 1, N, W, &wo)) return done(false);
     }
     // 4. injection of the attention output, norms of the MoE hyper-connection (and its injection weights), hyper-connection
-    for (int r0 = 0; r0 < N; r0 += GW) {
+    const int GWo = wo.nseg <= 1 ? N : GW;
+    for (int r0 = 0; r0 < N; r0 += GWo) {
         chunk(r0 / TG, cld); Q4Inj pv{}; pv.mode = 1; pv.o = q4_wred(wo, r0); pv.injw = g.INJ[0];
-        if (!q4_hcn_g(m, g, pv, g.X, GW, D.hcm.norm, D.hcm.inj, g.INJ[1])) return done(false);
+        if (!q4_hcn_g(m, g, pv, g.X, GWo, D.hcm.norm, D.hcm.inj, g.INJ[1])) return done(false);
     }
     if (!q4_hc_blk(m, S, Ly.hcm, ch0, B, W)) return done(false);
     // 5. shared expert gate / up and the router for the block, then the routing chunk by chunk
     QJ js[2] = { { Ly.sg, MIX0, H, g.wYSG, g.wPSG }, { Ly.su, MIX0, H, g.wYSU, g.wPSU } }; Q4WRed ws[2];
     if (!q4_lin_wide(m, "lin_shared_gu", js, 2, N, W, ws)) return done(false);
     if (!q4_dense_g(m, "q4_dense_route", D.router, E, H, MIX0, H, N, g.wRLG, E)) return done(false);
-    for (int r0 = 0; r0 < N; r0 += GW) {
+    const int GWr = (ws[0].nseg <= 1 && ws[1].nseg <= 1) ? N : GW;
+    for (int r0 = 0; r0 < N; r0 += GWr) {
         chunk(r0 / TG, cld);
         RoutePH4 r{ g.RLG, g.MIXED, H, H, E, KK, g.SEL, g.WT, g.ORD, D.cnt, D.shared_gate, g.SGV, q4_wred(ws[0], r0), q4_wred(ws[1], r0), g.SA, SI, K.route_p, K.route_kmin };
-        if (!q4_launch(m, "q4_route", K.f_route, GW, 1, 512, &r)) return done(false);
+        if (!q4_launch(m, "q4_route", K.f_route, GWr, 1, 512, &r)) return done(false);
     }
     return done(true);
 }
