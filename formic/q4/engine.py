@@ -418,7 +418,8 @@ class Q4Engine:
         # + 0.25 GB with the cuBLAS products (handle and workspace, 160 MB of bf16 weights, the bf16 inputs): without it a 12 GB
         # card gave that room to the experts and read every product with the engine kernels (RTX 3060, 15 Dec.: 0 cuBLAS products)
         try:
-            rm = self.m.read_mode(); rb = int(rm.get("block") or 256); card = self.m.gpu_card()
+            # (the block size: the model's once its kernels exist, else what FORMIC_Q4_READ_BLOCK will make it)
+            rm = self.m.read_mode(); rb = int(rm.get("block") or min(4096, max(256, int(os.environ.get("FORMIC_Q4_READ_BLOCK", "256") or 256)))); card = self.m.gpu_card()
             # cuBLAS is decided when the kernels are compiled, after this estimate: what it will be (Tensor Cores, sm_80 and later)
             blas_on = rm.get("cublas") or (card[1] >= 80 and os.environ.get("FORMIC_Q4_READ_BLAS", "1") != "0" and os.environ.get("FORMIC_Q4_READ_TC", "1") != "0")
             blas = 0.25e9 + 0.016e6 * max(0, rb - 256) if blas_on else 0.0
