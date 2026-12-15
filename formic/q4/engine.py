@@ -310,16 +310,15 @@ class Q4Engine:
             # experts computed in host memory or loaded on demand (no block reading there).
             tiers = summary.get("experts") or {}; xcb = float(os.environ.get("FORMIC_Q4_XC_GB", 0)) * 1e9 or float(summary.get("xc_bytes", 0.0))
             extra = 0.65e6 * (1024 - 256)
-            blk1024 = bool(getattr(self, "_blk_auto", False)) and not (tiers.get(pl.TIERS[2]) or tiers.get(pl.TIERS[3]) or od_gb > 0 or float(summary.get("od_bytes", 0.0)) > 0)
-            if blk1024 and xcb > 0:
+            # only with experts in host memory: with every expert on the card the larger blocks gave 2 to 4 % (RTX 5090) and each new
+            # block size is a CUDA graph to capture per decoding state, which a server with agents pays again and again
+            blk1024 = bool(getattr(self, "_blk_auto", False)) and xcb > 0 and not (tiers.get(pl.TIERS[3]) or od_gb > 0 or float(summary.get("od_bytes", 0.0)) > 0)
+            if blk1024:
                 if xcb - extra >= 0.5 * xcb: xcb -= extra
                 else: blk1024 = False
             self.m.set_xcache(xcb)
             self.device = self.m.gpu_graph(device=device, plan=plan_arr); self.placement = dict(summary, rapport=self.m.placement)
             log(f"GPU: {self.device} | placement: {json.dumps(self.placement, default=float)}")
-            if blk1024 and xcb <= 0:                          # every expert on the card: the larger buffers only if the card has room left
-                try: blk1024 = self.m.gpu_info()["free"] - 1.08 * self.kv_bytes() - self.side_bytes() - 1.0e9 > extra
-                except Exception: blk1024 = False
             if blk1024: self.m.gpu_option("FORMIC_Q4_READ_BLOCK", 1024)
             ex_ = summary.get("experts") or {}; out = {k: v for k, v in ex_.items() if k in (pl.TIERS[2], pl.TIERS[3], pl.TIERS[5])}
             if self.experts_auto:                             # 12 experts per token only when the card holds every expert
