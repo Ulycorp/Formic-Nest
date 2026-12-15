@@ -323,6 +323,17 @@ class Q4Engine:
             self.device = self.m.gpu_graph(device=device, plan=plan_arr); self.placement = dict(summary, rapport=self.m.placement)
             log(f"GPU: {self.device} | placement: {json.dumps(self.placement, default=float)}")
             if blk1024: self.m.gpu_option("FORMIC_Q4_READ_BLOCK", 1024)
+            # cuBLAS prompt reading: bf16 copies of the dense matrices kept on the card (about 3.2 GB) when it has the room for them
+            # beyond the context asked for (and a margin); FORMIC_Q4_BLAS_KEEP_GB caps them (0: none, every block writes them out)
+            self.blas_kept = 0.0
+            try:
+                if self.m.read_mode().get("cublas") and xcb <= 0:
+                    cap = float(os.environ.get("FORMIC_Q4_BLAS_KEEP_GB", "8")) * 1e9
+                    room = self.m.gpu_info()["free"] - (0.0 if auto_ctx else 1.08 * self.kv_bytes() + self.side_bytes()) - self.block_bytes() - float(os.environ.get("FORMIC_Q4_BLAS_KEEP_MARGIN_GB", "1.5")) * 1e9
+                    if min(cap, room) > 0.5e9: self.blas_kept = self.m.blas_keep(min(cap, room))
+                    if self.blas_kept: log(f"prompt reading: {self.blas_kept / 1e9:.1f} GB of bf16 dense weights kept on the card")
+            except Exception as ex:
+                log(f"bf16 dense weights not kept: {ex}")
             ex_ = summary.get("experts") or {}; out = {k: v for k, v in ex_.items() if k in (pl.TIERS[2], pl.TIERS[3], pl.TIERS[5])}
             if self.experts_auto:                             # 12 experts per token only when the card holds every expert
                 off = sum((summary.get("share_of_uses") or {}).get(k, 0.0) for k in out) if out else 0.0

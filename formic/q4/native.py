@@ -51,7 +51,7 @@ def lib():
             "fm_q4_forward_ids": ([vp, vp, vp, i32, vp, vp, i32, i32], i32),
             "fm_q4_embed_cache": ([vp, ctypes.c_char_p, i32], i32),
             "fm_q4_ple_warm": ([vp, i32], i32), "fm_q4_set_spec": ([vp, f32, i32], None), "fm_q4_set_ondemand": ([vp, ctypes.c_double, ctypes.c_double], None),
-            "fm_q4_set_top_k": ([vp, i32], i32), "fm_q4_set_xcache": ([vp, ctypes.c_double], None), "fm_q4_xc_stats": ([vp, ctypes.POINTER(ctypes.c_double), i32, i32], i32),
+            "fm_q4_set_top_k": ([vp, i32], i32), "fm_q4_blas_keep": ([vp, ctypes.c_double], ctypes.c_double), "fm_q4_set_xcache": ([vp, ctypes.c_double], None), "fm_q4_xc_stats": ([vp, ctypes.POINTER(ctypes.c_double), i32, i32], i32),
             "fm_q4_spec_prefill": ([vp, vp, vp, i32, i32, vp, vp], i32), "fm_q4_spec_step": ([vp, vp, vp, i32, i32, vp, vp, vp], i32),
             "fm_q4_spec_prefill_logits": ([vp, vp, vp, i32, vp], i32),
             "fm_q4_feed": ([vp, vp, vp, i32, i32], i32), "fm_q4_vision_open": ([vp, ctypes.c_char_p, i32], i32), "fm_q4_has_vision": ([vp], i32),
@@ -266,6 +266,14 @@ class Q4Model(qn.Model):
     def gpu_nop(self, n=700, blocks=1, graph=True, reps=50):
         """Microseconds per launch of an empty kernel (n launches in a CUDA graph, or direct): the floor of a launch."""
         return float(lib().fm_q4_gpu_nop(self.h, int(n), int(blocks), 1 if graph else 0, int(reps)))
+
+    def blas_keep(self, max_bytes):
+        """bf16 copies of the dense matrices kept on the card for the cuBLAS prompt reading (up to max_bytes); bytes kept"""
+        f = getattr(lib(), "fm_q4_blas_keep", None)
+        if f is None: return 0.0
+        r = float(f(self.h, float(max_bytes)))
+        if r < 0: raise RuntimeError(qn._err())
+        return r
 
     def set_top_k(self, k):
         """experts per token for every later pass (before the decoding states are first used)"""
