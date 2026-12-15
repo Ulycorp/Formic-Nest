@@ -582,6 +582,7 @@ extern "C" __global__ void __launch_bounds__(Q4_GDN_LB) q4_gdn(GdnP p) {
 struct GdpP {
     const float* X; int ldx; QRed q, z; const float* in_a; const float* in_b; const float* A_log; const float* dt_bias; const float* cw; const float* conv;
     float* gv; float* gz; float* gq; float* gk; float* gg; int T, H, nk, nv, kd, vd, K;
+    const float* pa; const float* pb;           // in_a / in_b products of the T rows [T][nv] when computed before (cuBLAS), else null
 };
 // grid (T, value heads), vd threads: thread j = value channel j of the head and, for j < kd, q / k channel j of its key head
 extern "C" __global__ void __launch_bounds__(128) q4_gdp(GdpP p) {
@@ -600,7 +601,8 @@ extern "C" __global__ void __launch_bounds__(128) q4_gdp(GdpP p) {
         xv = qred_sum16(p.q, va); if (qk) { xq = qred_sum16(p.q, vb); xk = qred_sum16(p.q, vc); }
         zg = qred_sum16(p.z, vz);
     } else { xv = qred(p.q, t, cv); if (qk) { xq = qred(p.q, t, cq); xk = qred(p.q, t, ck); } zg = qred(p.z, t, h * vd + j); }
-    if (warp < 2) {
+    if (p.pa) { if (j < 2) ab[j] = (j ? p.pb : p.pa)[(size_t)t * p.nv + h]; }           // products made before (bf16 values)
+    else if (warp < 2) {
         const float d = bf16r(q4_cdot((warp ? p.in_b : p.in_a) + (size_t)h * H, p.X + (size_t)t * p.ldx, H, lane));
         if (lane == 0) ab[warp] = d;
     }
@@ -2677,7 +2679,7 @@ struct MixPH { QRedH u; q4p HN, mixed; int32_t H, hc; };
 struct HcsPH { QRedH d; q4p S; int32_t R, hc; };
 struct DensePH4 { q4p W; int32_t rows, n; q4p X; int32_t ldx, T; q4p Y; int32_t ldy; };
 struct GdnPH { q4p X; int32_t ldx; QRedH q, z; q4p in_a, in_b, A_log, dt_bias, cw, gw, conv, ssm, core, bconv, bssm, trx, tra, trb; int32_t T, H, nk, nv, kd, vd, K, sig, mode; float eps; int32_t h0, pad; };
-struct GdpPH { q4p X; int32_t ldx; QRedH q, z; q4p in_a, in_b, A_log, dt_bias, cw, conv, gv, gz, gq, gk, gg; int32_t T, H, nk, nv, kd, vd, K; };
+struct GdpPH { q4p X; int32_t ldx; QRedH q, z; q4p in_a, in_b, A_log, dt_bias, cw, conv, gv, gz, gq, gk, gg; int32_t T, H, nk, nv, kd, vd, K; q4p pa, pb; };
 struct GdrPH { q4p gv, gq, gk, gg, ssm, go; int32_t T, nk, nv, kd, vd; };
 struct GdoPH { q4p go, gz, gw, core; QRedH q; q4p conv; int32_t T, nk, nv, kd, vd, K, sig; float eps; };
 struct QprepPH { QRedH q, k, v; q4p IQ; int32_t ldiq; q4p qn, kn, iqn, ikn, rope; int32_t ldr; q4p Qr, Iqn, kc, vc, ik, kg, pos; int32_t T, nh, nkv, hd, rd, ih, ihd, G, t_out; float eps; };
@@ -2804,6 +2806,7 @@ struct Q4GState {
     // MTP entries of a block computed with it (q4_gmtp_blk): normalised streams / MX, normalised embeddings (stage rows), the
     // embeddings of the next tokens and the MTP pass inputs of the block (and their pinned staging); blk_mtp: the last block did them
     int w_rows = 0;                                     // rows of the stage buffers (w*)
+    CUdeviceptr wGA = 0, wGB = 0;                       // DeltaNet in_a / in_b products of a stage (cuBLAS, q4_gdp reads them)
     CUdeviceptr wPKEY = 0, wPVAL = 0, wPROW = 0;        // (wPROW: the PLE rows of the stage, contiguous)
                       // PLE keys / values of a stage (one strided-batched GEMM each)
     CUdeviceptr wQSC = 0;                               // indexer dot products of a stage, one tile of Q4_QSC_GT groups (cuBLAS scores)
@@ -3961,6 +3964,9 @@ static bool q4_gdn_core(Q4Model& m, Q4GState& g, const Q4Layer& Ly, const Q4GLay
     if (mode == 0 && K.gdn_split && K.f_gdp && g.wGV && T <= std::max(64, g.w_rows) /* the scratch holds the stage rows */ && c.lin_dv <= 128 && c.lin_dk <= c.lin_dv) {
         const int nk = c.lin_nk, kd = c.lin_dk, vd = c.lin_dv;
         GdpPH a{}; a.X = MIXED; a.ldx = H; a.q = r[0]; a.z = r[1]; a.in_a = D.in_a; a.in_b = D.in_b; a.A_log = D.A_log; a.dt_bias = D.dt_bias; a.cw = D.conv_w; a.conv = g.conv[k];
+        // block reading on the Tensor Cores: the in_a / in_b products of the T rows by cuBLAS first (two GEMMs of nv rows),
+        // instead of two dot products of H per (row, head) in q4_gdp (each row read again by every head)
+        if (fast && g.wGA && g.wGB && T <= g.w_rows && q4_dense_blas(m, "q4_gdn_ab", D.in_a, nv, H, MIXED, H, T, g.wGA) && q4_dense_blas(m, "q4_gdn_ab", D.in_b, nv, H, MIXED, H, T, g.wGB)) { a.pa = g.wGA; a.pb = g.wGB; }
         a.gv = g.wGV; a.gz = g.wGZ; a.gq = g.wGQ; a.gk = g.wGK; a.gg = g.wGG; a.T = T; a.H = H; a.nk = nk; a.nv = nv; a.kd = kd; a.vd = vd; a.K = c.conv_k;
         GdrPH b{}; b.gv = g.wGV; b.gq = g.wGQ; b.gk = g.wGK; b.gg = g.wGG; b.ssm = g.ssm[k]; b.go = g.wGO; b.T = T; b.nk = nk; b.nv = nv; b.kd = kd; b.vd = vd;
         GdoPH o{}; o.go = g.wGO; o.gz = g.wGZ; o.gw = D.gnorm_w; o.core = g.CORE; o.q = r[0]; o.conv = g.conv[k]; o.T = T; o.nk = nk; o.nv = nv; o.kd = kd; o.vd = vd; o.K = c.conv_k; o.sig = c.gate_sigmoid; o.eps = c.eps;
@@ -4508,7 +4514,8 @@ static bool q4_gblk_alloc(Q4Model& m, Q4State& S, int chunks) {
             { &g.wIQN, rows * (size_t)c.idx_heads * c.idx_hd }, { &g.wSCG, rows * (size_t)(g.max_ctx / c.idx_group + 1) },
             { &g.wQSC, K.read_blas ? rows * (size_t)c.idx_heads * Q4_QSC_GT : 0 },
             { &g.wPKEY, (c.ple_layer > 0 && K.read_blas) ? rows * HC : 0 }, { &g.wPVAL, (c.ple_layer > 0 && K.read_blas) ? rows * (size_t)H : 0 },
-            { &g.wPROW, (c.ple_layer > 0 && K.read_blas) ? rows * (size_t)c.ple_embed : 0 } };
+            { &g.wPROW, (c.ple_layer > 0 && K.read_blas) ? rows * (size_t)c.ple_embed : 0 },
+            { &g.wGA, K.read_blas ? rows * (size_t)nv : 0 }, { &g.wGB, K.read_blas ? rows * (size_t)nv : 0 } };
         bool okw = true;
         for (auto& e : w) if (okw && !q4_balloc(m, g, *e.p, std::max<size_t>(e.n, 16) * 4)) okw = false;
         g.wide_ok = okw; g.w_rows = okw ? (int)rows : 0; if (!okw) set_err("");
