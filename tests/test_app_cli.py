@@ -14,7 +14,7 @@ def home(tmp_path, monkeypatch):
 
 def test_commands_parse():
     ap = app.build_parser()
-    a = ap.parse_args(["serve"]); assert a.fn is app.cmd_serve and a.host == "127.0.0.1" and a.port == 8000 and a.ctx == "auto" and not a.fast_read and not a.no_switch
+    a = ap.parse_args(["serve"]); assert a.fn is app.cmd_serve and a.host == "127.0.0.1" and a.port == 8000 and a.ctx == "auto" and not a.exact_read and not a.no_switch
     a = ap.parse_args(["serve", "formic-v1", "--host", "0.0.0.0", "--api-key", "k", "--ctx", "65536", "--gpu", "1", "--no-switch"])
     assert app._spec(a) == "formic-v1" and a.gpu == 1 and a.no_switch
     a = ap.parse_args(["run", "hello there", "-m", "v1.5", "--effort", "medium", "--max-tokens", "64"]); assert a.fn is app.cmd_run and a.prompt == "hello there" and app._spec(a) == "v1.5"

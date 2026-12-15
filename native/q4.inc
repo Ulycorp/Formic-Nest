@@ -1177,10 +1177,12 @@ FM_API int fm_q4_feed(void* p, void* s, const int32_t* tokens, int n, int next_t
     const int chunk = gpu ? Q4_TG : std::min(m.chunk, Q4_TMAX); std::vector<int32_t> nx(chunk); std::vector<float> mixed;
     const int rb = gpu ? q4_read_block_of(m, S) : 0;
     for (int t0 = 0; t0 < n; t0 += chunk) {
-        // by blocks while a whole block is left, then by blocks of 64 rows, then of 16, then pass by pass (15 rows at most). The
-        // rows read by blocks are the same whatever the block size: the Tensor-Core reading does not depend on it.
+        // by blocks while a whole block is left, then ONE block of the largest multiple of 64 rows left, then one of the largest
+        // multiple of 16, then pass by pass (15 rows at most): 255 rows left are 192 + 48 + 15, three block reads instead of seven
+        // (64 + 64 + 64 + 16 + 16 + 16). Block sizes stay multiples of 16 or 64, so the graphs keyed by size stay few (rb / 64 + 3).
+        // The rows read by blocks are the same whatever the block size: the Tensor-Core reading does not depend on it.
         int N = 0;
-        if (rb >= 2 * Q4_TG) { const int left = n - t0; N = left >= rb ? rb : (rb > 64 && left >= 64) ? 64 : (rb > 16 && left >= 16) ? 16 : 0; }
+        if (rb >= 2 * Q4_TG) { const int left = n - t0; N = left >= rb ? rb : left >= 64 ? std::min(rb, left / 64 * 64) : left >= 16 ? left / 16 * 16 : 0; }
         // a block that crosses a threshold of the indexer cannot be read at once: a smaller block (64 rows, then 16), then a pass
         while (N) {
             const int r = q4_gblock(m, S, tokens + t0, N);

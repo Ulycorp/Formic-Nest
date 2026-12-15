@@ -22,7 +22,7 @@ and tells what to expect from the machine. Add `-v` to any command to see the en
 | A client keeps switching the server between two models | Each switch reloads a model. Pin the server with `--no-switch`, or give each model its own server and port. |
 | A client fails on `logprobs`, `logit_bias`, a penalty or JSON mode | Not served for this model yet; remove the option in the client. |
 | First start is long | Downloading (24 GB) and preparing the cache (10 to 40 minutes) happen once. Later starts take about a minute. |
-| Different answers between two runs | Sampling is random by default: set `seed` (and the same settings) to reproduce an answer, or `temperature: 0`. `--fast-read` also changes answers slightly. |
+| Different answers between two runs | Sampling is random by default: set `seed` (and the same settings) to reproduce an answer, or `temperature: 0`. Prompts are read on the Tensor Cores (not bit-identical); `--exact-read` reads them exactly. |
 
 ## Reporting a problem
 

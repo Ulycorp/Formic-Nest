@@ -41,8 +41,9 @@ def _engine_args(p):
                    "keeps every expert on the GPU, at least 32,768 (8,192 on a card under 11 GB); Formic V1 and V1.5 take 16,384")
     p.add_argument("--cpu", action="store_true", help="run on the CPU (works everywhere, very slow)")
     p.add_argument("--gpu", type=int, default=None, metavar="N", help="index of the NVIDIA GPU to use (default: the first one)")
-    p.add_argument("--fast-read", action="store_true", help="Formic V2 Flash: read prompts on the Tensor Cores, about 1.4x faster reading; answers no "
-                   "longer bit-identical to the reference (the writing stays exact)")
+    p.add_argument("--exact-read", action="store_true", help="Formic V2 Flash: read prompts with the exact products, bit-identical to the reference "
+                   "(slower). By default prompts are read on the Tensor Cores, as every inference engine does: very close, not bit-identical")
+    p.add_argument("--fast-read", action="store_true", help=argparse.SUPPRESS)   # the default since 0.5: kept so that old command lines still work
     p.add_argument("--no-mtp", action="store_true", help="turn off the draft tokens of the MTP block (slower; same output)")
     p.add_argument("--drafter", nargs="?", const="auto", default=None, metavar="DIR", help="Formic V2 Flash: draft with a DFlash2 drafter (up to 7 "
                    "tokens per pass instead of the MTP block; same answers; experimental, slower than the MTP block on the cards measured so far). Alone: the "
@@ -390,7 +391,7 @@ def cmd_tune(a):
 
 def _tune_q4(a, model, con, log):
     from .q4.engine import Q4Engine
-    check_cpu(); use_gpu(a, con, model); os.environ.setdefault("FORMIC_FX_CACHE", "1"); os.environ["FORMIC_Q4_READ_TC"] = "1" if a.fast_read else "0"
+    check_cpu(); use_gpu(a, con, model); os.environ.setdefault("FORMIC_FX_CACHE", "1"); os.environ["FORMIC_Q4_READ_TC"] = "0" if getattr(a, "exact_read", False) else "1"
     ctx, floor = ctx_for(a, model, True)
 
     def engine(profile):

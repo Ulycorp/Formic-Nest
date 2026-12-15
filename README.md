@@ -180,7 +180,8 @@ deals with both.
 - **Draft tokens make writing faster.** A small block of the model guesses the next token. A guess is kept only if the
   model would have written that token anyway, so the answer is the same with or without drafts.
 - **Exact by construction.** The GPU computation reproduces a reference computation on the processor bit for bit, which the
-  tests check. The one exception is `--fast-read`, an option that trades exactness for faster prompt reading.
+  tests check. The one exception is the reading of prompts by Formic V2 Flash, done on the Tensor Cores as in every inference
+  engine: very close to the exact computation, not bit-identical. `--exact-read` makes it exact (slower).
 
 ## Speed
 
@@ -208,7 +209,7 @@ the figures of your own machine.
 | Option | Effect |
 |---|---|
 | `--ctx N` | Context size in tokens (`65536` or `64k`). Default `auto`. A larger context leaves less room on the card for the experts. |
-| `--fast-read` | V2 Flash: faster prompt reading (about 1.4 times). Answers are then very close to, but not bit-identical to, the exact ones. |
+| `--exact-read` | V2 Flash: read prompts with the exact products, bit-identical to the reference (slower; by default they are read on the Tensor Cores). |
 | `--host`, `--port`, `--api-key` | `serve`: where to listen, and the key required from clients. |
 | `--gpu N` | Use GPU number N (one server uses one GPU; see `docs/API.md` for several). |
 | `--vram-gb N` | Limit the graphics memory the model may use. |

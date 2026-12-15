@@ -6,7 +6,7 @@
 
 The three families load through the same API engine: Formic V2 Flash (q4: formic/api/backend_q4.py), Formic V1 (f1:
 formic/api/backend_f1.py) and Formic V1.5 (inkling: formic/api/backend_ink.py). `settings` carries the options of the command
-line: cpu, gpu (index), ctx, threads, fast_read, no_mtp, vram_gb, plan, test_layers, side_ctx, tune.
+line: cpu, gpu (index), ctx, threads, exact_read, no_mtp, vram_gb, plan, test_layers, side_ctx, tune.
 """
 import os, sys, threading, time
 
@@ -148,8 +148,8 @@ def load_model(model, s, con, log):
     in `log`)."""
     check_cpu()
     gpu = use_gpu(s, con, model); ctx, floor = ctx_for(s, model, gpu)
-    if getattr(s, "fast_read", False) and model.family != "q4":
-        con.say("Note: --fast-read only applies to Formic V2 Flash; ignored.")
+    if getattr(s, "exact_read", False) and model.family != "q4":
+        con.say("Note: --exact-read only applies to Formic V2 Flash; ignored.")
     con.say(f"Loading {model.name}" + (" on the GPU" if gpu else " on the CPU") + " (about a minute)...")
     t0 = time.time()
     loader = {"q4": _load_q4, "f1": _load_f1, "inkling": _load_ink}.get(model.family)
@@ -163,8 +163,8 @@ def _load_q4(model, s, gpu, ctx, floor, log):
     from .api.engine import Engine
     from .api.backend_q4 import Q4Backend
     os.environ.setdefault("FORMIC_FX_CACHE", "1")
-    if getattr(s, "fast_read", False): os.environ["FORMIC_Q4_READ_TC"] = "1"
-    else: os.environ["FORMIC_Q4_READ_TC"] = "0"           # exact reading unless asked otherwise: what the published scores were measured with
+    # prompts read on the Tensor Cores unless --exact-read (bit-identical to the reference, slower); the writing is exact either way
+    os.environ["FORMIC_Q4_READ_TC"] = "0" if getattr(s, "exact_read", False) else "1"
     side = str(getattr(s, "side_ctx", "auto") or "auto")
     drafter = getattr(s, "drafter", None)
     if drafter == "auto":                                 # --drafter alone: the one downloaded with the model
