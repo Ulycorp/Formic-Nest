@@ -211,6 +211,7 @@ machine, writes 42 to 45 tokens/s (greedy, draft tokens on, 8,400 of the 10,240 
 | 2,000 tokens | 760 tokens/s | about 150 tokens/s |
 | 8,000 tokens | 810 tokens/s | about 150 tokens/s |
 | 32,000 tokens | 950 tokens/s | |
+| 100,000 tokens (context of 131,072) | 850 tokens/s | about 155 tokens/s |
 | 1,000 tokens added to a 16,000-token conversation (an agent's tool result) | 500 tokens/s | 130 tokens/s |
 
 Prompts are read by blocks of 1,024 tokens on the Tensor Cores (NVIDIA cuBLAS for the dense products); when experts live in
