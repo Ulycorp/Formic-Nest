@@ -672,12 +672,11 @@ extern "C" __global__ void __launch_bounds__(128) q4_gdr(GdrP p) {
 // accumulators and fma instead of one serial chain of 128 rounded adds each (the latency of a token / 4). Never the decoding.
 extern "C" __global__ void __launch_bounds__(128) q4_gdrf(GdrP p) {
     const int h = blockIdx.x, j = threadIdx.x, vd = p.vd, kd = p.kd, nv = p.nv, kh = h / (nv / p.nk), KD = p.nk * kd, NV = nv * vd;
-    __shared__ float qs[Q4_GDR_TB * Q4_SREG], ks[Q4_GDR_TB * Q4_SREG], ggs[Q4_GDR_TB * 2], avs[Q4_GDR_TB * 128];
+    __shared__ float qs[Q4_GDR_TB * Q4_SREG], ks[Q4_GDR_TB * Q4_SREG];
     float* Sg = p.ssm + (size_t)h * kd * vd + j;
     float Sr[Q4_SREG];
 #pragma unroll
     for (int i = 0; i < Q4_SREG; i++) Sr[i] = Sg[(size_t)i * vd];
-    // the gates and the values of the tile are loaded with q / k (shared memory: a register array spilled, 3.7x slower)
     for (int t0 = 0; t0 < p.T; t0 += Q4_GDR_TB) {
         const int nt = min(Q4_GDR_TB, p.T - t0);
         __syncthreads();
@@ -685,12 +684,10 @@ extern "C" __global__ void __launch_bounds__(128) q4_gdrf(GdrP p) {
             const int u = i / Q4_SREG, c = i - u * Q4_SREG; const size_t o = (size_t)(t0 + u) * KD + kh * kd + c;
             qs[i] = p.gq[o]; ks[i] = p.gk[o];
         }
-        if (j < 2 * nt) ggs[j] = p.gg[((size_t)(t0 + (j >> 1)) * nv + h) * 2 + (j & 1)];
-        for (int u = 0; u < nt; u++) avs[u * 128 + j] = p.gv[(size_t)(t0 + u) * NV + h * vd + j];
         __syncthreads();
         for (int u = 0; u < nt; u++) {
             const int t = t0 + u; const float* kk = ks + u * Q4_SREG; const float* qq = qs + u * Q4_SREG;
-            const float dec = ggs[2 * u], bt = ggs[2 * u + 1], av = avs[u * 128 + j];
+            const float dec = p.gg[((size_t)t * nv + h) * 2], bt = p.gg[((size_t)t * nv + h) * 2 + 1], av = p.gv[(size_t)t * NV + h * vd + j];
             float k4[4] = { 0.f, 0.f, 0.f, 0.f }, o4[4] = { 0.f, 0.f, 0.f, 0.f };
 #pragma unroll
             for (int i = 0; i < Q4_SREG; i++) { Sr[i] *= dec; k4[i & 3] = fmaf(Sr[i], kk[i], k4[i & 3]); }
@@ -2794,6 +2791,7 @@ struct Q4GState {
     // MTP entries of a block computed with it (q4_gmtp_blk): normalised streams / MX, normalised embeddings (stage rows), the
     // embeddings of the next tokens and the MTP pass inputs of the block (and their pinned staging); blk_mtp: the last block did them
     int w_rows = 0;                                     // rows of the stage buffers (w*)
+    CUdeviceptr wPKEY = 0, wPVAL = 0;                   // PLE keys / values of a stage (one strided-batched GEMM each)
     CUdeviceptr wQSC = 0;                               // indexer dot products of a stage, one tile of Q4_QSC_GT groups (cuBLAS scores)
     CUdeviceptr wIQN = 0, wSCG = 0;                     // indexer queries and group scores of a whole stage (the selection in one launch)
     CUdeviceptr wHNM = 0, wEN = 0, bME = 0, bMAUX = 0; float* bme_h = nullptr; uint8_t* bmaux_h = nullptr; bool mtp_blk_ok = false, blk_mtp = false;
@@ -2840,6 +2838,8 @@ struct Q4Blas {
     int (*create)(void**) = nullptr; int (*destroy)(void*) = nullptr; int (*set_stream)(void*, CUstream) = nullptr;
     int (*set_ws)(void*, void*, size_t) = nullptr;
     int (*gemm)(void*, int, int, int, int, int, const void*, const void*, int, int, const void*, int, int, const void*, void*, int, int, int, int) = nullptr;
+    int (*gemm_sb)(void*, int, int, int, int, int, const void*, const void*, int, int, long long, const void*, int, int, long long, const void*, void*, int, int, long long,
+                   int, int, int) = nullptr;                // cublasGemmStridedBatchedEx (optional)
 };
 static Q4Blas g_q4blas;
 static bool q4_blas_load() {
@@ -2854,7 +2854,7 @@ static bool q4_blas_load() {
     if (!B.h) return false;
     *(void**)&B.create = dl_sym(B.h, "cublasCreate_v2"); *(void**)&B.destroy = dl_sym(B.h, "cublasDestroy_v2");
     *(void**)&B.set_stream = dl_sym(B.h, "cublasSetStream_v2"); *(void**)&B.set_ws = dl_sym(B.h, "cublasSetWorkspace_v2");
-    *(void**)&B.gemm = dl_sym(B.h, "cublasGemmEx");
+    *(void**)&B.gemm = dl_sym(B.h, "cublasGemmEx"); *(void**)&B.gemm_sb = dl_sym(B.h, "cublasGemmStridedBatchedEx");
     B.ok = B.create && B.destroy && B.set_stream && B.set_ws && B.gemm;
     return B.ok;
 }
@@ -3972,12 +3972,12 @@ static bool q4_gdn_g(Q4Model& m, Q4GState& g, const Q4Layer& Ly, const Q4GLayer&
     return q4_lin(m, "lin_gdn_out", &jo, 1, T, red);
 }
 // PLE layer on rows [0, T) of X (in place); mode as q4_gdn_g
-static bool q4_ple_g(Q4Model& m, Q4GState& g, const Q4GLayer& D, CUdeviceptr X, int T, CUdeviceptr aux, int mode) {
+static bool q4_ple_g(Q4Model& m, Q4GState& g, const Q4GLayer& D, CUdeviceptr X, int T, CUdeviceptr aux, int mode, CUdeviceptr key = 0, CUdeviceptr val = 0) {
     Q4Gpu& K = *m.qg; const fm_q4_config& c = m.c; const int H = c.hidden, hc = c.hc_count, HC = hc * H;
     if (mode != 2) {
         const CUdeviceptr rows = aux + 16;
-        if (!q4_dense_g(m, "q4_dense_ple", D.ple_key, HC, c.ple_embed, rows, g.auxrec, T, g.KEY, HC) || !q4_dense_g(m, "q4_dense_ple", D.ple_value, H, c.ple_embed, rows, g.auxrec, T, g.VAL, H)) return false;
-        PleAPH a{ g.KEY, g.VAL, X, D.ple_nk, D.ple_nq, D.ple_nc, g.GV, g.GVN, H, hc, c.eps };
+        if (!key && (!q4_dense_g(m, "q4_dense_ple", D.ple_key, HC, c.ple_embed, rows, g.auxrec, T, g.KEY, HC) || !q4_dense_g(m, "q4_dense_ple", D.ple_value, H, c.ple_embed, rows, g.auxrec, T, g.VAL, H))) return false;
+        PleAPH a{ key ? key : g.KEY, val ? val : g.VAL, X, D.ple_nk, D.ple_nq, D.ple_nc, g.GV, g.GVN, H, hc, c.eps };
         if (!q4_launch(m, "q4_ple_a", K.f_ple_a, T, 1, 1024, &a)) return false;
     }
     PleBPH b{ X, g.GV, g.GVN, D.ple_conv, g.pconv, g.bpconv, HC, c.ple_conv_k, c.ple_dil, T, mode };
@@ -4477,7 +4477,8 @@ static bool q4_gblk_alloc(Q4Model& m, Q4State& S, int chunks) {
             { &g.wGV, rows * VD }, { &g.wGZ, rows * VD }, { &g.wGO, rows * VD }, { &g.wGQ, rows * (size_t)c.lin_nk * c.lin_dk }, { &g.wGK, rows * (size_t)c.lin_nk * c.lin_dk }, { &g.wGG, rows * nv * 2 },
             { &g.wQR, rows * QD }, { &g.wVIS, rows * (size_t)(c.idx_budget + c.idx_group) }, { &g.wNVIS, rows },
             { &g.wIQN, rows * (size_t)c.idx_heads * c.idx_hd }, { &g.wSCG, rows * (size_t)(g.max_ctx / c.idx_group + 1) },
-            { &g.wQSC, K.read_blas ? rows * (size_t)c.idx_heads * Q4_QSC_GT : 0 } };
+            { &g.wQSC, K.read_blas ? rows * (size_t)c.idx_heads * Q4_QSC_GT : 0 },
+            { &g.wPKEY, (c.ple_layer > 0 && K.read_blas) ? rows * HC : 0 }, { &g.wPVAL, (c.ple_layer > 0 && K.read_blas) ? rows * (size_t)H : 0 } };
         bool okw = true;
         for (auto& e : w) if (okw && !q4_balloc(m, g, *e.p, std::max<size_t>(e.n, 16) * 4)) okw = false;
         g.wide_ok = okw; g.w_rows = okw ? (int)rows : 0; if (!okw) set_err("");
@@ -4578,6 +4579,21 @@ static bool q4_qsc_blas(Q4Model& m, Q4GState& g, int slot, int N, int cgc) {
     }
     return true;
 }
+static bool q4_ple_batch(Q4Model& m, Q4GState& g, const Q4GLayer& D, int ch0, int B) {
+    Q4Gpu& K = *m.qg; const fm_q4_config& c = m.c; GpuBackend& G = *m.gpu;
+    if (!K.read_blas || !K.read_tc || !g.blas || !g_q4blas.gemm_sb || !g.wPKEY || !g.wPVAL || !K.f_rbf || B * Q4_TG > g.w_rows) return false;
+    const int H = c.hidden, HC = c.hc_count * H, PE = c.ple_embed, TG = Q4_TG; const float al = 1.f, be = 0.f;
+    const CUdeviceptr rows = g.bAUX + (CUdeviceptr)((size_t)ch0 * g.bs[1] + 16); const long long sB = (long long)(g.bs[1] / 4);
+    int st;
+    { Q4PScope ps(G, K, "q4_dense_ple"); g_q4blas.set_stream(g.blas, FM_SCOMP(G));
+      st = g_q4blas.gemm_sb(g.blas, 1, 0, HC, TG, PE, &al, (const void*)D.ple_key, 0, PE, 0ll, (const void*)rows, 0, g.auxrec, sB, &be, (void*)g.wPKEY, 0, HC, (long long)TG * HC, B, 75, -1);
+      if (st == 0) st = g_q4blas.gemm_sb(g.blas, 1, 0, H, TG, PE, &al, (const void*)D.ple_value, 0, PE, 0ll, (const void*)rows, 0, g.auxrec, sB, &be, (void*)g.wPVAL, 0, H, (long long)TG * H, B, 75, -1); }
+    if (st != 0) { g_q4blas.gemm_sb = nullptr; return false; }       // not available here: per chunk from now on
+    CUdeviceptr Y[2] = { g.wPKEY, g.wPVAL }; const unsigned long long ne[2] = { (unsigned long long)B * TG * HC, (unsigned long long)B * TG * H };
+    for (int i = 0; i < 2; i++) { CUdeviceptr y = Y[i]; unsigned long long n_ = ne[i]; void* args[] = { &y, &n_ };
+        if (!G.check(G.launch(K.f_rbf, (unsigned)std::min<unsigned long long>(8192, (n_ + 255) / 256), 1, 1, 256, 1, 1, 0, FM_SCOMP(G), args), "q4_rbf")) { set_err(G.err); return false; } G.n_launch++; }
+    return true;
+}
 static bool q4_gblock_layer(Q4Model& m, Q4State& S, int sg, int ch0, int B, int W, bool beyond, std::vector<Q4Inj>& prev) {
     Q4Gpu& K = *m.qg; Q4GState& g = *S.g; const fm_q4_config& c = m.c; const Q4Layer& Ly = m.L[sg]; const Q4GLayer& D = K.L[sg];
     const int H = c.hidden, hc = c.hc_count, HC = hc * H, KK = c.top_k, SI = c.shared_inter, TG = Q4_TG, N = B * TG, E = c.n_exp;
@@ -4597,12 +4613,15 @@ static bool q4_gblock_layer(Q4Model& m, Q4State& S, int sg, int ch0, int B, int 
     const int GW = q4_row_group(K, W, N);
     // 1. [PLE], injection of the previous MoE, norms of the attention hyper-connection (and its injection weights)
     if (Ly.ple || GW == TG) {
+        // the PLE keys / values of every chunk of the stage by two strided-batched GEMMs (the rows of a chunk follow its
+        // header; the chunks are bs[1] apart): before, two GEMMs of 8 rows per chunk (RTX 3060, 8K: 0.29 s of 8.9)
+        const bool pb = Ly.ple && q4_ple_batch(m, g, D, ch0, B);
         for (int ch = 0; ch < B; ch++) {
             chunk(ch, cld);
             if (Ly.ple) {
                 if (prev[ch0 + ch].mode && !q4_hcn_g(m, g, prev[ch0 + ch], g.X, TG, 0, 0, 0, false)) return done(false);
                 prev[ch0 + ch] = Q4Inj{};
-                if (!q4_ple_g(m, g, D, g.X, TG, g.AUX, 0)) return done(false);
+                if (!q4_ple_g(m, g, D, g.X, TG, g.AUX, 0, pb ? g.wPKEY + (CUdeviceptr)((size_t)ch * TG * HC * 4) : 0, pb ? g.wPVAL + (CUdeviceptr)((size_t)ch * TG * H * 4) : 0)) return done(false);
             }
             if (!q4_hcn_g(m, g, prev[ch0 + ch], g.X, TG, D.hca.norm, D.hca.inj, g.INJ[0])) return done(false);
         }
