@@ -670,8 +670,11 @@ extern "C" __global__ void __launch_bounds__(128) q4_gdr(GdrP p) {
 }
 // The same recurrence for the block reading on the Tensor Cores (not bit-identical): the two dot products of a token by four
 // accumulators and fma instead of one serial chain of 128 rounded adds each (the latency of a token / 4). Never the decoding.
+// The columns of a head's state are independent (each one's dot products and update only read k, q and its own column): a head
+// is split over gridDim.x / nv blocks of vd / split columns (more blocks than the 32 value heads: a big card was mostly idle)
 extern "C" __global__ void __launch_bounds__(128) q4_gdrf(GdrP p) {
-    const int h = blockIdx.x, j = threadIdx.x, vd = p.vd, kd = p.kd, nv = p.nv, kh = h / (nv / p.nk), KD = p.nk * kd, NV = nv * vd;
+    const int split = gridDim.x / p.nv, h = blockIdx.x / split, part = blockIdx.x - h * split;
+    const int j = part * blockDim.x + threadIdx.x, vd = p.vd, kd = p.kd, nv = p.nv, kh = h / (nv / p.nk), KD = p.nk * kd, NV = nv * vd;
     __shared__ float qs[Q4_GDR_TB * Q4_SREG], ks[Q4_GDR_TB * Q4_SREG];
     float* Sg = p.ssm + (size_t)h * kd * vd + j;
     float Sr[Q4_SREG];
@@ -680,7 +683,7 @@ extern "C" __global__ void __launch_bounds__(128) q4_gdrf(GdrP p) {
     for (int t0 = 0; t0 < p.T; t0 += Q4_GDR_TB) {
         const int nt = min(Q4_GDR_TB, p.T - t0);
         __syncthreads();
-        for (int i = j; i < nt * Q4_SREG; i += blockDim.x) {
+        for (int i = threadIdx.x; i < nt * Q4_SREG; i += blockDim.x) {
             const int u = i / Q4_SREG, c = i - u * Q4_SREG; const size_t o = (size_t)(t0 + u) * KD + kh * kd + c;
             qs[i] = p.gq[o]; ks[i] = p.gk[o];
         }
@@ -3961,7 +3964,10 @@ static bool q4_gdn_core(Q4Model& m, Q4GState& g, const Q4Layer& Ly, const Q4GLay
         a.gv = g.wGV; a.gz = g.wGZ; a.gq = g.wGQ; a.gk = g.wGK; a.gg = g.wGG; a.T = T; a.H = H; a.nk = nk; a.nv = nv; a.kd = kd; a.vd = vd; a.K = c.conv_k;
         GdrPH b{}; b.gv = g.wGV; b.gq = g.wGQ; b.gk = g.wGK; b.gg = g.wGG; b.ssm = g.ssm[k]; b.go = g.wGO; b.T = T; b.nk = nk; b.nv = nv; b.kd = kd; b.vd = vd;
         GdoPH o{}; o.go = g.wGO; o.gz = g.wGZ; o.gw = D.gnorm_w; o.core = g.CORE; o.q = r[0]; o.conv = g.conv[k]; o.T = T; o.nk = nk; o.nv = nv; o.kd = kd; o.vd = vd; o.K = c.conv_k; o.sig = c.gate_sigmoid; o.eps = c.eps;
-        return q4_launch(m, "q4_gdp", K.f_gdp, (unsigned)T, (unsigned)nv, vd, &a) && q4_launch(m, "q4_gdr", fast && K.f_gdrf ? K.f_gdrf : K.f_gdr, (unsigned)nv, 1, vd, &b)
+        // the fast recurrence: each head over `split` blocks (2 per multiprocessor in all, columns per block a multiple of 32)
+        int split = 1;
+        if (fast && K.f_gdrf) while (split < 4 && nv * split < 2 * std::max(1, m.gpu->sms) && vd % (32 * split * 2) == 0) split *= 2;
+        return q4_launch(m, "q4_gdp", K.f_gdp, (unsigned)T, (unsigned)nv, vd, &a) && q4_launch(m, "q4_gdr", fast && K.f_gdrf ? K.f_gdrf : K.f_gdr, (unsigned)(nv * split), 1, vd / split, &b)
             && q4_launch(m, "q4_gdo", K.f_gdo, (unsigned)T, (unsigned)nv, vd, &o);
     }
     const int per = heads > 0 ? std::min(heads, nv) : nv;
