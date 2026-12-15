@@ -2,6 +2,6 @@
 V1.5 (Inkling 2 Mini). The command line is formic/app.py, the model store formic/store.py, model loading and switching
 formic/host.py."""
 import os as _os
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 # Formic V1 (F1 package): directory used by the V1 developer tools (python -m formic.cli, tools/) when --model is not given
 DEFAULT_PKG = _os.environ.get("FORMIC_PKG") or ""
