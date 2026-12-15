@@ -749,6 +749,7 @@ struct QprepP {
     QRed q, k, v; const float* IQ; int ldiq; const float* qn; const float* kn; const float* iqn; const float* ikn;
     const float* rope; int ldr; float* Qr; float* Iqn; u16* kc; u16* vc; u16* ik; float* kg;
     const int* pos; int T, nh, nkv, hd, rd, ih, ihd, G, t_out; float eps;
+    int ldc;                                    // > 0: the rows are chunks of 8 rows ldc floats apart (the block reading's pass inputs)
 };
 __device__ __forceinline__ void q4_nrope(float* tmp, const float* w, int d, int rd, float eps, const float* cs, const float* sn, int lane) {
     // tmp [d] (shared): in place -> rope(rmsnorm_1p(tmp)), bf16 values
@@ -765,7 +766,7 @@ __device__ __forceinline__ void q4_nrope(float* tmp, const float* w, int d, int 
 extern "C" __global__ void __launch_bounds__(32) q4_qprep(QprepP p) {
     const int t = blockIdx.x, b = blockIdx.y, lane = threadIdx.x, hd = p.hd, ihd = p.ihd, rd = p.rd;
     const int e = p.pos[0] + t;
-    const float* cs = p.rope + (size_t)t * p.ldr; const float* sn = cs + rd;
+    const float* cs = p.ldc > 0 ? p.rope + (size_t)(t >> 3) * p.ldc + (size_t)(t & 7) * p.ldr : p.rope + (size_t)t * p.ldr; const float* sn = cs + rd;
     __shared__ float tmp[512];
     if (b < p.nh) {
         if (t < p.t_out) return;
@@ -2810,7 +2811,7 @@ struct GdnPH { q4p X; int32_t ldx; QRedH q, z; q4p in_a, in_b, A_log, dt_bias, c
 struct GdpPH { q4p X; int32_t ldx; QRedH q, z; q4p in_a, in_b, A_log, dt_bias, cw, conv, gv, gz, gq, gk, gg; int32_t T, H, nk, nv, kd, vd, K; q4p pa, pb; };
 struct GdrPH { q4p gv, gq, gk, gg, ssm, go; int32_t T, nk, nv, kd, vd; };
 struct GdoPH { q4p go, gz, gw, core; QRedH q; q4p conv; int32_t T, nk, nv, kd, vd, K, sig; float eps; };
-struct QprepPH { QRedH q, k, v; q4p IQ; int32_t ldiq; q4p qn, kn, iqn, ikn, rope; int32_t ldr; q4p Qr, Iqn, kc, vc, ik, kg, pos; int32_t T, nh, nkv, hd, rd, ih, ihd, G, t_out; float eps; };
+struct QprepPH { QRedH q, k, v; q4p IQ; int32_t ldiq; q4p qn, kn, iqn, ikn, rope; int32_t ldr; q4p Qr, Iqn, kc, vc, ik, kg, pos; int32_t T, nh, nkv, hd, rd, ih, ihd, G, t_out; float eps; int32_t ldc; };
 struct QselPH { q4p Iqn, kg, pos; int32_t t_out, ih, ihd, G, kmax; q4p scg; int32_t ldscg; q4p vis, nvis; int32_t ldvis; };
 struct QsumPH { q4p C; int32_t ldc, ih, G, kmax, g0, ng; q4p pos, scg; int32_t ldscg; float dv; };
 struct AttnPH4 { q4p Qr; QRedH q; q4p kc, vc, vis, nvis; int32_t ldvis; q4p pos; int32_t t_out, nh, nkv, hd, maxk, nbmax; float scale; q4p sc, part, core; int32_t ldcore; };
@@ -2867,6 +2868,7 @@ struct Q4Gpu {
     bool blas_rbf = false;                              // cuBLAS outputs rounded to bf16 (FORMIC_Q4_READ_RBF=1; default: left in fp32)
     int qsc_blas = 1;                                   // block reading: the indexer scores by cuBLAS (FORMIC_Q4_READ_QBLAS=0: q4_qsc)
     bool read_mseg = true;                              // block reading: the grouped experts by row tile, all segments at once (FORMIC_Q4_READ_MSEG)
+    bool read_bprep = true;                             // block reading: the attention preparation of a stage in one launch (FORMIC_Q4_READ_BPREP)
     int dense_blas = 1;                                 // block reading: the fp32 matrices by cuBLAS (FORMIC_Q4_READ_DBLAS=0: the engine kernel)
     bool read_bsel = true;                              // block reading: the indexer selection of a stage in one launch (FORMIC_Q4_READ_BSEL)
     int read_layers = -1;                               // rows of a group read layer by layer (FORMIC_Q4_READ_LAYERS; -1: automatic, 0: off)
@@ -3117,6 +3119,7 @@ static void q4_read_switches(Q4Model& m) {
     K.dense_blas = q4_env_int("FORMIC_Q4_READ_DBLAS", 1) != 0 ? 1 : 0;
     K.qsc_blas = q4_env_int("FORMIC_Q4_READ_QBLAS", 1) != 0 ? 1 : 0;
     K.read_mseg = q4_env_int("FORMIC_Q4_READ_MSEG", 1) != 0;
+    K.read_bprep = q4_env_int("FORMIC_Q4_READ_BPREP", 1) != 0;
 }
 static bool q4_gpu_compile(Q4Model& m) {
     GpuBackend& G = *m.gpu; CudaApi& a = G.api; Q4Gpu& K = *m.qg;
@@ -4036,13 +4039,13 @@ static bool q4_moe_g(Q4Model& m, Q4GState& g, const Q4Layer& Ly, const Q4GLayer&
 // set, scores, values -> g.CORE rows (To of them). Shared by the pass (q4_qsa_g) and by the block reading (q4_gblock_layer).
 // qr / vis / nvis (q4_atc of the block reading): where the queries and the visible lists of these rows go, and no attention here
 static bool q4_qsa_core(Q4Model& m, Q4GState& g, const Q4GLayer& D, int slot, int T, int t_out, CUdeviceptr aux, bool beyond, const QRedH& rq, const QRedH* rkv,
-                        CUdeviceptr qr = 0, CUdeviceptr vis = 0, CUdeviceptr nvis = 0, bool nosel = false) {
+                        CUdeviceptr qr = 0, CUdeviceptr vis = 0, CUdeviceptr nvis = 0, bool nosel = false, int ldc = 0) {
     GpuBackend& G = *m.gpu; Q4Gpu& K = *m.qg; const fm_q4_config& c = m.c;
     const int nh = c.n_heads, nkv = c.n_kv, hd = c.head_dim, QD = nh * hd, ihd = c.idx_hd, IQD = (c.idx_heads + 1) * ihd, To = T - t_out;
     QprepPH p{}; p.q = rq; p.k = rkv[0]; p.v = rkv[1]; p.IQ = g.IQ; p.ldiq = IQD; p.qn = D.q_norm; p.kn = D.k_norm; p.iqn = D.idx_qn; p.ikn = D.idx_kn;
     p.rope = aux + 16 + (CUdeviceptr)((size_t)c.ple_embed * 4); p.ldr = g.auxrec;
     p.Qr = qr ? qr : g.QR; p.Iqn = g.IQN; p.kc = g.kc[slot]; p.vc = g.vc[slot]; p.ik = g.ik[slot]; p.kg = g.kg[slot]; p.pos = aux;
-    p.T = T; p.nh = nh; p.nkv = nkv; p.hd = hd; p.rd = c.rot_dim; p.ih = c.idx_heads; p.ihd = ihd; p.G = c.idx_group; p.t_out = t_out; p.eps = c.eps;
+    p.T = T; p.nh = nh; p.nkv = nkv; p.hd = hd; p.rd = c.rot_dim; p.ih = c.idx_heads; p.ihd = ihd; p.G = c.idx_group; p.t_out = t_out; p.eps = c.eps; p.ldc = ldc;
     { Q4PScope ps(G, K, "q4_qprep"); void* args[] = { &p };
       if (!G.check(G.launch(K.f_qprep, (unsigned)T, (unsigned)(nh + nkv + c.idx_heads + 1), 1, 32, 1, 1, 0, FM_SCOMP(G), args), "q4_qprep")) { set_err(G.err); return false; } G.n_launch++; }
     if (To <= 0) return true;
@@ -4829,7 +4832,15 @@ static bool q4_gblock_layer(Q4Model& m, Q4State& S, int sg, int ch0, int B, int 
         // the groups complete at its position: same values as chunk by chunk); FORMIC_Q4_READ_BSEL=0: chunk by chunk
         const bool bsel = atc && beyond && g.wIQN && g.wSCG && K.read_bsel;
         const CUdeviceptr oIQN = g.IQN; const int nq = c.idx_heads * c.idx_hd;
-        for (int ch = 0; ch < B; ch++) {
+        // with one-segment products (cuBLAS) the preparation of the whole stage in one launch: the rope records of row t are in
+        // chunk t / 8, bs[1] bytes apart (q4_qprep with ldc)
+        const bool bprep = atc && (bsel || !beyond) && g.wIQN && w3[0].nseg <= 1 && w3[1].nseg <= 1 && w3[2].nseg <= 1 && K.read_bprep;
+        if (bprep) {                                          // (the index queries of every row go to the stage buffer, selection or not)
+            chunk(0, cld); g.IQN = g.wIQN;
+            const QRedH rq = q4_wred(w3[0], 0), rkv[2] = { q4_wred(w3[1], 0), q4_wred(w3[2], 0) };
+            if (!q4_qsa_core(m, g, D, Ly.slot, N, 0, g.AUX, beyond, rq, rkv, g.wQR, g.wVIS, g.wNVIS, true, (int)(g.bs[1] / 4))) { g.IQN = oIQN; return done(false); }
+        }
+        else for (int ch = 0; ch < B; ch++) {
             chunk(ch, cld); const QRedH rq = q4_wred(w3[0], ch * TG), rkv[2] = { q4_wred(w3[1], ch * TG), q4_wred(w3[2], ch * TG) }; const size_t r0 = (size_t)ch * TG;
             if (bsel) g.IQN = g.wIQN + (CUdeviceptr)(r0 * nq * 4);
             if (atc) { if (!q4_qsa_core(m, g, D, Ly.slot, TG, 0, g.AUX, beyond, rq, rkv, g.wQR + (CUdeviceptr)(r0 * QD * 4), g.wVIS + (CUdeviceptr)(r0 * ldvis * 4), g.wNVIS + (CUdeviceptr)(r0 * 4), bsel)) { g.IQN = oIQN; return done(false); } }
