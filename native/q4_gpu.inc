@@ -1072,7 +1072,10 @@ extern "C" __global__ void __launch_bounds__(128) q4_atc(AttnP p) {
 // partials), top-k by decreasing probability (rank of each expert in the strict order = its turn; ties: lowest expert),
 // weights renormalised over the selection and rounded; ord[r] = slot of the r-th smallest selected expert; selection
 // counters. Also: the gate logit of the shared expert and its activation bf16(bf16(silu(gate)) * up).
-struct RouteP { const float* lgt; const float* X; int ldx, H, E, KK; int* sel; float* wt; int* ord; int* cnt; const float* sgw; float* sgv; QRed g, u; float* sa; int SI; };
+// rp > 0 (FORMIC_Q4_ROUTE_P, dynamic routing): of the KK best experts, those of rank >= kmin are kept only while the probability
+// of the better ranked ones stays under rp; the others get weight 0 (their products still run: the quality of a dynamic routing
+// is measured exactly, its speed is not); the weights are renormalised over the kept ones. rp <= 0: the KK experts, as before.
+struct RouteP { const float* lgt; const float* X; int ldx, H, E, KK; int* sel; float* wt; int* ord; int* cnt; const float* sgw; float* sgv; QRed g, u; float* sa; int SI; float rp; int kmin; };
 extern "C" __global__ void __launch_bounds__(1024) q4_route(RouteP p) {
     const int t = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, nw = blockDim.x >> 5, E = p.E, K = p.KK, H = p.H;
     const float* x = p.X + (size_t)t * p.ldx;
@@ -1104,12 +1107,14 @@ extern "C" __global__ void __launch_bounds__(1024) q4_route(RouteP p) {
     // the gate logit of the shared expert, by the last warp while the first threads write the selection
     if (warp == nw - 1) { const float d = bf16r(q4_cdot(p.sgw, x, H, lane)); if (lane == 0) p.sgv[t] = d; }
     if (tid < K) {                                          // slot k = tid: one thread per selected expert (the counters are not awaited one after the other)
+        int nkeep = K;                                      // dynamic routing: ranks [0, nkeep) kept
+        if (p.rp > 0.f) { float cum = 0.f; nkeep = 0; while (nkeep < K && (nkeep < p.kmin || cum < p.rp)) { cum = __fadd_rn(cum, pk[nkeep]); nkeep++; } }
         float tot = 0.f;
-        for (int k = 0; k < K; k++) tot = __fadd_rn(tot, pk[k]);
+        for (int k = 0; k < nkeep; k++) tot = __fadd_rn(tot, pk[k]);
         const int ek = idx[tid]; int rank = 0;
         for (int q = 0; q < K; q++) rank += idx[q] < ek;
-        p.sel[t * K + tid] = ek; p.wt[t * K + tid] = bf16r(__fdiv_rn(pk[tid], tot)); p.ord[t * K + rank] = tid;
-        if (p.cnt) atomicAdd(p.cnt + ek, 1);
+        p.sel[t * K + tid] = ek; p.wt[t * K + tid] = tid < nkeep ? bf16r(__fdiv_rn(pk[tid], tot)) : 0.f; p.ord[t * K + rank] = tid;
+        if (p.cnt && tid < nkeep) atomicAdd(p.cnt + ek, 1);  // with a dynamic routing: kept experts only (their mean = experts per token)
     }
 }
 // ---- FX6: the E8 codes at 6 bits. The dense families of Qwen4 (4.8 to 5.4 bits per weight: Gated DeltaNet, QSA, shared
@@ -2269,7 +2274,7 @@ struct GdoPH { q4p go, gz, gw, core; QRedH q; q4p conv; int32_t T, nk, nv, kd, v
 struct QprepPH { QRedH q, k, v; q4p IQ; int32_t ldiq; q4p qn, kn, iqn, ikn, rope; int32_t ldr; q4p Qr, Iqn, kc, vc, ik, kg, pos; int32_t T, nh, nkv, hd, rd, ih, ihd, G, t_out; float eps; };
 struct QselPH { q4p Iqn, kg, pos; int32_t t_out, ih, ihd, G, kmax; q4p scg; int32_t ldscg; q4p vis, nvis; int32_t ldvis; };
 struct AttnPH4 { q4p Qr; QRedH q; q4p kc, vc, vis, nvis; int32_t ldvis; q4p pos; int32_t t_out, nh, nkv, hd, maxk, nbmax; float scale; q4p sc, part, core; int32_t ldcore; };
-struct RoutePH4 { q4p lgt, X; int32_t ldx, H, E, KK; q4p sel, wt, ord, cnt, sgw, sgv; QRedH g, u; q4p sa; int32_t SI; };
+struct RoutePH4 { q4p lgt, X; int32_t ldx, H, E, KK; q4p sel, wt, ord, cnt, sgw, sgv; QRedH g, u; q4p sa; int32_t SI; float rp; int32_t kmin; };
 struct EactPH { Q4MkH p; q4p act; int32_t I; };
 struct Q4GrpPH { q4p sel, kind, tmpl, grp; int32_t np, E, GS, pad; };               // must match struct Q4GrpP of the kernel source
 struct Q4MkGH { Q4MkH p; q4p grp; };                                              // must match struct MkG
@@ -2315,6 +2320,7 @@ struct Q4Gpu {
     CUfunction f_widec[3][3] = { { nullptr } }; int widec_occ[3][3] = { { 0 } }; // the same on the Tensor Cores: [format][16, 32, 64] (not bit-identical)
     bool read_tc = false;                              // block reading: dense products on the Tensor Cores (FORMIC_Q4_READ_TC)
     bool read_atc = true;                              // ... and the QSA attention of a stage in one Tensor-Core launch (q4_atc; FORMIC_Q4_READ_ATC=0: the four kernels)
+    float route_p = 0.f; int route_kmin = 0;           // dynamic routing (FORMIC_Q4_ROUTE_P, FORMIC_Q4_ROUTE_KMIN; research): see q4_route
     CUfunction f_fvm = nullptr, f_hci = nullptr, f_amax[4] = { nullptr, nullptr, nullptr, nullptr }, f_topk[2] = { nullptr, nullptr }, f_qsc = nullptr, f_asc = nullptr, f_asm = nullptr, f_aval = nullptr, f_aout = nullptr, f_atc = nullptr; std::unordered_map<const FE8*, int> xv_off; int n_t4 = 0, n_fxv = 0; double fxv_exp_bytes = 0;
     // tier 3: experts loaded on demand. FV2 blobs uploaded from the page cache into an LRU cache of VRAM slots when the
     // routing of a layer asks for them (the pass then stops at each routing: one synchronisation per layer)
@@ -2488,6 +2494,7 @@ static void q4_read_switches(Q4Model& m) {
     // Reading on the Tensor Cores: the default where they exist (sm_80 and later). Not bit-identical to the reference (see
     // Q4_WIDEC); FORMIC_Q4_READ_TC=0 (--read-exact) reads by the same blocks with the exact products. The decoding never uses it.
     K.read_tc = G.cc_major >= 8 && q4_env_int("FORMIC_Q4_READ_TC", 1) != 0; K.read_atc = q4_env_int("FORMIC_Q4_READ_ATC", 1) != 0;
+    { const char* rp = getenv("FORMIC_Q4_ROUTE_P"); K.route_p = rp ? (float)atof(rp) : 0.f; K.route_kmin = q4_env_int("FORMIC_Q4_ROUTE_KMIN", 8); }
     K.gdn_split = q4_env_int("FORMIC_Q4_GDN_SPLIT", 1) != 0;
     K.gdn_heads = std::max(0, q4_env_int("FORMIC_Q4_GDN_HEADS", 0)); K.gdn_rows = std::max(0, q4_env_int("FORMIC_Q4_GDN_ROWS", 0));
     // S5: the exact block reading by the kernels that share the inputs (q4_wx*, FORMIC_Q4_READ_WX=0: the per-lane kernels of 8
@@ -3302,7 +3309,7 @@ static bool q4_moe_a(Q4Model& m, Q4GState& g, const Q4Layer& Ly, const Q4GLayer&
     if (!q4_lin(m, "lin_shared_gu", js, 2, T, rs)) return false;
     // the router logits by the dense kernel, one warp per (expert, token) over the whole card; q4_route selects
     if (!q4_dense_g(m, "q4_dense_route", D.router, c.n_exp, H, MIXED, H, T, g.RLG, c.n_exp)) return false;
-    RoutePH4 r{ g.RLG, MIXED, H, H, c.n_exp, KK, g.SEL, g.WT, g.ORD, D.cnt, D.shared_gate, g.SGV, rs[0], rs[1], g.SA, SI };
+    RoutePH4 r{ g.RLG, MIXED, H, H, c.n_exp, KK, g.SEL, g.WT, g.ORD, D.cnt, D.shared_gate, g.SGV, rs[0], rs[1], g.SA, SI, K.route_p, K.route_kmin };
     if (!q4_launch(m, "q4_route", K.f_route, T, 1, 512, &r)) return false;
     if (D.n_od && !G.check(G.api.cuMemcpyDtoHAsync(K.od_sel, g.SEL, (size_t)T * KK * 4, G.s_comp), "routing download")) { set_err(G.err); return false; }
     return true;
@@ -3960,7 +3967,7 @@ static bool q4_gblock_layer(Q4Model& m, Q4State& S, int sg, int ch0, int B, int 
     if (!q4_dense_g(m, "q4_dense_route", D.router, E, H, MIX0, H, N, g.wRLG, E)) return done(false);
     for (int r0 = 0; r0 < N; r0 += GW) {
         chunk(r0 / TG, cld);
-        RoutePH4 r{ g.RLG, g.MIXED, H, H, E, KK, g.SEL, g.WT, g.ORD, D.cnt, D.shared_gate, g.SGV, q4_wred(ws[0], r0), q4_wred(ws[1], r0), g.SA, SI };
+        RoutePH4 r{ g.RLG, g.MIXED, H, H, E, KK, g.SEL, g.WT, g.ORD, D.cnt, D.shared_gate, g.SGV, q4_wred(ws[0], r0), q4_wred(ws[1], r0), g.SA, SI, K.route_p, K.route_kmin };
         if (!q4_launch(m, "q4_route", K.f_route, GW, 1, 512, &r)) return done(false);
     }
     return done(true);
