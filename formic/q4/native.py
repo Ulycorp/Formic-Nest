@@ -228,11 +228,13 @@ class Q4Model(qn.Model):
         None = every expert in F1X4). The cache must be open
         (open_cache). Returns the device name; self.placement holds the report."""
         if plan is None:
+            os.environ.setdefault("FORMIC_CUBLAS", qn.cublas_path())          # the native core loads cuBLAS from there (prompt reading)
             if lib().fm_q4_gpu_setup(self.h, qn.nvrtc_path().encode("utf-8"), int(device), float(budget_bytes)) != 0:
                 raise RuntimeError("Qwen4 GPU graph: " + qn._err())
             self.placement = None
         else:
             t = np.ascontiguousarray(plan, np.uint8); rep = (ctypes.c_double * 9)()
+            os.environ.setdefault("FORMIC_CUBLAS", qn.cublas_path())
             if lib().fm_q4_gpu_setup2(self.h, qn.nvrtc_path().encode("utf-8"), int(device), float(budget_bytes), _p(t), int(t.size), rep) != 0:
                 raise RuntimeError("Qwen4 GPU graph: " + qn._err())
             self.placement = dict(experts=[int(rep[0]), int(rep[1]), int(rep[2])], bytes_fixed=rep[3], bytes_fv2_vram=rep[4], bytes_fv2_host=rep[5], vram_free=rep[6],

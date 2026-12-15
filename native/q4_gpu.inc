@@ -1068,6 +1068,89 @@ extern "C" __global__ void __launch_bounds__(128) q4_atc(AttnP p) {
     }
 }
 #endif
+// ---- Block reading with cuBLAS (FORMIC_Q4_READ_BLAS): a matrix resident at fixed width (F1X4, FX8, FX6) written out ONCE per
+// block as bf16 [m][n] (row major), then the products of every stage of the block are cuBLAS GEMMs on the Tensor Cores.
+// The values are the bf16 weights the other kernels decode (U = 2 v + c, weight = bf16(f32(U) * half_step)); one warp per
+// (tile of 32 rows, segment of columns), lane = row, 8 columns per step. X of a product: fp32 rows -> bf16 (q4_tobf).
+#if __CUDA_ARCH__ > 0
+extern "C" __global__ void __launch_bounds__(256) q4_unpack(const FXJob J, u16* W) {
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nb = J.n / 8, nseg = J.nseg, sbk = J.sbk, fmt = J.pad0;
+    const int u = blockIdx.x * 8 + warp, tiles = (J.m + 31) / 32;
+    if (u >= tiles * nseg) return;
+    const int tile = u / nseg, seg = u - tile * nseg, row = 32 * tile + lane; const bool active = row < J.m;
+    const float hs = active ? J.hs[row] : 0.f;
+    int ei = active ? (int)J.excb[(size_t)row * nseg + seg] : 0, rec = 0;
+    const int j0 = seg * sbk, j1 = min(nb, j0 + sbk), wpp = fmt == 0 ? 9 : fmt == 1 ? 18 : 13;
+    const u32* base = J.data + (size_t)tile * J.npairs * wpp * 32 + lane;
+    u16* wr = W + (size_t)row * J.n;
+    u32 m0 = 0u, m1 = 0u; int cur = -1; bool esc = false;
+    for (int j = j0; j < j1; j++) {
+        const int p = j >> 3, w = j & 7, h = w >> 2, q = w & 3;
+        float uf[8]; int c;
+        if (fmt == 0) {                                     // F1X4: 4-bit codes, 9 words per pair
+            if (p != cur) { m0 = __ldg(base + ((size_t)p * 9 + 8) * 32); cur = p; }
+            if (j == j0 || (j & 3) == 0) { esc = (m0 >> (24 + h)) & 1u; if (esc) { rec = ei; ei++; } }
+            c = (int)((m0 >> (16 + w)) & 1u);
+            if (!esc) {
+                const u32 code = __ldg(base + ((size_t)p * 9 + w) * 32); const int vmin = (int)(signed char)((m0 >> (8 * h)) & 255u);
+#pragma unroll
+                for (int i = 0; i < 8; i++) uf[i] = __fmul_rn(__int2float_rn(2 * (vmin + (int)((code >> (4 * i)) & 15u)) + c), hs);
+            } else {
+                const signed char* e = (const signed char*)(J.exc + (size_t)rec * 8) + q * 8;
+#pragma unroll
+                for (int i = 0; i < 8; i++) uf[i] = __fmul_rn(__int2float_rn(2 * (int)e[i] + c), hs);
+            }
+        } else if (fmt == 1) {                              // FX8: 8-bit codes, 18 words per pair
+            if (p != cur) { m0 = __ldg(base + ((size_t)p * 18 + 16) * 32); m1 = __ldg(base + ((size_t)p * 18 + 17) * 32); cur = p; }
+            if (j == j0 || (j & 3) == 0) { esc = (m1 >> (8 + h)) & 1u; if (esc) { rec = ei; ei++; } }
+            c = (int)((m1 >> w) & 1u);
+            if (!esc) {
+                const u32 c0 = __ldg(base + ((size_t)p * 18 + 2 * w) * 32), c1 = __ldg(base + ((size_t)p * 18 + 2 * w + 1) * 32);
+                const int vmin = (int)(short)((m0 >> (16 * h)) & 0xffffu);
+#pragma unroll
+                for (int i = 0; i < 4; i++) {
+                    uf[i] = __fmul_rn(__int2float_rn(2 * (vmin + (int)((c0 >> (8 * i)) & 255u)) + c), hs);
+                    uf[4 + i] = __fmul_rn(__int2float_rn(2 * (vmin + (int)((c1 >> (8 * i)) & 255u)) + c), hs);
+                }
+            } else {
+                const short* e = (const short*)(J.exc + (size_t)rec * 16) + q * 8;
+#pragma unroll
+                for (int i = 0; i < 8; i++) uf[i] = __fmul_rn(__int2float_rn(2 * (int)e[i] + c), hs);
+            }
+        } else {                                            // FX6: 6-bit codes, 13 words per pair
+            if (p != cur) { m0 = __ldg(base + ((size_t)p * 13 + 12) * 32); cur = p; }
+            if (j == j0 || (j & 3) == 0) { esc = (m0 >> (8 + h)) & 1u; if (esc) { rec = ei; ei++; } }
+            c = (int)((m0 >> w) & 1u);
+            if (!esc) {
+                const int wi = 6 * h + q + (q >> 1);
+                const u32 lo = __ldg(base + ((size_t)p * 13 + wi) * 32), hi = __ldg(base + ((size_t)p * 13 + wi + 1) * 32);
+                const int vmin = h ? ((int)m0 >> 21) : ((int)(m0 << 11) >> 21);
+                const u64 x = (q & 1) ? ((u64)(lo >> 16) | ((u64)hi << 16)) : ((u64)lo | ((u64)(hi & 0xffffu) << 32));
+#pragma unroll
+                for (int i = 0; i < 8; i++) uf[i] = __fmul_rn(__int2float_rn(2 * (vmin + (int)((u32)(x >> (6 * i)) & 63u)) + c), hs);
+            } else {
+                const short* e = (const short*)(J.exc + (size_t)rec * 16) + q * 8;
+#pragma unroll
+                for (int i = 0; i < 8; i++) uf[i] = __fmul_rn(__int2float_rn(2 * (int)e[i] + c), hs);
+            }
+        }
+        if (active) {
+            u32 o[4];
+#pragma unroll
+            for (int i = 0; i < 4; i++) o[i] = (__float_as_uint(bf16r(uf[2 * i])) >> 16) | (__float_as_uint(bf16r(uf[2 * i + 1])) & 0xffff0000u);
+            *(uint4*)(wr + 8 * j) = make_uint4(o[0], o[1], o[2], o[3]);
+        }
+    }
+}
+// fp32 rows (stride ldx) -> bf16 rows (stride n), the inputs of a cuBLAS product
+extern "C" __global__ void __launch_bounds__(256) q4_tobf(const float* X, int ldx, u16* Xb, int n, int rows) {
+    const size_t tot = (size_t)rows * n;
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < tot; i += (size_t)gridDim.x * blockDim.x) {
+        const size_t r = i / n, k = i - r * n;
+        Xb[i] = (u16)(__float_as_uint(bf16r(X[r * ldx + k])) >> 16);
+    }
+}
+#endif
 // ---- MoE routing of each token (grid T): router logits (read: q4_dense computed them), softmax in fp32 (denominator: 32 interleaved
 // partials), top-k by decreasing probability (rank of each expert in the strict order = its turn; ties: lowest expert),
 // weights renormalised over the selection and rounded; ord[r] = slot of the r-th smallest selected expert; selection
@@ -2326,7 +2409,8 @@ struct Q4Gpu {
     bool read_tc = false;                              // block reading: dense products on the Tensor Cores (FORMIC_Q4_READ_TC)
     bool read_atc = true;                              // ... and the QSA attention of a stage in one Tensor-Core launch (q4_atc; FORMIC_Q4_READ_ATC=0: the four kernels)
     float route_p = 0.f; int route_kmin = 0;           // dynamic routing (FORMIC_Q4_ROUTE_P, FORMIC_Q4_ROUTE_KMIN; research): see q4_route
-    CUfunction f_fvm = nullptr, f_hci = nullptr, f_amax[4] = { nullptr, nullptr, nullptr, nullptr }, f_topk[2] = { nullptr, nullptr }, f_qsc = nullptr, f_asc = nullptr, f_asm = nullptr, f_aval = nullptr, f_aout = nullptr, f_atc = nullptr; std::unordered_map<const FE8*, int> xv_off; int n_t4 = 0, n_fxv = 0; double fxv_exp_bytes = 0;
+    bool read_blas = false; size_t blas_mb = 160;      // block reading: dense products by cuBLAS (FORMIC_Q4_READ_BLAS=0: the engine's kernels)
+    CUfunction f_fvm = nullptr, f_hci = nullptr, f_amax[4] = { nullptr, nullptr, nullptr, nullptr }, f_topk[2] = { nullptr, nullptr }, f_qsc = nullptr, f_asc = nullptr, f_asm = nullptr, f_aval = nullptr, f_aout = nullptr, f_atc = nullptr, f_unpack = nullptr, f_tobf = nullptr; std::unordered_map<const FE8*, int> xv_off; int n_t4 = 0, n_fxv = 0; double fxv_exp_bytes = 0;
     // tier 3: experts loaded on demand. FV2 blobs uploaded from the page cache into an LRU cache of VRAM slots when the
     // routing of a layer asks for them (the pass then stops at each routing: one synchronisation per layer)
     struct OdSlot { int row = -1, e = -1; uint64_t tick = 0; };
@@ -2369,6 +2453,10 @@ struct Q4Gpu {
 };
 struct Q4GState {
     CUstream stream = nullptr;                          // its own stream when a thread is bound to it (fm_q4_state_thread)
+    // block reading with cuBLAS: handle, workspace, the bf16 weights of the matrices written out for the current block
+    // (wdec, a bump area emptied when full: one layer's dense matrices fit), the bf16 inputs of a product (xb)
+    void* blas = nullptr; CUdeviceptr blas_ws = 0, wdec = 0, xb = 0; size_t wdec_cap = 0, wdec_used = 0, xb_cap = 0;
+    std::vector<std::pair<const void*, size_t>> wdec_map;
     GpuBackend* G = nullptr; int max_ctx = 0, maxk = 0, nbmax = 0;
     int cg_cap = 0;                                    // complete groups the indexer score grid of the pass being enqueued covers (a power of two)
     std::vector<CUdeviceptr> sn_conv, sn_ssm; CUdeviceptr sn_pconv = 0;       // snapshot of the recurrent states (fm_q4_state_snapshot)
@@ -2405,8 +2493,34 @@ struct Q4GState {
 static inline bool q4_gpu_on(Q4Model& m) { return m.use_gpu && m.qg && m.qg->ready; }
 static inline bool q4_gstate_pending(Q4State& S) { return S.g && S.g->pend != 0; }
 
+// cuBLAS (block reading, FORMIC_Q4_READ_BLAS): loaded at run time like NVRTC -- $FORMIC_CUBLAS (the Python layer points it
+// at the nvidia-cublas-cu12 wheel), else the system library. Absent: the products stay on the engine's own kernels.
+struct Q4Blas {
+    void* h = nullptr; bool tried = false, ok = false;
+    int (*create)(void**) = nullptr; int (*destroy)(void*) = nullptr; int (*set_stream)(void*, CUstream) = nullptr;
+    int (*set_ws)(void*, void*, size_t) = nullptr;
+    int (*gemm)(void*, int, int, int, int, int, const void*, const void*, int, int, const void*, int, int, const void*, void*, int, int, int, int) = nullptr;
+};
+static Q4Blas g_q4blas;
+static bool q4_blas_load() {
+    Q4Blas& B = g_q4blas; if (B.tried) return B.ok; B.tried = true;
+    const char* p = getenv("FORMIC_CUBLAS");
+#ifdef _WIN32
+    const char* def = "cublas64_12.dll";
+#else
+    const char* def = "libcublas.so.12";
+#endif
+    B.h = dl_open(p && *p ? p : def); if (!B.h && p && *p) B.h = dl_open(def);
+    if (!B.h) return false;
+    *(void**)&B.create = dl_sym(B.h, "cublasCreate_v2"); *(void**)&B.destroy = dl_sym(B.h, "cublasDestroy_v2");
+    *(void**)&B.set_stream = dl_sym(B.h, "cublasSetStream_v2"); *(void**)&B.set_ws = dl_sym(B.h, "cublasSetWorkspace_v2");
+    *(void**)&B.gemm = dl_sym(B.h, "cublasGemmEx");
+    B.ok = B.create && B.destroy && B.set_stream && B.set_ws && B.gemm;
+    return B.ok;
+}
 static void q4_gstate_free(Q4State& S) {
     Q4GState* g = S.g; if (!g) return;
+    if (g->blas && g_q4blas.ok) { g_q4blas.destroy(g->blas); g->blas = nullptr; }
     if (g->G) {
         for (auto& kv : g->graphs) if (kv.second.ex) g->G->api.cuGraphExecDestroy(kv.second.ex);
         for (auto p : g->allocs) g->G->api.cuMemFree(p);
@@ -2543,6 +2657,9 @@ static bool q4_gpu_compile(Q4Model& m) {
     if (a.cuModuleGetFunction(&K.f_xcm, K.mod, "q4_xcm") != 0 || a.cuModuleGetFunction(&K.f_xcc, K.mod, "q4_xcc") != 0) K.f_xcm = K.f_xcc = nullptr;
     // the Tensor-Core attention of the block reading (sm_80 and later, CUDA only): without it the four attention kernels
     if (a.cuModuleGetFunction(&K.f_atc, K.mod, "q4_atc") != 0) K.f_atc = nullptr;
+    if (a.cuModuleGetFunction(&K.f_unpack, K.mod, "q4_unpack") != 0 || a.cuModuleGetFunction(&K.f_tobf, K.mod, "q4_tobf") != 0) K.f_unpack = K.f_tobf = nullptr;
+    K.read_blas = K.read_tc && K.f_unpack && K.f_tobf && q4_env_int("FORMIC_Q4_READ_BLAS", 1) != 0 && q4_blas_load();
+    K.blas_mb = (size_t)std::max(32, q4_env_int("FORMIC_Q4_BLAS_MB", 160));
     // the split Gated DeltaNet of the block reading (CUDA, state column in registers): without it q4_gdn reads the blocks
     if (a.cuModuleGetFunction(&K.f_gdp, K.mod, "q4_gdp") != 0 || a.cuModuleGetFunction(&K.f_gdr, K.mod, "q4_gdr") != 0 || a.cuModuleGetFunction(&K.f_gdo, K.mod, "q4_gdo") != 0) K.f_gdp = K.f_gdr = K.f_gdo = nullptr;
     for (int t = 1; t <= 8; t++) {
@@ -3746,8 +3863,49 @@ static QRedH q4_wred(const Q4WRed& w, int r0) {                    // the rows [
     return QRedH{ w.nseg > 1 ? w.P + (CUdeviceptr)(((size_t)j * w.nseg * w.W + t0) * w.m * 4) : 0ull, w.Y + (CUdeviceptr)((size_t)r0 * w.m * 4), w.nseg, w.m, w.m, w.W };
 }
 // nj products of N rows (N a multiple of W) by launches of W rows; job k reads rows of X (stride ldx) and writes Y / P
+static thread_local Q4GState* q4_tl_blk = nullptr;    // the state whose block is being enqueued (q4_gblock): its cuBLAS buffers
+// bf16 weights of a matrix for this block (written out at its first product of the block; nullptr when it cannot be)
+static CUdeviceptr q4_blas_w(Q4Model& m, Q4GState& g, const FE8& M) {
+    for (auto& e : g.wdec_map) if (e.first == (const void*)&M) return g.wdec + e.second;
+    GpuBackend& G = *m.gpu; Q4Gpu& K = *m.qg;
+    const auto it = K.fmt.find(&M); if (it == K.fmt.end() || it->second > 2 || !M.fvg) return 0;
+    const size_t bytes = ((size_t)M.m * M.n * 2 + 255) & ~(size_t)255;
+    if (bytes > g.wdec_cap || M.n % 8) return 0;
+    if (g.wdec_used + bytes > g.wdec_cap) { g.wdec_used = 0; g.wdec_map.clear(); }       // a new layer: the area starts over
+    FXJobHost h = q4_fxjob(K, M, 0, 0, 0, 0); CUdeviceptr W = g.wdec + g.wdec_used;
+    const unsigned units = (unsigned)(((M.m + 31) / 32) * (size_t)h.nseg);
+    { Q4PScope ps(G, K, "blas_unpack"); void* args[] = { &h, &W };
+      if (!G.check(G.launch(K.f_unpack, (units + 7) / 8, 1, 1, 256, 1, 1, 0, FM_SCOMP(G), args), "q4_unpack")) { set_err(G.err); return 0; } G.n_launch++; }
+    g.wdec_map.push_back({ (const void*)&M, g.wdec_used }); g.wdec_used += bytes;
+    return W;
+}
+// the products of N rows by cuBLAS: X (fp32, stride ldx) -> bf16, Y [N][m] = X W^T in fp32 (one segment: the consumers read Y)
+static bool q4_lin_blas(Q4Model& m, Q4GState& g, const char* lab, const QJ* jobs, int nj, int N, int W, Q4WRed* out) {
+    GpuBackend& G = *m.gpu; Q4Gpu& K = *m.qg; CUdeviceptr Wd[6];
+    for (int k = 0; k < nj; k++) {
+        if ((size_t)N * jobs[k].M->n > g.xb_cap) return false;
+        Wd[k] = q4_blas_w(m, g, *jobs[k].M); if (!Wd[k]) return false;
+    }
+    for (int k = 0; k < nj; k++) {
+        const FE8& M = *jobs[k].M; int n_ = (int)M.n, m_ = (int)M.m, rows = N, ldx = jobs[k].ldx;
+        CUdeviceptr X = jobs[k].X, Xb = g.xb;
+        if (k == 0 || X != jobs[k - 1].X || ldx != jobs[k - 1].ldx || n_ != (int)jobs[k - 1].M->n)   // q, k, v read the same rows: converted once
+        { Q4PScope ps(G, K, "blas_tobf"); void* args[] = { &X, &ldx, &Xb, &n_, &rows };
+          const unsigned gx = (unsigned)std::min<size_t>(4096, ((size_t)N * n_ + 255) / 256);
+          if (!G.check(G.launch(K.f_tobf, gx, 1, 1, 256, 1, 1, 0, FM_SCOMP(G), args), "q4_tobf")) { set_err(G.err); return false; } G.n_launch++; }
+        const float al = 1.f, be = 0.f; int st;
+        { Q4PScope ps(G, K, lab);
+          g_q4blas.set_stream(g.blas, FM_SCOMP(G));
+          st = g_q4blas.gemm(g.blas, 1 /* W^T */, 0, m_, N, n_, &al, (const void*)Wd[k], 14 /* bf16 */, n_, (const void*)g.xb, 14, n_, &be, (void*)jobs[k].Y, 0 /* fp32 */, m_,
+                             68 /* compute fp32 */, -1 /* default algorithm */); }
+        if (st != 0) { set_err("cuBLAS GEMM failed (status " + std::to_string(st) + ")"); return false; }
+        out[k] = Q4WRed{ 0, jobs[k].Y, 1, m_, W };
+    }
+    return true;
+}
 static bool q4_lin_wide(Q4Model& m, const char* lab, const QJ* jobs, int nj, int N, int W, Q4WRed* out) {
     Q4Gpu& K = *m.qg; int nseg[6];
+    if (K.read_blas && q4_tl_blk && q4_tl_blk->blas && N >= 16 && q4_lin_blas(m, *q4_tl_blk, lab, jobs, nj, N, W, out)) return true;
     for (int k = 0; k < nj; k++) {
         const FXJobHost h = q4_fxjob(K, *jobs[k].M, 0, jobs[k].ldx, 0, (int)jobs[k].M->m);
         nseg[k] = h.nseg; out[k] = Q4WRed{ jobs[k].P, jobs[k].Y, h.nseg, h.m, W };
@@ -3841,6 +3999,18 @@ static bool q4_gblk_alloc(Q4Model& m, Q4State& S, int chunks) {
         bool okw = true;
         for (auto& e : w) if (okw && !q4_galloc(G, g.allocs, *e.p, std::max<size_t>(e.n, 16) * 4, &g.dev_bytes)) okw = false;
         g.wide_ok = okw; if (!okw) set_err("");
+        // cuBLAS products (states reading by blocks of 256 rows or more): handle, 32 MB of workspace, the bf16 weight area, the
+        // bf16 inputs of the largest product (8 192 columns for the stage rows, the whole block for the shared expert)
+        if (okw && K.read_blas && !g.blas && q4_read_block_of(m, S) >= 256) {
+            const size_t xbe = std::max<size_t>(Q4_SUB, rall) * 8192;
+            void* h = nullptr;
+            if (g_q4blas.create(&h) == 0) {
+                if (q4_galloc(G, g.allocs, g.blas_ws, (size_t)32 << 20, &g.dev_bytes) && q4_galloc(G, g.allocs, g.wdec, K.blas_mb << 20, &g.dev_bytes)
+                    && q4_galloc(G, g.allocs, g.xb, xbe * 2, &g.dev_bytes) && g_q4blas.set_ws(h, (void*)g.blas_ws, (size_t)32 << 20) == 0) {
+                    g.blas = h; g.wdec_cap = K.blas_mb << 20; g.xb_cap = xbe;
+                } else { g_q4blas.destroy(h); set_err(""); }
+            }
+        }
     }
     const size_t npb = (size_t)np * chunks, I = (size_t)c.inter;
     if (!q4_galloc(G, g.allocs, g.bYE1, npb * 2 * I * 4, &g.dev_bytes) || !q4_galloc(G, g.allocs, g.bPE1, npb * K.seg13 * 2 * I * 4, &g.dev_bytes)
@@ -4027,6 +4197,8 @@ static int q4_gblock(Q4Model& m, Q4State& S, const int32_t* tok, int N) {
     const uint64_t key = (3ull << 40) | (uint64_t)N | ((uint64_t)(beyond ? 1 : 0) << 17) | ((uint64_t)(grouped ? 1 : 0) << 18) | ((uint64_t)W << 20) | ((uint64_t)(m.qg->read_tc ? 1 : 0) << 28) | ((uint64_t)cgb << 44);
     const double tp1 = now_s(); tm[0] += tp1 - tp0;
     const Q4BlkPtr own = q4_blk_get(g); std::vector<Q4Inj> prev(B);
+    g.wdec_used = 0; g.wdec_map.clear(); q4_tl_blk = &g;           // cuBLAS products: every matrix written out again for this block
+    struct BlkReset { ~BlkReset() { q4_tl_blk = nullptr; } } blk_reset;
     const bool ok = q4_graph_run(m, g, key, [&] {
         if (!G.check(a.cuMemcpyHtoDAsync(g.bX, g.bx_h, g.bs[0] * B, FM_SCOMP(G)), "streams upload")
             || !G.check(a.cuMemcpyHtoDAsync(g.bAUX, g.baux_h, g.bs[1] * B, FM_SCOMP(G)), "pass inputs upload")) { set_err(G.err); return false; }

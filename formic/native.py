@@ -211,6 +211,22 @@ def metal_settle():
     f.restype = ctypes.c_int; f()
 
 
+def cublas_path():
+    """cuBLAS shared library (prompt reading by blocks): $FORMIC_CUBLAS, else the nvidia-cublas-cu12 wheel of this environment,
+    else the system name. Without it the engine reads prompts with its own kernels (slower)."""
+    if os.environ.get("FORMIC_CUBLAS"):
+        return os.environ["FORMIC_CUBLAS"]
+    import glob, site
+    roots = list(site.getsitepackages()) + [os.path.join(sys.prefix, "Lib", "site-packages")]
+    pats = (["nvidia/cublas/bin/cublas64_*.dll"] if sys.platform == "win32" else ["nvidia/cublas/lib/libcublas.so.*"])
+    for r in roots:
+        for p in pats:
+            hits = sorted(h for h in glob.glob(os.path.join(r, p)) if "Lt" not in os.path.basename(h))
+            if hits:
+                return hits[0]
+    return "cublas64_12.dll" if sys.platform == "win32" else "libcublas.so.12"
+
+
 def nvrtc_path():
     """NVRTC shared library: $FORMIC_NVRTC, else the nvidia-cuda-nvrtc-cu12 wheel of this environment, else the system name."""
     if os.environ.get("FORMIC_NVRTC"):
