@@ -2555,6 +2555,7 @@ struct Q4GLayer {
     CUdeviceptr k13 = 0, k2 = 0, kind = 0;          // mixed placement: FKV templates of the FV2 experts, kind [n_exp] (0 fixed width, 1 FV2)
     int n_fx = 0, n_fk = 0, n_fv = 0, n_od = 0, seg13 = 1, seg2 = 1;
     int n_fxo = 0;                                  // fixed-width experts not in F1X4 (FX6 / FX8: q4_fwm, not grouped)
+    CUdeviceptr xc_ids = 0;                         // the tier-5 experts of the layer (q4_xc_prefetch: all of them, before the layer)
     int n_xc = 0, row = -1;                         // tier-5 experts of the layer (cached in VRAM: q4_xcm before the experts run); row of the layer
 };
 struct Q4Df;                                           // the DFlash2 drafter (q4_dflash.inc)
@@ -2602,6 +2603,7 @@ struct Q4Gpu {
     // tier 5: F1XV experts in page-locked host memory, cached in a pool of VRAM slots managed by the card (q4_xcm / q4_xcc)
     CUfunction f_xcm = nullptr, f_xcc = nullptr; bool xc = false; int n_t5 = 0, xc_n = 0; size_t xc_sb = 0; double xc_bytes_req = 0, xc_host_bytes = 0;
     CUdeviceptr xc_arena = 0, xc_cmap = 0, xc_owner = 0, xc_stamp = 0, xc_ref = 0, xc_ctl = 0, xc_cnt = 0, xc_src = 0, xc_len = 0, xc_rel13 = 0, xc_rel2 = 0, xc_cq = 0;
+    CUdeviceptr xc_ctl2 = 0, xc_cq2 = 0; CUevent xc_ev[2] = { nullptr, nullptr }; bool xc_pf = false;   // prefetch of a layer's experts (q4_xc_prefetch)
     std::vector<FXJobHost> xc_r13, xc_r2; std::vector<uint64_t> xc_hsrc; std::vector<uint32_t> xc_hlen;   // [rows x n_exp]: blob templates (offsets), host address, bytes
     // arena of the fixed-width experts (chunks of 64 MiB): tens of thousands of device allocations are slow under WDDM / WSL
     // and each one is rounded up by the driver; the records listed here hold arena addresses (never freed one by one)
@@ -3349,6 +3351,7 @@ static bool q4_xc_setup(Q4Model& m, double budget) {
     if (!q4_galloc(G, K.allocs, K.xc_arena, (size_t)n * sb) || !up(K.xc_cmap, minus.data(), RE * 4) || !up(K.xc_owner, minus.data(), (size_t)n * 4)
         || !q4_galloc(G, K.allocs, K.xc_stamp, (size_t)n * 4) || !q4_galloc(G, K.allocs, K.xc_ref, ((size_t)n + 3) & ~(size_t)3)
         || !q4_galloc(G, K.allocs, K.xc_ctl, 16) || !q4_galloc(G, K.allocs, K.xc_cnt, 32) || !q4_galloc(G, K.allocs, K.xc_cq, (size_t)3 * 8 * c.n_exp)
+        || !q4_galloc(G, K.allocs, K.xc_ctl2, 16) || !q4_galloc(G, K.allocs, K.xc_cq2, (size_t)3 * 8 * c.n_exp)
         || !up(K.xc_src, K.xc_hsrc.data(), RE * 8) || !up(K.xc_len, K.xc_hlen.data(), RE * 4)
         || !up(K.xc_rel13, K.xc_r13.data(), RE * sizeof(FXJobHost)) || !up(K.xc_rel2, K.xc_r2.data(), RE * sizeof(FXJobHost))) { set_err(G.err.empty() ? g_err : G.err); return false; }
     if (!G.check(a.cuMemsetD32(K.xc_stamp, 0, (size_t)n), "zero") || !G.check(a.cuMemsetD32(K.xc_ref, 0, (((size_t)n + 3) & ~(size_t)3) / 4), "zero")
@@ -3365,6 +3368,35 @@ static bool q4_xc_run(Q4Model& m, const Q4GLayer& D, CUdeviceptr sel, int np) {
             D.t13, D.t2, K.xc_arena, (q4p)K.xc_sb, K.xc_cq };
     XccPH q{ K.xc_ctl, K.xc_cq };
     return q4_launch(m, "q4_xcm", K.f_xcm, 1, 1, 256, &p) && q4_launch(m, "q4_xcc", K.f_xcc, (unsigned)std::max(1, G.sms * 4), 1, 256, &q);
+}
+// The reading of a group layer by layer uses every expert of a layer: the tier-5 experts of the NEXT layer get their slots on
+// the compute stream (q4_xcm on all of them, ordered with the other assignments), then are copied on the copy stream while the
+// current layer computes (a snapshot of the copy queue, so that the assignments of the current layer's blocks can go on);
+// q4_xc_wait makes the compute stream wait for them before that layer. Only with a pool of 3 layers of them or more: the
+// slots of the current layer (just behind the hand) are never the ones taken. FORMIC_Q4_XC_PREFETCH=0: off.
+// returns 1 when the copies are under way, 0 when not done here (the layer copies its experts itself), -1 on an error
+static int q4_xc_prefetch(Q4Model& m, const Q4GLayer& D) {
+    GpuBackend& G = *m.gpu; CudaApi& a = G.api; Q4Gpu& K = *m.qg;
+    if (!K.xc || !D.n_xc || !D.xc_ids || !K.xc_ctl2 || !G.s_copy || q4_env_int("FORMIC_Q4_XC_PREFETCH", 1) == 0) return 0;
+    int mx = 0; for (const auto& L : K.L) mx = std::max(mx, L.n_xc);
+    if (K.xc_n < 3 * mx) return 0;
+    if (!K.xc_ev[0] && (a.cuEventCreate(&K.xc_ev[0], 2 /* disable timing */) != 0 || a.cuEventCreate(&K.xc_ev[1], 2) != 0)) { K.xc_ev[0] = K.xc_ev[1] = nullptr; return 0; }
+    XcPH p{ D.xc_ids, D.n_xc, D.row, m.c.n_exp, K.xc_n, K.xc_cmap, K.xc_owner, K.xc_stamp, K.xc_ref, K.xc_ctl, K.xc_cnt, K.xc_src, K.xc_len, K.xc_rel13, K.xc_rel2,
+            D.t13, D.t2, K.xc_arena, (q4p)K.xc_sb, K.xc_cq };
+    XccPH q{ K.xc_ctl2, K.xc_cq2 };
+    if (!q4_launch(m, "q4_xcm", K.f_xcm, 1, 1, 256, &p)) return -1;
+    if (!G.check(a.cuMemcpyDtoDAsync(K.xc_ctl2, K.xc_ctl, 16, FM_SCOMP(G)), "prefetch queue") || !G.check(a.cuMemcpyDtoDAsync(K.xc_cq2, K.xc_cq, (size_t)3 * 8 * D.n_xc, FM_SCOMP(G)), "prefetch queue")
+        || !G.check(a.cuEventRecord(K.xc_ev[0], FM_SCOMP(G)), "event") || !G.check(a.cuStreamWaitEvent(G.s_copy, K.xc_ev[0], 0), "event")) { set_err(G.err); return -1; }
+    { void* args[] = { &q };
+      if (!G.check(G.launch(K.f_xcc, (unsigned)std::max(4, G.sms / 2), 1, 1, 256, 1, 1, 0, G.s_copy, args), "q4_xcc")) { set_err(G.err); return -1; } G.n_launch++; }
+    if (!G.check(a.cuEventRecord(K.xc_ev[1], G.s_copy), "event")) { set_err(G.err); return -1; }
+    K.xc_pf = true; return 1;
+}
+static bool q4_xc_wait(Q4Model& m) {
+    GpuBackend& G = *m.gpu; Q4Gpu& K = *m.qg;
+    if (!K.xc_pf) return true;
+    K.xc_pf = false;
+    return G.check(G.api.cuStreamWaitEvent(FM_SCOMP(G), K.xc_ev[1], 0), "event") || (set_err(G.err), false);
 }
 // tier 3: the experts the routing of layer `row` selected (ids in od_sel, np of them) are in VRAM before their kernels run.
 // A miss takes the least recently used slot not needed by this step; its two blobs are built from the FV2 view (page cache)
@@ -3447,6 +3479,8 @@ static bool q4_gpu_upload(Q4Model& m) {
         }
         K.seg13 = std::max(K.seg13, D.seg13); K.seg2 = std::max(K.seg2, D.seg2);
         auto upt = [&](CUdeviceptr& d, const void* src, size_t bytes) { return q4_galloc(G, K.allocs, d, bytes) && G.check(G.api.cuMemcpyHtoD(d, src, bytes), "templates"); };
+        if (D.n_xc) { std::vector<int32_t> ids; for (int e = 0; e < c.n_exp; e++) if (q4_tier(K, c, row, e) == 5) ids.push_back(e);
+                      if (!upt(D.xc_ids, ids.data(), ids.size() * 4)) { set_err(G.err); return false; } }
         if (!upt(D.t13, t13.data(), t13.size() * sizeof(FXJobHost)) || !upt(D.t2, t2.data(), t2.size() * sizeof(FXJobHost))
             || (D.n_fk && (!upt(D.k13, k13.data(), k13.size() * sizeof(FKVHost)) || !upt(D.k2, k2.data(), k2.size() * sizeof(FKVHost))))
             || ((D.n_fk || D.n_fv) && !upt(D.kind, kind.data(), kind.size() * 4))) { set_err(G.err); return false; }
@@ -4710,8 +4744,11 @@ static int q4_gsuper(Q4Model& m, Q4State& S, const int32_t* tok, const std::vect
     const Q4BlkPtr own = q4_blk_get(g); std::vector<Q4Inj> prev(Bmax);
     q4_tl_blk = &g;
     struct Reset { Q4GState& g; ~Reset() { q4_tl_blk = nullptr; g.wdec_frozen = false; g.wdec_used = 0; g.wdec_map.clear(); } } reset{ g };
+    const bool pf_ok = !g.stream && !K.prof;              // (a state on its own stream: other states share the copy stream)
     for (int li = 0; li < L; li++) {
         if (!q4_blas_layer_prep(m, g, li)) return -1;
+        if (!q4_xc_wait(m)) return -1;
+        bool pf_done = false;
         for (const Blk& b : bl) {
             const size_t xo = (size_t)b.r0 * HC * 4, ao = (size_t)(b.r0 / TG) * g.bs[1];
             if (!G.check(a.cuMemcpyDtoDAsync(g.bX, g.sX + (CUdeviceptr)xo, (size_t)b.N * HC * 4, FM_SCOMP(G)), "streams copy")
@@ -4729,8 +4766,11 @@ static int q4_gsuper(Q4Model& m, Q4State& S, const int32_t* tok, const std::vect
             q4_blk_set(g, own);
             if (!ok) return -1;
             if (!G.check(a.cuMemcpyDtoDAsync(g.sX + (CUdeviceptr)xo, g.bX, (size_t)b.N * HC * 4, FM_SCOMP(G)), "streams copy")) { set_err(G.err); return -1; }
+            // after the first block of this layer (its own assignments done): the next layer's experts start over the bus
+            if (!pf_done && pf_ok && li + 1 < L) { pf_done = true; if (q4_xc_prefetch(m, K.L[li + 1]) < 0) return -1; }
         }
     }
+    if (!q4_xc_wait(m)) return -1;
     // the MTP entries of the group, block by block (the MTP weights written once)
     const bool mtpb = nxt && q4_gmtp_ready(m, g) && S.mtp_n == S.pos && S.mtp_n + rows <= S.max_ctx;
     if (mtpb) {
