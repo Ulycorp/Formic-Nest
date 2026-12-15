@@ -3530,6 +3530,29 @@ static bool q4_gckpt(Q4Model& m, Q4State& S, bool save, unsigned char* buf, size
     if (!save) g.last_T = 0;                           // the rows of the last pass no longer belong to this position
     return true;
 }
+// parking (fm_q4_state_park / fm_q4_state_unpark): the per-position caches of entries [0, n) of every attention slot (QSA
+// layers, then the MTP block), device <-> host buffer, in the layout of q4_park_slot_bytes: keys, values, indexer keys (bf16
+// bits), group keys (floats, n / G + 1 of them). Load: the destination's device buffers are allocated first if it never ran.
+static bool q4_gpark(Q4Model& m, Q4State& S, bool save, unsigned char* buf, int n) {
+    GpuBackend& G = *m.gpu; CudaApi& a = G.api; const fm_q4_config& c = m.c;
+    if (!save && !q4_gstate_ready(m, S)) return false;
+    if (!S.g) { set_err("park: the state has no device copy"); return false; }
+    Q4GState& g = *S.g;
+    if (g.pend) { set_err("park: a verification pass is pending"); return false; }
+    if (n > g.max_ctx) { set_err("park: more entries than the state holds"); return false; }
+    if (!save) g.df_stale = 1;
+    const size_t KVD = (size_t)c.n_kv * c.head_dim, ihd = (size_t)c.idx_hd, ng = (size_t)n / c.idx_group + 1;
+    const size_t bkv = (size_t)n * KVD * 2, bik = (size_t)n * ihd * 2, bkg = ng * ihd * 4;
+    bool ok = G.check(a.cuStreamSynchronize(G.s_comp), "synchronize"); unsigned char* w = buf;
+    auto cp = [&](CUdeviceptr d, unsigned char* h, size_t bytes) { return save ? G.check(a.cuMemcpyDtoH(h, d, bytes), "park") : G.check(a.cuMemcpyHtoD(d, h, bytes), "park"); };
+    for (size_t k = 0; k < g.kc.size() && ok && n > 0; k++) {
+        ok = cp(g.kc[k], w, bkv) && cp(g.vc[k], w + bkv, bkv) && cp(g.ik[k], w + 2 * bkv, bik) && cp(g.kg[k], w + 2 * bkv + bik, bkg);
+        w += 2 * bkv + bik + bkg;
+    }
+    if (!ok) { set_err(G.err); return false; }
+    if (!save) g.last_T = 0;
+    return true;
+}
 // one pass on the device: stage the inputs, run, bring back what was asked. logits: rows [T - nlog, T) (may be null);
 // arg: their argmax (may be null). S.pos is not advanced.
 static int q4_gchunk(Q4Model& m, Q4State& S, const int32_t* tok, int T, const float* rows_in, bool spec, int nlog, float* logits, int32_t* arg,

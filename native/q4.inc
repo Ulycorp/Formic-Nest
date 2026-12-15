@@ -867,6 +867,83 @@ FM_API int fm_q4_state_load(void* p, void* s, const void* buf, int64_t n) {
 FM_API int fm_q4_state_pos(void* s) { return ((Q4State*)s)->pos; }
 FM_API int fm_q4_state_mtp_n(void* s) { return ((Q4State*)s)->mtp_n; }
 FM_API int fm_q4_state_set_mtp_n(void* s, int n) { Q4State& S = *(Q4State*)s; if (n < 0 || n > S.mtp_n) { set_err("bad MTP entry count"); return -1; } S.mtp_n = n; return 0; }
+// ---- parking (a server with more conversations than decoding states): the COMPLETE state at its current position in a host
+// buffer -- the checkpoint (recurrent states, position, MTP entries, n-gram context, rope delta), then the per-position caches
+// of entries [0, n) (n = max(position, MTP entries)) of every QSA layer and of the MTP block (keys, values, indexer keys as
+// bf16 bits, group keys), then the 3D rope positions. fm_q4_state_unpark puts it into any state of the same model whose
+// context holds n positions (its device buffers allocated if it never ran): that state then holds exactly what the parked one
+// held, so the conversation goes on as if it had never left its state (the next pass reads the same caches and recurrent
+// states) instead of being read again. About 27 KB per position for Qwen4-35B-A3B (11 attention slots) plus the 67 MB of the
+// checkpoint: 0.9 GB for 32 768 positions, copied in a fraction of a second.
+struct Q4Park { uint32_t magic, gpu; int32_t n, nq, nmp, pad; uint64_t ckpt, per_slot; };
+static const uint32_t Q4_PARK_MAGIC = 0x4b525051u;                 // "QPRK"
+static bool q4_gpark(Q4Model& m, Q4State& S, bool save, unsigned char* buf, int n);
+static inline bool q4_gpu_on(Q4Model& m);
+static inline bool q4_gstate_pending(Q4State& S);
+static int q4_park_n(const Q4State& S) { return std::min(S.max_ctx, std::max(S.pos, S.mtp_n)); }
+static size_t q4_park_slot_bytes(const Q4Model& m, int n) {          // one attention slot: kc, vc, ik (bf16 bits), kg (floats)
+    const fm_q4_config& c = m.c; const size_t KVD = (size_t)c.n_kv * c.head_dim;
+    return n <= 0 ? 0 : 2 * (size_t)n * KVD * 2 + (size_t)n * c.idx_hd * 2 + ((size_t)n / c.idx_group + 1) * c.idx_hd * 4;
+}
+FM_API int64_t fm_q4_state_park_bytes(void* p, void* s) {
+    Q4Model& m = Q4(p); Q4State& S = *(Q4State*)s; const int n = q4_park_n(S), nq = m.n_qsa + (m.mtp_on ? 1 : 0);
+    return (int64_t)(sizeof(Q4Park) + (size_t)fm_q4_state_ckpt_bytes(p, s) + (size_t)nq * q4_park_slot_bytes(m, n) + S.mp.size() * 4);
+}
+FM_API int64_t fm_q4_state_park(void* p, void* s, void* buf, int64_t cap) {
+    Q4Model& m = Q4(p); Q4State& S = *(Q4State*)s; const fm_q4_config& c = m.c; const bool gpu = m.gpu && S.g;
+    if (S.spec_n || (S.g && q4_gstate_pending(S))) { set_err("park: a verification pass is pending"); return -1; }
+    const int n = q4_park_n(S), nq = m.n_qsa + (m.mtp_on ? 1 : 0); const size_t ck = (size_t)fm_q4_state_ckpt_bytes(p, s), per = q4_park_slot_bytes(m, n);
+    const size_t need = sizeof(Q4Park) + ck + (size_t)nq * per + S.mp.size() * 4;
+    if (cap < (int64_t)need) { set_err("park: buffer too small"); return -1; }
+    if (!gpu && n > 0 && (int)S.at.size() != nq) { set_err("park: the state holds no caches"); return -1; }
+    Q4Park h{}; h.magic = Q4_PARK_MAGIC; h.gpu = gpu ? 1u : 0u; h.n = n; h.nq = nq; h.nmp = (int32_t)S.mp.size(); h.ckpt = ck; h.per_slot = per;
+    unsigned char* w = (unsigned char*)buf; memcpy(w, &h, sizeof h); w += sizeof h;
+    if (fm_q4_state_save(p, s, w, (int64_t)ck) != (int64_t)ck) return -1;
+    w += ck;
+    if (gpu) { if (!q4_gpark(m, S, true, w, n)) return -1; }
+    else if (n > 0) {
+        const size_t KVD = (size_t)c.n_kv * c.head_dim, ng = (size_t)n / c.idx_group + 1; unsigned char* o = w;
+        for (int k = 0; k < nq; k++) {
+            const Q4Attn& A = S.at[k];
+            memcpy(o, A.kc.data(), (size_t)n * KVD * 2); o += (size_t)n * KVD * 2; memcpy(o, A.vc.data(), (size_t)n * KVD * 2); o += (size_t)n * KVD * 2;
+            memcpy(o, A.ik.data(), (size_t)n * c.idx_hd * 2); o += (size_t)n * c.idx_hd * 2;
+            const size_t nk = std::min(ng * c.idx_hd, A.kg.size()); memcpy(o, A.kg.data(), nk * 4); if (nk < ng * c.idx_hd) memset(o + nk * 4, 0, (ng * c.idx_hd - nk) * 4); o += ng * c.idx_hd * 4;
+        }
+    }
+    w += (size_t)nq * per;
+    if (!S.mp.empty()) memcpy(w, S.mp.data(), S.mp.size() * 4);
+    return (int64_t)need;
+}
+FM_API int fm_q4_state_unpark(void* p, void* s, const void* buf, int64_t len) {
+    Q4Model& m = Q4(p); Q4State& S = *(Q4State*)s; const fm_q4_config& c = m.c;
+    Q4Park h; if (len < (int64_t)sizeof h) { set_err("park: truncated"); return -1; }
+    memcpy(&h, buf, sizeof h); const int nq = m.n_qsa + (m.mtp_on ? 1 : 0);
+    if (h.magic != Q4_PARK_MAGIC || h.nq != nq || h.n < 0 || h.nmp < 0 || h.per_slot != q4_park_slot_bytes(m, h.n)
+        || len < (int64_t)(sizeof h + h.ckpt + (size_t)nq * h.per_slot + (size_t)h.nmp * 4)) { set_err("park: not a parked state of this model"); return -1; }
+    if (h.n > S.max_ctx) { set_err("park: the parked conversation holds " + std::to_string(h.n) + " positions, the state " + std::to_string(S.max_ctx)); return -1; }
+    if (S.spec_n || (S.g && q4_gstate_pending(S))) { set_err("park: a verification pass is pending"); return -1; }
+    if (h.gpu && !q4_gpu_on(m)) { set_err("park: parked on the GPU graph, the model runs on the CPU"); return -1; }
+    if (!h.gpu && h.n > 0 && q4_gpu_on(m)) { set_err("park: parked on the CPU graph, the model runs on the GPU"); return -1; }
+    const unsigned char* r = (const unsigned char*)buf + sizeof h; const unsigned char* ck = r; r += h.ckpt;
+    if (h.gpu) { if (!q4_gpark(m, S, false, (unsigned char*)r, h.n)) return -1; }        // allocates the device state if it never ran
+    else {
+        q4_state_host(m, S);
+        if (h.n > 0) {
+            const size_t KVD = (size_t)c.n_kv * c.head_dim, ng = (size_t)h.n / c.idx_group + 1; const unsigned char* o = r;
+            for (int k = 0; k < nq; k++) {
+                Q4Attn& A = S.at[k];
+                memcpy(A.kc.data(), o, (size_t)h.n * KVD * 2); o += (size_t)h.n * KVD * 2; memcpy(A.vc.data(), o, (size_t)h.n * KVD * 2); o += (size_t)h.n * KVD * 2;
+                memcpy(A.ik.data(), o, (size_t)h.n * c.idx_hd * 2); o += (size_t)h.n * c.idx_hd * 2;
+                memcpy(A.kg.data(), o, std::min(ng * c.idx_hd, A.kg.size()) * 4); o += ng * c.idx_hd * 4;
+            }
+        }
+    }
+    r += (size_t)nq * h.per_slot;
+    const int pos = fm_q4_state_load(p, s, ck, (int64_t)h.ckpt);
+    if (pos < 0) return -1;
+    S.mp.assign((const int32_t*)r, (const int32_t*)r + h.nmp); S.sn_pos = -1;   // the built-in snapshot belonged to the conversation the state held
+    return pos;
+}
 
 // ------------------------------------------------------------------------------------------------ forward (CPU graph)
 // one decoder layer on X [T x hc * H] (in place). A: KV state of the layer if QSA. Text layers: e0 = rpos0 = S.pos.

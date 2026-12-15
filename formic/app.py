@@ -51,6 +51,14 @@ def _engine_args(p):
     p.add_argument("--vram-gb", type=float, default=0.0, help="VRAM the weights may use (default: what is free)")
     p.add_argument("--plan", default="auto", help=argparse.SUPPRESS)
     p.add_argument("--side-ctx", default="auto", help=argparse.SUPPRESS)
+    p.add_argument("--slots", type=int, default=None, metavar="N", help="Formic V2 Flash (serve): conversations kept on the GPU at once: "
+                   "the main one and N - 1 smaller ones (default: 2). Others wait in host memory, see --park-gb")
+    p.add_argument("--slot-ctx", type=int, default=None, metavar="TOKENS", help="Formic V2 Flash (serve): context of each extra conversation "
+                   "on the GPU (default: a fraction of the free VRAM, at most 32,768)")
+    p.add_argument("--park-gb", type=float, default=None, help="Formic V2 Flash (serve): host memory for the conversations waiting for "
+                   "a place on the GPU, kept whole so that they are not read again (default: a quarter of the free memory; 0: off)")
+    p.add_argument("--park-dir", default=None, metavar="DIR", help="Formic V2 Flash (serve): directory where waiting conversations go "
+                   "when --park-gb is full (default: none, they are forgotten and read again when they come back)")
     p.add_argument("--test-layers", type=int, default=None, help=argparse.SUPPRESS)          # tests only: truncated graph (V2 Flash)
     p.add_argument("-v", "--verbose", action="store_true", help="show the engine's own log (placement, kernels, context)")
 

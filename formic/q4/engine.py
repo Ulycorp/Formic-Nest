@@ -202,19 +202,20 @@ def feed_prompt(m, S, toks, next_tok, cancel=None, chunk=256, on_progress=None):
 class Q4Engine:
     def __init__(self, pkg, cache, gpu=False, plan="auto", threads=0, ctx=4096, mtp=True, layers=None, counts=None, vram_gb=0.0, od_gb=0.0,
                  fixed_share=0.0, costs=None, device=0, ple_warm=None, log=None, vision=True, image_max_pixels=None, profile="auto", side_ctx=0, min_ctx=0,
-                 drafter=None):
+                 drafter=None, side_n=1):
         """pkg: the package directory (coeur/, table_ple_4bits/, annexes/); cache: the directory written by
         `python -m formic.q4.cli prepare`. plan: placement of the experts on the GPU -- auto (from the free VRAM and RAM), fx,
         fv2, host, demand, auto-demand (formic.q4.placement). profile: "auto" applies the machine profile written by
         `python -m formic.q4.cli tune` when there is one (kernel switches, MTP depth, costs of the planner; formic.q4.tune),
         "off" ignores it, or the path of a profile file. costs: None = the profile's, else the defaults. side_ctx: positions
         of a second, smaller decoding state the server keeps for a second conversation (formic.api.backend_q4): its VRAM is
-        set aside when the experts are placed; "auto" = a quarter of the context, at most 32 768 (none under 16 384).
+        set aside when the experts are placed; "auto" = a quarter of the context, at most 32 768 (none under 16 384). side_n:
+        how many such side states the server may keep (--slots N: N - 1), each of side_ctx positions, all set aside.
         min_ctx: with ctx "fit", the context is never smaller than this (a card too small for every expert gets a usable
         context anyway: a few more experts go to host memory). drafter: directory of a DFlash2 drafter (formic.q4.dflash; GPU
         only; or $FORMIC_Q4_DRAFTER): it proposes up to 7 drafts per pass instead of the MTP block."""
         log = log or (lambda *a: None); t0 = time.perf_counter()
-        self.side_auto = side_ctx == "auto"; self.side_ctx = 0 if self.side_auto else int(side_ctx or 0)
+        self.side_auto = side_ctx == "auto"; self.side_ctx = 0 if self.side_auto else int(side_ctx or 0); self.side_n = max(1, int(side_n or 1))
         self.pkg = pkg; self.cache = cache; self.layers = layers; auto_ctx = ctx in (None, 0, "0", "auto"); fit_ctx = ctx == "fit"
         self.ctx = 4096 if (auto_ctx or fit_ctx) else int(ctx); self.ctx_fit = None
         core = os.path.join(pkg, "coeur"); mdl = os.path.join(pkg, "annexes", "modele"); cfg = os.path.join(mdl, "config.json")
@@ -312,7 +313,7 @@ class Q4Engine:
                 fixed = 0.30e9 + 0.30e9                   # the rest of a decoding state, its snapshot, the buffers; a margin
                 total = int(max(4096, min(self.max_positions, (self.m.gpu_info()["free"] - fixed) // self.bytes_per_position())))
                 if self.side_auto and total >= 24576:     # the side state takes a fifth of the positions (at most 32 768) and its own buffers
-                    self.side_ctx = min(32768, total // 5); total -= self.side_ctx + int(0.25e9 // self.bytes_per_position())
+                    self.side_ctx = min(32768, total // (4 + self.side_n)); total -= self.side_n * (self.side_ctx + int(0.25e9 // self.bytes_per_position()))
                 self.ctx = total
                 log(f"automatic context: {self.ctx} positions ({self.bytes_per_position() / 1024:.1f} KB of VRAM per position)")
         if gpu and self._df_path:
@@ -369,7 +370,7 @@ class Q4Engine:
         RTX 2050), 0.13 GB for the side state (64 rows). Only on cards of 6 GB and more: a 4 GB card places its experts to the
         megabyte and loads some on demand, which turns the block reading off (and a state reads pass by pass when the buffers
         do not fit)."""
-        try: return (0.28e9 + (0.15e9 if self.side_ctx else 0.0)) if (self.gpu and self.m.gpu_card()[2] >= 6e9) else 0.0
+        try: return (0.28e9 + (0.15e9 * self.side_n if self.side_ctx else 0.0)) if (self.gpu and self.m.gpu_card()[2] >= 6e9) else 0.0
         except Exception: return 0.0
 
     def _fit_positions(self, vram_gb=0.0):
@@ -378,15 +379,15 @@ class Q4Engine:
         sizes, other = self.m.expert_bytes(); free = vram_gb * 1e9 if vram_gb > 0 else self.m.gpu_info()["free"]
         ex = float(np.where(sizes[:, :, 2] > 0, sizes[:, :, 2], sizes[:, :, 0]).sum()) if sizes.shape[2] > 2 else float(sizes[:, :, 0].sum())
         side_on = self.side_auto or self.side_ctx > 0
-        pos = int(0.98 * (free - other - ex - 0.85e9 - (0.25e9 if side_on else 0.0)) / (1.08 * self.bytes_per_position()))
+        pos = int(0.98 * (free - other - ex - 0.85e9 - (0.25e9 * self.side_n if side_on else 0.0)) / (1.08 * self.bytes_per_position()))
         self.fit_all = pos >= 8192                                # False: the card cannot hold every expert, whatever the context
         if pos < 8192: return 4096, (0 if self.side_auto else self.side_ctx)
-        side = (min(32768, pos // 5) if pos >= 24576 else 0) if self.side_auto else self.side_ctx
-        return max(4096, min(self.max_positions, ((pos - side) // 1024) * 1024)), side
+        side = (min(32768, pos // (4 + self.side_n)) if pos >= 24576 else 0) if self.side_auto else self.side_ctx
+        return max(4096, min(self.max_positions, ((pos - side * self.side_n) // 1024) * 1024)), side
 
     def side_bytes(self):
-        """VRAM set aside for the side state (its context, its recurrent states and pass buffers)."""
-        return 1.08 * self.bytes_per_position() * self.side_ctx + 0.25e9 if self.side_ctx else 0.0
+        """VRAM set aside for the side states (their context, their recurrent states and pass buffers)."""
+        return (1.08 * self.bytes_per_position() * self.side_ctx + 0.25e9) * self.side_n if self.side_ctx else 0.0
 
     @staticmethod
     def free_ram(): return pl.free_ram()

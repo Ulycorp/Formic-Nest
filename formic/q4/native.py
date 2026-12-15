@@ -59,6 +59,8 @@ def lib():
             "fm_q4_mm_arm": ([vp, vp, i32, i32, vp, vp, vp, i32, i32], i32), "fm_q4_state_snapshot": ([vp, vp], i32), "fm_q4_state_restore": ([vp, vp], i32),
             "fm_q4_state_ckpt_bytes": ([vp, vp], ctypes.c_int64), "fm_q4_state_save": ([vp, vp, vp, ctypes.c_int64], ctypes.c_int64), "fm_q4_state_load": ([vp, vp, vp, ctypes.c_int64], i32), "fm_q4_state_fork": ([vp, vp, vp, i32], i32), "fm_q4_state_read_block": ([vp, vp, i32], None), "fm_q4_read_mode": ([vp, ctypes.POINTER(ctypes.c_int)], i32),
             "fm_q4_state_snapshot_pos": ([vp], i32),
+            "fm_q4_state_park_bytes": ([vp, vp], ctypes.c_int64), "fm_q4_state_park": ([vp, vp, vp, ctypes.c_int64], ctypes.c_int64),
+            "fm_q4_state_unpark": ([vp, vp, vp, ctypes.c_int64], i32),
             "fm_q4_topk_prefill": ([vp, vp, vp, i32, i32, vp, vp], i32), "fm_q4_topk_verify": ([vp, vp, vp, i32, i32, vp, vp], i32),
             "fm_q4_topk_feed": ([vp, vp, i32, vp, i32, i32, vp, vp], i32), "fm_q4_topk_unchain": ([vp, vp, i32], i32), "fm_q4_spec_feed": ([vp, vp, i32, vp, i32, i32, vp], i32),
             "fm_q4_times": ([vp, ctypes.POINTER(ctypes.c_double), i32], i32),
@@ -457,6 +459,25 @@ class Q4State:
     def load(self, buf):
         """Back to the position of a checkpoint (the tokens fed after it are forgotten); returns that position."""
         b = np.ascontiguousarray(buf, np.uint8); r = lib().fm_q4_state_load(self.m.h, self.h, _p(b), int(b.size))
+        if r < 0: raise RuntimeError(qn._err())
+        return r
+
+    # ---- parking (servers with more conversations than states): the COMPLETE state -- checkpoint + caches of every position
+    @staticmethod
+    def can_park(): return getattr(lib(), "fm_q4_state_park", None) is not None
+
+    def park_bytes(self): return int(lib().fm_q4_state_park_bytes(self.m.h, self.h))
+
+    def park(self):
+        """The whole state at its current position as bytes (numpy uint8): the checkpoint (67 MB) and the caches of every
+        position (about 27 KB each for Qwen4-35B-A3B). unpark() puts it into any state of this model whose context holds it."""
+        n = self.park_bytes(); buf = np.empty(n, np.uint8)
+        if lib().fm_q4_state_park(self.m.h, self.h, _p(buf), n) != n: raise RuntimeError(qn._err())
+        return buf
+
+    def unpark(self, buf):
+        """This state becomes the parked one (the conversation it held is forgotten); returns its position."""
+        b = np.ascontiguousarray(buf, np.uint8); r = lib().fm_q4_state_unpark(self.m.h, self.h, _p(b), int(b.size))
         if r < 0: raise RuntimeError(qn._err())
         return r
 

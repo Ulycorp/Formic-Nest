@@ -6,7 +6,8 @@
 
 The three families load through the same API engine: Formic V2 Flash (q4: formic/api/backend_q4.py), Formic V1 (f1:
 formic/api/backend_f1.py) and Formic V1.5 (inkling: formic/api/backend_ink.py). `settings` carries the options of the command
-line: cpu, gpu (index), ctx, threads, exact_read, no_mtp, vram_gb, plan, test_layers, side_ctx, tune.
+line: cpu, gpu (index), ctx, threads, exact_read, no_mtp, vram_gb, plan, test_layers, side_ctx, slots, slot_ctx, park_gb, park_dir,
+tune.
 """
 import os, sys, threading, time
 
@@ -174,7 +175,9 @@ def _load_q4(model, s, gpu, ctx, floor, log):
     be = Q4Backend(model.package, model.cache, backend="auto" if gpu else "cpu", ctx_size=ctx, threads=getattr(s, "threads", 0),
                    options=dict(plan=getattr(s, "plan", "auto"), vram_gb=getattr(s, "vram_gb", 0.0), mtp=not getattr(s, "no_mtp", False),
                                 layers=getattr(s, "test_layers", None), model_id=model.served_as, profile="auto", auto_tune=bool(getattr(s, "tune", False)),
-                                min_ctx=floor, side_ctx=None if side == "auto" else int(side), drafter=drafter), log=log)
+                                min_ctx=floor, side_ctx=None if side == "auto" else int(side), drafter=drafter,
+                                slots=getattr(s, "slots", None), slot_ctx=getattr(s, "slot_ctx", None), park_gb=getattr(s, "park_gb", None),
+                                park_dir=getattr(s, "park_dir", None)), log=log)
     try:
         api = Engine.from_backend(be, log=log, options=dict(profile="off"))
     except Exception as ex:

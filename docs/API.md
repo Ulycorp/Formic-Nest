@@ -67,6 +67,14 @@ the new tokens; a history edited in the middle restarts from the nearest checkpo
 tokens). A different, shorter conversation arriving in between (a title, a sub-agent) is served in a second, smaller slot
 (`--side-ctx`), so the main one is not thrown away.
 
+Several agents on one server (Formic V2 Flash). The GPU holds a few conversations at once: the main one and `--slots N` - 1
+smaller ones (`--slot-ctx` tokens each; default `--slots 2`). When more conversations take turns, the one that has waited the
+longest is *parked*: its whole state goes to host memory (about 27 KB per token, plus 67 MB) and comes back in a fraction of
+a second when the conversation continues, with the same answer it would have had without leaving the GPU. Nothing is read
+again. `--park-gb` sets the host memory for parked conversations (default: a quarter of the free memory, at most 32 GB; 0
+turns parking off); with `--park-dir DIR` the oldest ones go to disk instead of being forgotten (a forgotten conversation is
+read again from its start when it comes back, as without parking).
+
 One server serves one generation at a time; other requests wait in a queue.
 
 ## Several GPUs
