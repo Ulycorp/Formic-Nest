@@ -4460,8 +4460,11 @@ static int q4_read_layers(const Q4Model& m); static bool q4_gsuper_alloc(Q4Model
 static void q4_xc_carve_init(Q4Model& m, Q4GState& g) {
     Q4Gpu& K = *m.qg;
     if (g.carve_cap || !K.xc || K.xc_carver || g.stream || !K.f_xci || q4_env_int("FORMIC_Q4_XC_SHARE", 1) == 0) return;
+    // the pool keeps one layer of them plus 32 slots (the reading layer by layer needs a layer at a time; the copy ahead of
+    // the next layer turns itself off below 3 layers): with a context of 131 072 positions an RTX 3060 has 1 150 slots, and
+    // keeping 3 layers left no room for the buffers -- allocated beside the pool, they took the last memory (graph launch failed)
     int mx = 0; for (const auto& L : K.L) mx = std::max(mx, L.n_xc);
-    const int keep = std::max(64, 3 * mx + 32);
+    const int keep = std::max(64, mx + 32);
     if (K.xc_n <= keep + 16) return;
     g.carve_k = &K; g.carve_top = K.xc_arena + (CUdeviceptr)((size_t)K.xc_n * K.xc_sb); g.carve_cap = (size_t)(K.xc_n - keep) * K.xc_sb; g.carve_used = 0;
     K.xc_carver = &g; K.xc_n_pf = K.xc_n;
@@ -4476,6 +4479,9 @@ static bool q4_balloc(Q4Model& m, Q4GState& g, CUdeviceptr& p, size_t bytes) {
             return true;
         }
     }
+    // beside the pool: only if 0.6 GB stay free (cuBLAS and the graphs allocate at their first use); else no buffer, and the
+    // state reads pass by pass (slower) instead of failing at a graph launch
+    if (g.carve_cap) { size_t fr = 0, tot = 0; m.gpu->api.cuMemGetInfo(&fr, &tot); if ((double)fr < (double)bytes + 0.6e9) { set_err("no room for the reading buffers"); return false; } }
     return q4_galloc(*m.gpu, g.allocs, p, bytes, &g.dev_bytes);
 }
 // before a reading of the carving state: the slots of its region hold none of the experts the cache knows
