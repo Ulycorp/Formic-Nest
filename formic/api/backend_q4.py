@@ -316,7 +316,9 @@ class Q4Backend:
         if not pool: return None
         fit = [b for b in pool if b.size >= n]
         if not fit: return None
-        b = min(fit, key=lambda x: x.size); pool.remove(b); return b
+        b = min(fit, key=lambda x: x.size)
+        pool[:] = [x for x in pool if x is not b]                 # by identity: list.remove compares numpy arrays element by element
+        return b
 
     def _pool_put(self, blob):
         """keep the buffer of a conversation put back into a state for the next parking (at most 3, the largest kept)"""
