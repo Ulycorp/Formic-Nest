@@ -1222,6 +1222,11 @@ extern "C" __global__ void __launch_bounds__(256) q4_unpack2(const FXJob J, u16*
         }
     }
 }
+// the outputs of a cuBLAS product rounded to bf16 in place, as every product of the engine leaves them (the consumers read
+// one-segment outputs as they are): without it the 8K reading of an RTX 3060 moved from the exact reading 4 times more
+extern "C" __global__ void q4_rbf(float* Y, unsigned long long n) {
+    for (unsigned long long k = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x; k < n; k += (unsigned long long)gridDim.x * blockDim.x) Y[k] = bf16r(Y[k]);
+}
 // fp32 rows (stride ldx) -> bf16 rows (stride n), the inputs of a cuBLAS product
 extern "C" __global__ void __launch_bounds__(256) q4_tobf(const float* X, int ldx, u16* Xb, int n, int rows) {
     const size_t tot = (size_t)rows * n;
@@ -2494,7 +2499,7 @@ struct Q4Gpu {
     int read_sub = 64;                                 // rows of a stage (a layer read stage by stage): 64, or 256 with cuBLAS (FORMIC_Q4_READ_SUB)
     std::unordered_map<const void*, CUdeviceptr> wkeep; size_t wkeep_bytes = 0;   // cuBLAS: bf16 copies of the dense matrices kept on the card
     uint64_t n_blas = 0, n_blas_miss = 0;              // products enqueued on cuBLAS / wide products left to the engine's kernels
-    CUfunction f_fvm = nullptr, f_hci = nullptr, f_amax[4] = { nullptr, nullptr, nullptr, nullptr }, f_topk[2] = { nullptr, nullptr }, f_qsc = nullptr, f_asc = nullptr, f_asm = nullptr, f_aval = nullptr, f_aout = nullptr, f_atc = nullptr, f_unpack = nullptr, f_unpack2 = nullptr, f_tobf = nullptr; std::unordered_map<const FE8*, int> xv_off; int n_t4 = 0, n_fxv = 0; double fxv_exp_bytes = 0;
+    CUfunction f_fvm = nullptr, f_hci = nullptr, f_amax[4] = { nullptr, nullptr, nullptr, nullptr }, f_topk[2] = { nullptr, nullptr }, f_qsc = nullptr, f_asc = nullptr, f_asm = nullptr, f_aval = nullptr, f_aout = nullptr, f_atc = nullptr, f_unpack = nullptr, f_unpack2 = nullptr, f_tobf = nullptr, f_rbf = nullptr; std::unordered_map<const FE8*, int> xv_off; int n_t4 = 0, n_fxv = 0; double fxv_exp_bytes = 0;
     // tier 3: experts loaded on demand. FV2 blobs uploaded from the page cache into an LRU cache of VRAM slots when the
     // routing of a layer asks for them (the pass then stops at each routing: one synchronisation per layer)
     struct OdSlot { int row = -1, e = -1; uint64_t tick = 0; };
@@ -2753,6 +2758,7 @@ static bool q4_gpu_compile(Q4Model& m) {
     if (a.cuModuleGetFunction(&K.f_atc, K.mod, "q4_atc") != 0) K.f_atc = nullptr;
     if (a.cuModuleGetFunction(&K.f_unpack, K.mod, "q4_unpack") != 0 || a.cuModuleGetFunction(&K.f_tobf, K.mod, "q4_tobf") != 0) K.f_unpack = K.f_tobf = nullptr;
     if (a.cuModuleGetFunction(&K.f_unpack2, K.mod, "q4_unpack2") != 0) K.f_unpack2 = nullptr;
+    if (a.cuModuleGetFunction(&K.f_rbf, K.mod, "q4_rbf") != 0) K.f_rbf = nullptr;
 
     // the split Gated DeltaNet of the block reading (CUDA, state column in registers): without it q4_gdn reads the blocks
     if (a.cuModuleGetFunction(&K.f_gdp, K.mod, "q4_gdp") != 0 || a.cuModuleGetFunction(&K.f_gdr, K.mod, "q4_gdr") != 0 || a.cuModuleGetFunction(&K.f_gdo, K.mod, "q4_gdo") != 0) K.f_gdp = K.f_gdr = K.f_gdo = nullptr;
@@ -3995,6 +4001,9 @@ static bool q4_lin_blas(Q4Model& m, Q4GState& g, const char* lab, const QJ* jobs
           st = g_q4blas.gemm(g.blas, 1 /* W^T */, 0, m_, N, n_, &al, (const void*)Wd[k], 14 /* bf16 */, n_, (const void*)g.xb, 14, n_, &be, (void*)jobs[k].Y, 0 /* fp32 */, m_,
                              68 /* compute fp32 */, -1 /* default algorithm */); }
         if (st != 0) { set_err("cuBLAS GEMM failed (status " + std::to_string(st) + ")"); return false; }
+        if (K.f_rbf) { CUdeviceptr Y = jobs[k].Y; unsigned long long ne = (unsigned long long)N * m_; void* args[] = { &Y, &ne };
+                       Q4PScope ps(G, K, "blas_round"); const unsigned gx = (unsigned)std::min<unsigned long long>(8192, (ne + 255) / 256);
+                       if (!G.check(G.launch(K.f_rbf, gx, 1, 1, 256, 1, 1, 0, FM_SCOMP(G), args), "q4_rbf")) { set_err(G.err); return false; } G.n_launch++; }
         out[k] = Q4WRed{ 0, jobs[k].Y, 1, m_, W }; K.n_blas++;
     }
     return true;
@@ -4459,11 +4468,12 @@ static bool q4_blas_layer_prep(Q4Model& m, Q4GState& g, int li) {
     }
     g.wdec_frozen = true; return true;
 }
+static int q4_read_layers(const Q4Model& m);
 static bool q4_gsuper_alloc(Q4Model& m, Q4State& S, size_t rows) {
     Q4GState& g = *S.g; if (g.s_rows >= rows) return true;
     if (g.s_fail) return false;
     GpuBackend& G = *m.gpu; const size_t HC = (size_t)m.c.hc_count * m.c.hidden;
-    const size_t want = std::max(rows, (size_t)std::max(0, m.qg->read_layers));
+    const size_t want = std::max(rows, (size_t)std::max(0, q4_read_layers(m)));
     if (g.s_rows) { set_err("layer-by-layer reading: a larger group than the first"); return false; }
     if (!q4_galloc(G, g.allocs, g.sX, want * HC * 4, &g.dev_bytes) || !q4_galloc(G, g.allocs, g.sAUX, (want / Q4_TG) * g.bs[1], &g.dev_bytes)) { g.s_fail = true; set_err(""); return false; }
     g.s_rows = want; return true;
