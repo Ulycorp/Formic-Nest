@@ -286,9 +286,10 @@ class Q4Model(qn.Model):
     def read_mode(self):
         """How the prompts are read: dict(block= rows per block, 0 = by passes of 8; wide= rows per dense launch; tensor_cores=
         the reading is not bit-identical to the reference; on_demand= the experts on demand turn the blocks off)."""
-        a = (ctypes.c_int * 4)()
+        a = (ctypes.c_int * 8)()
         if lib().fm_q4_read_mode(self.h, a) != 0: return dict(block=0, wide=0, tensor_cores=False, on_demand=False)
-        return dict(block=int(a[0]), wide=int(a[1]), tensor_cores=bool(a[2]), on_demand=bool(a[3]))
+        return dict(block=int(a[0]), wide=int(a[1]), tensor_cores=bool(a[2]), on_demand=bool(a[3]), cublas=bool(a[4] & 2),
+                    cublas_loaded=bool(a[4] & 1), cublas_products=int(a[5]), engine_products=int(a[6]))
 
     def gpu_card(self):
         """(multiprocessors, compute capability, total bytes, free bytes) of the device."""

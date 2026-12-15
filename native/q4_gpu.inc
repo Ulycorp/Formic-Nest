@@ -2410,6 +2410,7 @@ struct Q4Gpu {
     bool read_atc = true;                              // ... and the QSA attention of a stage in one Tensor-Core launch (q4_atc; FORMIC_Q4_READ_ATC=0: the four kernels)
     float route_p = 0.f; int route_kmin = 0;           // dynamic routing (FORMIC_Q4_ROUTE_P, FORMIC_Q4_ROUTE_KMIN; research): see q4_route
     bool read_blas = false; size_t blas_mb = 160;      // block reading: dense products by cuBLAS (FORMIC_Q4_READ_BLAS=0: the engine's kernels)
+    uint64_t n_blas = 0, n_blas_miss = 0;              // products enqueued on cuBLAS / wide products left to the engine's kernels
     CUfunction f_fvm = nullptr, f_hci = nullptr, f_amax[4] = { nullptr, nullptr, nullptr, nullptr }, f_topk[2] = { nullptr, nullptr }, f_qsc = nullptr, f_asc = nullptr, f_asm = nullptr, f_aval = nullptr, f_aout = nullptr, f_atc = nullptr, f_unpack = nullptr, f_tobf = nullptr; std::unordered_map<const FE8*, int> xv_off; int n_t4 = 0, n_fxv = 0; double fxv_exp_bytes = 0;
     // tier 3: experts loaded on demand. FV2 blobs uploaded from the page cache into an LRU cache of VRAM slots when the
     // routing of a layer asks for them (the pass then stops at each routing: one synchronisation per layer)
@@ -3899,13 +3900,14 @@ static bool q4_lin_blas(Q4Model& m, Q4GState& g, const char* lab, const QJ* jobs
           st = g_q4blas.gemm(g.blas, 1 /* W^T */, 0, m_, N, n_, &al, (const void*)Wd[k], 14 /* bf16 */, n_, (const void*)g.xb, 14, n_, &be, (void*)jobs[k].Y, 0 /* fp32 */, m_,
                              68 /* compute fp32 */, -1 /* default algorithm */); }
         if (st != 0) { set_err("cuBLAS GEMM failed (status " + std::to_string(st) + ")"); return false; }
-        out[k] = Q4WRed{ 0, jobs[k].Y, 1, m_, W };
+        out[k] = Q4WRed{ 0, jobs[k].Y, 1, m_, W }; K.n_blas++;
     }
     return true;
 }
 static bool q4_lin_wide(Q4Model& m, const char* lab, const QJ* jobs, int nj, int N, int W, Q4WRed* out) {
     Q4Gpu& K = *m.qg; int nseg[6];
     if (K.read_blas && q4_tl_blk && q4_tl_blk->blas && N >= 16 && q4_lin_blas(m, *q4_tl_blk, lab, jobs, nj, N, W, out)) return true;
+    if (K.read_blas) K.n_blas_miss++;
     for (int k = 0; k < nj; k++) {
         const FXJobHost h = q4_fxjob(K, *jobs[k].M, 0, jobs[k].ldx, 0, (int)jobs[k].M->m);
         nseg[k] = h.nseg; out[k] = Q4WRed{ jobs[k].P, jobs[k].Y, h.nseg, h.m, W };
@@ -4549,7 +4551,9 @@ FM_API int fm_q4_read_mode(void* p, int* out) {
     Q4Model& m = Q4(p); if (!m.qg) return -1;
     const Q4Gpu& K = *m.qg; const int rb = q4_read_block(m), W = K.read_group ? K.read_wide : 0;
     const bool tc = rb > 0 && K.read_group && K.read_tc && ((K.f_fvc && K.f_fwc) || (W > 8 && K.f_widec[0][W == 64 ? 2 : W == 32 ? 1 : 0]));
-    out[0] = rb; out[1] = rb > 0 ? W : 0; out[2] = tc ? 1 : 0; out[3] = K.od && K.read_block > 0 ? 1 : 0; return 0;
+    out[0] = rb; out[1] = rb > 0 ? W : 0; out[2] = tc ? 1 : 0; out[3] = K.od && K.read_block > 0 ? 1 : 0;
+    out[4] = (g_q4blas.ok ? 1 : 0) | (K.read_blas ? 2 : 0); out[5] = (int)std::min<uint64_t>(K.n_blas, 2000000000ull); out[6] = (int)std::min<uint64_t>(K.n_blas_miss, 2000000000ull);
+    return 0;
 }
 // wall-clock split of the host side since the last reset: see Q4Gpu::tm (seconds, then the three call counts)
 FM_API int fm_q4_gpu_times(void* p, double* out, int n, int reset) {
