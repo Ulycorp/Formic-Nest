@@ -1803,24 +1803,48 @@ struct Q4GrpP { const int* sel; const int* kind; const FXJob* tmpl; int* grp; in
 // expert (increasing pair index inside an expert). A group holds at most GS tokens of one expert: 8 for the products without
 // Tensor Cores (8 tokens = 16 accumulators), 64 with them (8 groups of 8 tokens per decode).
 extern "C" __global__ void __launch_bounds__(256) q4_grp(Q4GrpP p) {
-    __shared__ int cnt[1024]; __shared__ int gb[1024]; __shared__ int pb[1024];
-    const int tid = threadIdx.x, GS = p.GS;
-    for (int e = tid; e < p.E; e += blockDim.x) {
-        const bool ok = p.kind ? (p.kind[e] == 2 || (p.kind[e] == 0 && p.tmpl[e].pad0 == 0)) : p.tmpl[e].pad0 == 0;
-        int c = 0;
-        if (ok) for (int k = 0; k < p.np; k++) c += p.sel[k] == e ? 1 : 0;
-        cnt[e] = c;
-    }
+    __shared__ int cnt[1024]; __shared__ int gb[1024]; __shared__ int pb[1024]; __shared__ unsigned char okx[1024];
+    __shared__ int wc[8][256];
+    const int tid = threadIdx.x, GS = p.GS, lane = tid & 31, warp = tid >> 5;
+    for (int e = tid; e < p.E; e += blockDim.x) { okx[e] = (p.kind ? (p.kind[e] == 2 || (p.kind[e] == 0 && p.tmpl[e].pad0 == 0)) : p.tmpl[e].pad0 == 0) ? 1 : 0; cnt[e] = 0; }
+    __syncthreads();
+    // counts: shared atomics, one pass over the pairs (before: every expert scanned every pair, twice)
+    for (int k = tid; k < p.np; k += blockDim.x) { const int e = p.sel[k]; if (okx[e]) atomicAdd(&cnt[e], 1); }
     __syncthreads();
     if (tid == 0) { int g = 0, q = 0; for (int e = 0; e < p.E; e++) { gb[e] = g; pb[e] = q; g += (cnt[e] + GS - 1) / GS; q += cnt[e]; } p.grp[0] = g; }
     __syncthreads();
     Q4GrpE* G = (Q4GrpE*)(p.grp + 16); int* pairs = p.grp + 16 + 3 * p.np;
     for (int e = tid; e < p.E; e += blockDim.x) {
         const int c = cnt[e];
-        if (!c) continue;
-        int j = 0;
-        for (int k = 0; k < p.np && j < c; k++) if (p.sel[k] == e) { pairs[pb[e] + j] = k; j++; }
         for (int gi = 0; gi * GS < c; gi++) { G[gb[e] + gi].e = e; G[gb[e] + gi].c = min(GS, c - GS * gi); G[gb[e] + gi].s = pb[e] + GS * gi; }
+    }
+    // pairs in increasing pair order inside an expert (as before): 256 pairs at a time, the rank of a pair among the pairs of
+    // its expert before it = the running count (pb, advanced per round) + the same-expert pairs of the earlier warps of the
+    // round + the same-expert lanes below it in its warp. Experts beyond 256 (or E > 256) take the slow path below.
+#if __CUDA_ARCH__ >= 700
+    if (p.E <= 256) {
+        for (int k0 = 0; k0 < p.np; k0 += blockDim.x) {
+            const int k = k0 + tid; const bool in = k < p.np; const int e = in ? p.sel[k] : -1; const bool use = in && okx[e];
+            for (int i = lane; i < 256; i += 32) wc[warp][i] = 0;
+            __syncwarp();
+            const unsigned same = __match_any_sync(0xffffffffu, use ? e : -1 - lane);
+            const int below = __popc(same & ((1u << lane) - 1u));
+            if (use && below == 0) wc[warp][e] = __popc(same);
+            __syncthreads();
+            if (use) { int off = pb[e] + below; for (int w = 0; w < warp; w++) off += wc[w][e]; pairs[off] = k; }
+            __syncthreads();
+            for (int i = tid; i < 256; i += blockDim.x) { int a = 0; for (int w = 0; w < 8; w++) a += wc[w][i]; pb[i] += a; }
+            __syncthreads();
+        }
+    } else
+#endif
+    {
+        for (int e = tid; e < p.E; e += blockDim.x) {
+            const int c = cnt[e];
+            if (!c) continue;
+            int j = 0;
+            for (int k = 0; k < p.np && j < c; k++) if (p.sel[k] == e) { pairs[pb[e] + j] = k; j++; }
+        }
     }
 }
 // What a grouped unit does with one decoded block of 8 weights of its row (wv, bf16-valued), for the tokens of its group.
