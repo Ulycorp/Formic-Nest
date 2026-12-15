@@ -311,20 +311,25 @@ class Q4Engine:
             # host memory they come out of the expert cache; with every expert on the card only if the card has room left; never with
             # experts computed in host memory or loaded on demand (no block reading there).
             tiers = summary.get("experts") or {}; xcb = float(os.environ.get("FORMIC_Q4_XC_GB", 0)) * 1e9 or float(summary.get("xc_bytes", 0.0))
-            extra = 0.65e6 * (1024 - 256)
-            # only with experts in host memory: with every expert on the card the larger blocks gave 2 to 4 % (RTX 5090) and each new
-            # block size is a CUDA graph to capture per decoding state, which a server with agents pays again and again
-            # NOT ON BY DEFAULT YET (FORMIC_Q4_READ_BLOCK_AUTO=1 to try it): taking the buffers from the expert cache made the native
-            # placement load experts on demand on a 12 GB card simulated on an RTX 5090 (block reading off, 90 tokens/s instead of 460).
-            # FORMIC_Q4_READ_BLOCK=1024 by hand gave x1.8 to x2 there when the card had room for the buffers: to measure on a real RTX 3060.
-            blk1024 = os.environ.get("FORMIC_Q4_READ_BLOCK_AUTO") == "1" and bool(getattr(self, "_blk_auto", False)) and xcb > 0 and not (tiers.get(pl.TIERS[3]) or od_gb > 0 or float(summary.get("od_bytes", 0.0)) > 0)
-            if blk1024:
+            # Blocks of 1 024 rows (an expert's weights decoded once for 4 times more tokens): the default on cards of 10 GB and
+            # more, never with experts loaded on demand (no block reading there). Their buffers: with experts in host memory, out
+            # of the expert cache (the experts of a group read layer by layer are copied once per group, so the cache matters for
+            # the writing only); else out of the free VRAM, checked once the weights are placed. 0.2 GB when every expert of the
+            # card is F1XV (merged units, no partials: the plans with experts in host memory), 0.5 GB otherwise.
+            # FORMIC_Q4_READ_BLOCK_AUTO=0: blocks of 256.
+            extra = (0.2e9 if xcb > 0 else 0.65e6 * (1024 - 256)) + 0.016e6 * (1024 - 256)
+            blk1024 = os.environ.get("FORMIC_Q4_READ_BLOCK_AUTO", "1") != "0" and bool(getattr(self, "_blk_auto", False)) and not (tiers.get(pl.TIERS[3]) or od_gb > 0 or float(summary.get("od_bytes", 0.0)) > 0)
+            if blk1024 and xcb > 0:
                 if xcb - extra >= 0.5 * xcb: xcb -= extra
                 else: blk1024 = False
             self.m.set_xcache(xcb)
             self.device = self.m.gpu_graph(device=device, plan=plan_arr); self.placement = dict(summary, rapport=self.m.placement)
             log(f"GPU: {self.device} | placement: {json.dumps(self.placement, default=float)}")
+            if blk1024 and xcb <= 0 and not auto_ctx:          # every expert on the card: the room left must hold the context asked for too
+                try: blk1024 = self.m.gpu_info()["free"] - 1.08 * self.kv_bytes() - self.side_bytes() - self.block_bytes() - extra > 1.0e9
+                except Exception: blk1024 = False
             if blk1024: self.m.gpu_option("FORMIC_Q4_READ_BLOCK", 1024)
+            self.blk1024 = blk1024
             # cuBLAS prompt reading: bf16 copies of the dense matrices kept on the card (about 3.2 GB) when it has the room for them
             # beyond the context asked for (and a margin); FORMIC_Q4_BLAS_KEEP_GB caps them (0: none, every block writes them out)
             self.blas_kept = 0.0
