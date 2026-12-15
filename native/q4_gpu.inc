@@ -4885,6 +4885,7 @@ static bool q4_gblock_layer(Q4Model& m, Q4State& S, int sg, int ch0, int B, int 
 }
 // N rows (a multiple of Q4_TG, N <= blk_cap * Q4_TG), no logits. Returns 0, 1 when the block cannot be used here (the caller
 // reads these rows pass by pass: a threshold of the indexer is crossed inside the block), or -1 (fm_last_error).
+static bool q4_gblk_fold(Q4Model& m, Q4State& S, int B, int W, std::vector<Q4Inj>& prev);
 static bool q4_gmtp_ready(const Q4Model& m, const Q4GState& g); static void q4_gmtp_stage(Q4Model& m, Q4State& S, int pos0, const int32_t* nxt, int N);
 static bool q4_gmtp_blk(Q4Model& m, Q4State& S, int B, int W);
 static int q4_gblock(Q4Model& m, Q4State& S, const int32_t* tok, int N, const int32_t* nxt) {
@@ -4955,6 +4956,9 @@ static int q4_gblock(Q4Model& m, Q4State& S, const int32_t* tok, int N, const in
                 q4_blk_set(g, own); const int sc = m.qg->read_sub / TG;
                 for (int c0 = 0; c0 < B; c0 += sc) if (!q4_gblock_layer(m, S, sg, c0, std::min(sc, B - c0), W, beyond, prev)) return false;
             }
+            // after the last layer only the injection of its MoE into the streams (the MTP reads them): no logits are made, the
+            // final hyper-connection of q4_gseg_a (norms, mixer for the head) was computed chunk by chunk for nothing
+            else if (W && sg == L && grouped) { q4_blk_set(g, own); if (!q4_gblk_fold(m, S, B, W, prev)) return false; }
             else for (int ch = 0; ch < B; ch++) { q4_blk_set(g, q4_blk_chunk(g, ch)); if (!q4_gseg_a(m, S, sg, TG, false, 0, beyond, 0, prev[ch])) return false; }
         }
         if (mtpb) {
