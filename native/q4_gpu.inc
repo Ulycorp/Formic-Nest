@@ -668,6 +668,38 @@ extern "C" __global__ void __launch_bounds__(128) q4_gdr(GdrP p) {
 #pragma unroll
     for (int i = 0; i < Q4_SREG; i++) Sg[(size_t)i * vd] = Sr[i];
 }
+// The same recurrence for the block reading on the Tensor Cores (not bit-identical): the two dot products of a token by four
+// accumulators and fma instead of one serial chain of 128 rounded adds each (the latency of a token / 4). Never the decoding.
+extern "C" __global__ void __launch_bounds__(128) q4_gdrf(GdrP p) {
+    const int h = blockIdx.x, j = threadIdx.x, vd = p.vd, kd = p.kd, nv = p.nv, kh = h / (nv / p.nk), KD = p.nk * kd, NV = nv * vd;
+    __shared__ float qs[Q4_GDR_TB * Q4_SREG], ks[Q4_GDR_TB * Q4_SREG];
+    float* Sg = p.ssm + (size_t)h * kd * vd + j;
+    float Sr[Q4_SREG];
+#pragma unroll
+    for (int i = 0; i < Q4_SREG; i++) Sr[i] = Sg[(size_t)i * vd];
+    for (int t0 = 0; t0 < p.T; t0 += Q4_GDR_TB) {
+        const int nt = min(Q4_GDR_TB, p.T - t0);
+        __syncthreads();
+        for (int i = j; i < nt * Q4_SREG; i += blockDim.x) {
+            const int u = i / Q4_SREG, c = i - u * Q4_SREG; const size_t o = (size_t)(t0 + u) * KD + kh * kd + c;
+            qs[i] = p.gq[o]; ks[i] = p.gk[o];
+        }
+        __syncthreads();
+        for (int u = 0; u < nt; u++) {
+            const int t = t0 + u; const float* kk = ks + u * Q4_SREG; const float* qq = qs + u * Q4_SREG;
+            const float dec = p.gg[((size_t)t * nv + h) * 2], bt = p.gg[((size_t)t * nv + h) * 2 + 1], av = p.gv[(size_t)t * NV + h * vd + j];
+            float k4[4] = { 0.f, 0.f, 0.f, 0.f }, o4[4] = { 0.f, 0.f, 0.f, 0.f };
+#pragma unroll
+            for (int i = 0; i < Q4_SREG; i++) { Sr[i] *= dec; k4[i & 3] = fmaf(Sr[i], kk[i], k4[i & 3]); }
+            const float dl = (av - ((k4[0] + k4[1]) + (k4[2] + k4[3]))) * bt;
+#pragma unroll
+            for (int i = 0; i < Q4_SREG; i++) { Sr[i] = fmaf(kk[i], dl, Sr[i]); o4[i & 3] = fmaf(Sr[i], qq[i], o4[i & 3]); }
+            p.go[(size_t)t * NV + h * vd + j] = (o4[0] + o4[1]) + (o4[2] + o4[3]);
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < Q4_SREG; i++) Sg[(size_t)i * vd] = Sr[i];
+}
 // output norm (RMSNormGated with the z gate) of every (token, head), grid (T, value heads), vd threads; the blocks of the last
 // token also leave the conv history of their head as q4_gdn does (its last K - 1 entries)
 struct GdoP { const float* go; const float* gz; const float* gw; float* core; QRed q; float* conv; int T, nk, nv, kd, vd, K, sig; float eps; };
@@ -2475,7 +2507,7 @@ struct Q4GLayer {
 struct Q4Df;                                           // the DFlash2 drafter (q4_dflash.inc)
 struct Q4Gpu {
     CUmodule mod = nullptr;
-    CUfunction f_gdp = nullptr, f_gdr = nullptr, f_gdo = nullptr; bool gdn_split = true;     // split Gated DeltaNet of the block reading (CUDA only)
+    CUfunction f_gdp = nullptr, f_gdr = nullptr, f_gdo = nullptr, f_gdrf = nullptr; bool gdn_split = true;     // split Gated DeltaNet of the block reading (CUDA only)
     CUfunction f_hcn = nullptr, f_hcu[9] = { nullptr }, f_mix = nullptr, f_hcs = nullptr, f_dense = nullptr, f_gdn = nullptr, f_qprep = nullptr, f_qsel = nullptr,
                f_attn = nullptr, f_route = nullptr, f_fwm = nullptr, f_eact = nullptr, f_ple_a = nullptr, f_ple_b = nullptr, f_mtp_in = nullptr, f_mtp_add = nullptr,
                f_argmax = nullptr, f_red = nullptr, f_fkm = nullptr;
@@ -2552,6 +2584,7 @@ struct Q4GState {
     CUdeviceptr sX = 0, sAUX = 0; size_t s_rows = 0; bool s_fail = false;
     // MTP entries of a block computed with it (q4_gmtp_blk): normalised streams / MX, normalised embeddings (stage rows), the
     // embeddings of the next tokens and the MTP pass inputs of the block (and their pinned staging); blk_mtp: the last block did them
+    int w_rows = 0;                                     // rows of the stage buffers (w*)
     CUdeviceptr wIQN = 0, wSCG = 0;                     // indexer queries and group scores of a whole stage (the selection in one launch)
     CUdeviceptr wHNM = 0, wEN = 0, bME = 0, bMAUX = 0; float* bme_h = nullptr; uint8_t* bmaux_h = nullptr; bool mtp_blk_ok = false, blk_mtp = false;
     GpuBackend* G = nullptr; int max_ctx = 0, maxk = 0, nbmax = 0;
@@ -2765,6 +2798,7 @@ static bool q4_gpu_compile(Q4Model& m) {
 
     // the split Gated DeltaNet of the block reading (CUDA, state column in registers): without it q4_gdn reads the blocks
     if (a.cuModuleGetFunction(&K.f_gdp, K.mod, "q4_gdp") != 0 || a.cuModuleGetFunction(&K.f_gdr, K.mod, "q4_gdr") != 0 || a.cuModuleGetFunction(&K.f_gdo, K.mod, "q4_gdo") != 0) K.f_gdp = K.f_gdr = K.f_gdo = nullptr;
+    if (a.cuModuleGetFunction(&K.f_gdrf, K.mod, "q4_gdrf") != 0) K.f_gdrf = nullptr;
     for (int t = 1; t <= 8; t++) {
         if (!G.check(a.cuModuleGetFunction(&K.f_fw6[t], K.mod, ("q4_fw6_t" + std::to_string(t)).c_str()), "q4 get function")) { set_err(G.err); return false; }
         int nb = 0; K.fw6_occ[t] = a.cuOccupancyMaxActiveBlocksPerMultiprocessor && a.cuOccupancyMaxActiveBlocksPerMultiprocessor(&nb, K.f_fw6[t], 256, 0) == 0 && nb > 0 ? nb : 4;
@@ -3646,19 +3680,19 @@ static bool q4_qsa_g(Q4Model& m, Q4GState& g, const Q4Layer& Ly, const Q4GLayer&
 // heads: value heads per launch (0: all of them in one). A launch of several tokens goes over the 64 KB state of each head
 // once per token: with no more heads than multiprocessors in a launch, each state stays in the cache of its multiprocessor
 // from the first token of the launch to the last (measured on the RTX 2050, 16 multiprocessors for 32 heads).
-static bool q4_gdn_core(Q4Model& m, Q4GState& g, const Q4Layer& Ly, const Q4GLayer& D, CUdeviceptr MIXED, int T, int mode, const QRedH* r, int heads = 0) {
+static bool q4_gdn_core(Q4Model& m, Q4GState& g, const Q4Layer& Ly, const Q4GLayer& D, CUdeviceptr MIXED, int T, int mode, const QRedH* r, int heads = 0, bool fast = false) {
     Q4Gpu& K = *m.qg; const fm_q4_config& c = m.c; const int H = c.hidden, nv = c.lin_nv, k = Ly.slot;
     GdnPH p{};
     p.X = MIXED; p.ldx = H; p.q = r[0]; p.z = r[1]; p.in_a = D.in_a; p.in_b = D.in_b; p.A_log = D.A_log; p.dt_bias = D.dt_bias; p.cw = D.conv_w; p.gw = D.gnorm_w;
     p.conv = g.conv[k]; p.ssm = g.ssm[k]; p.core = g.CORE; p.bconv = g.bconv[k]; p.bssm = g.bssm[k]; p.trx = g.trx[k]; p.tra = g.tra[k]; p.trb = g.trb[k];
     p.T = T; p.H = H; p.nk = c.lin_nk; p.nv = nv; p.kd = c.lin_dk; p.vd = c.lin_dv; p.K = c.conv_k; p.sig = c.gate_sigmoid; p.mode = mode; p.eps = c.eps;
-    if (mode == 0 && K.gdn_split && K.f_gdp && g.wGV && T <= 64 /* the scratch holds Q4_SUB rows */ && c.lin_dv <= 128 && c.lin_dk <= c.lin_dv) {
+    if (mode == 0 && K.gdn_split && K.f_gdp && g.wGV && T <= std::max(64, g.w_rows) /* the scratch holds the stage rows */ && c.lin_dv <= 128 && c.lin_dk <= c.lin_dv) {
         const int nk = c.lin_nk, kd = c.lin_dk, vd = c.lin_dv;
         GdpPH a{}; a.X = MIXED; a.ldx = H; a.q = r[0]; a.z = r[1]; a.in_a = D.in_a; a.in_b = D.in_b; a.A_log = D.A_log; a.dt_bias = D.dt_bias; a.cw = D.conv_w; a.conv = g.conv[k];
         a.gv = g.wGV; a.gz = g.wGZ; a.gq = g.wGQ; a.gk = g.wGK; a.gg = g.wGG; a.T = T; a.H = H; a.nk = nk; a.nv = nv; a.kd = kd; a.vd = vd; a.K = c.conv_k;
         GdrPH b{}; b.gv = g.wGV; b.gq = g.wGQ; b.gk = g.wGK; b.gg = g.wGG; b.ssm = g.ssm[k]; b.go = g.wGO; b.T = T; b.nk = nk; b.nv = nv; b.kd = kd; b.vd = vd;
         GdoPH o{}; o.go = g.wGO; o.gz = g.wGZ; o.gw = D.gnorm_w; o.core = g.CORE; o.q = r[0]; o.conv = g.conv[k]; o.T = T; o.nk = nk; o.nv = nv; o.kd = kd; o.vd = vd; o.K = c.conv_k; o.sig = c.gate_sigmoid; o.eps = c.eps;
-        return q4_launch(m, "q4_gdp", K.f_gdp, (unsigned)T, (unsigned)nv, vd, &a) && q4_launch(m, "q4_gdr", K.f_gdr, (unsigned)nv, 1, vd, &b)
+        return q4_launch(m, "q4_gdp", K.f_gdp, (unsigned)T, (unsigned)nv, vd, &a) && q4_launch(m, "q4_gdr", fast && K.f_gdrf ? K.f_gdrf : K.f_gdr, (unsigned)nv, 1, vd, &b)
             && q4_launch(m, "q4_gdo", K.f_gdo, (unsigned)T, (unsigned)nv, vd, &o);
     }
     const int per = heads > 0 ? std::min(heads, nv) : nv;
@@ -4108,7 +4142,7 @@ static bool q4_gblk_alloc(Q4Model& m, Q4State& S, int chunks) {
             { &g.wIQN, rows * (size_t)c.idx_heads * c.idx_hd }, { &g.wSCG, rows * (size_t)(g.max_ctx / c.idx_group + 1) } };
         bool okw = true;
         for (auto& e : w) if (okw && !q4_galloc(G, g.allocs, *e.p, std::max<size_t>(e.n, 16) * 4, &g.dev_bytes)) okw = false;
-        g.wide_ok = okw; if (!okw) set_err("");
+        g.wide_ok = okw; g.w_rows = okw ? (int)rows : 0; if (!okw) set_err("");
         // cuBLAS products (states reading by blocks of 256 rows or more): handle, 32 MB of workspace, the bf16 weight area, the
         // bf16 inputs of the largest product (8 192 columns for the stage rows, the whole block for the shared expert)
         if (okw && K.read_blas && !g.blas && q4_read_block_of(m, S) >= 256) {
@@ -4228,10 +4262,12 @@ static bool q4_gblock_layer(Q4Model& m, Q4State& S, int sg, int ch0, int B, int 
         if (!q4_lin_wide(m, "lin_gdn_in", ji, 2, N, W, wr)) return done(false);
         // the recurrence: one launch per group of W rows (the rows of one dense launch), the heads by groups of at most one
         // per multiprocessor (FORMIC_Q4_GDN_HEADS: 0 = automatic, else heads per launch)
-        const int hp = K.gdn_heads > 0 ? K.gdn_heads : std::max(1, m.gpu->sms), GW = K.gdn_rows > 0 ? std::min(W, K.gdn_rows) : W;
+        // (cuBLAS products: one segment, rows contiguous -> the whole stage in one launch of each kernel)
+        const int hp = K.gdn_heads > 0 ? K.gdn_heads : std::max(1, m.gpu->sms);
+        const int GW = (wr[0].nseg <= 1 && wr[1].nseg <= 1 && N <= g.w_rows) ? N : K.gdn_rows > 0 ? std::min(W, K.gdn_rows) : W;
         for (int r0 = 0; r0 < N; r0 += GW) {
             chunk(r0 / TG, cld); const QRedH r[2] = { q4_wred(wr[0], r0), q4_wred(wr[1], r0) };
-            if (!q4_gdn_core(m, g, Ly, D, g.MIXED, GW, 0, r, hp)) return done(false);
+            if (!q4_gdn_core(m, g, Ly, D, g.MIXED, GW, 0, r, hp, K.read_tc)) return done(false);
         }
         QJ jo{ Ly.out, g.wCORE, VD, g.wYO, g.wPO };
         if (!q4_lin_wide(m, "lin_gdn_out", &jo, 1, N, W, &wo)) return done(false);
