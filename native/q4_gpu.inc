@@ -5190,7 +5190,8 @@ static bool q4_xbf_layer(Q4Model& m, int li) {
         K.xbf_gu = ((size_t)2 * c.inter * c.hidden * 2 + 255) & ~(size_t)255; K.xbf_dn = ((size_t)c.hidden * c.inter * 2 + 255) & ~(size_t)255;
         size_t fr = 0, tot = 0; G.api.cuMemGetInfo(&fr, &tot);
         const size_t need = (size_t)c.n_exp * (K.xbf_gu + K.xbf_dn);
-        if ((double)fr < (double)need + 1.5e9 || !q4_galloc(G, K.allocs, K.xbf, need)) { K.xbf_fail = true; K.xbf = 0; set_err(""); return true; }
+        const char* mg_ = getenv("FORMIC_Q4_XBF_MARGIN_GB"); const double margin = (mg_ && *mg_ ? atof(mg_) : 1.5) * 1e9;
+        if ((double)fr < (double)need + margin || !q4_galloc(G, K.allocs, K.xbf, need)) { K.xbf_fail = true; K.xbf = 0; set_err(""); return true; }
     }
     for (int e = 0; e < c.n_exp; e++) {
         const FE8* Ms[2] = { Ly.gu[e], Ly.dn[e] };
