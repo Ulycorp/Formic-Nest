@@ -215,7 +215,10 @@ machine, writes 43 to 46 tokens/s (greedy, draft tokens on, 8,400 of the 10,240 
 
 Prompts are read by blocks of 1,024 tokens on the Tensor Cores (NVIDIA cuBLAS for the dense products); when experts live in
 system memory the blocks go through the model layer by layer, so that each of these experts crosses the bus once per 8,192
-tokens instead of once per block. The answers are the same as with the exact reading to within rounding (see `--exact-read`).
+tokens instead of once per block. The reading is very close to the exact one, not bit-identical: over 64 positions after
+prompts of 2,000 and 8,000 tokens, the next-token distributions differ from the exact reading by a KL divergence of 0.005 on
+average and agree on the most likely token 97 to 98 % of the time, as with the Tensor-Core reading of 0.4.0. `--exact-read`
+reads prompts bit-identically (slower).
 
 ## Options
 
