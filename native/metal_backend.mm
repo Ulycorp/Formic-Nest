@@ -23,7 +23,9 @@
 #include <IOKit/IOKitLib.h>
 #include <sys/sysctl.h>
 #include <mach/mach_time.h>
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -60,10 +62,12 @@ struct Func {
 };
 
 struct Cmd {
-    int kind = 0;                     // 0 launch, 1 h2d (host read at execution), 2 d2d, 3 memset32, 4 d2h, 5 event record, 6 stream wait
+    int kind = 0;                     // 0 launch, 1 h2d (host read at execution), 2 d2d, 3 memset32, 4 d2h, 5 event record, 6 stream wait,
+                                      // 7 dispatch of a backend pipeline (the matrix products below: pso + packed arguments)
     void* stream = nullptr; void* event = nullptr;
     Func* f = nullptr; unsigned g[3] = { 1, 1, 1 }, b[3] = { 1, 1, 1 }, smem = 0; std::vector<uint8_t> args;
     CUdeviceptr dst = 0, src = 0; const void* hsrc = nullptr; void* hdst = nullptr; size_t n = 0; unsigned val = 0;
+    id<MTLComputePipelineState> pso = nil;
 };
 struct Graph { std::vector<Cmd> cmds; };
 struct Event { unsigned flags = 0; double t = 0; void* stream = nullptr; bool dirty = false; uint64_t epoch = 0; };
@@ -86,6 +90,9 @@ struct Dev {
     std::map<uint8_t*, id<MTLBuffer>> host_allocs;          // cuMemAllocHost
     Staging up, down; std::vector<Cmd> post;                // d2h copies to perform after the wait
     id<MTLComputePipelineState> pso_copy = nil, pso_fill = nil, pso_read = nil, pso_alu = nil;
+    // matrix products on the simdgroup matrices (GEMM_SRC): the cuBLAS calls of the prompt reading served on Metal.
+    // gemm_state: 0 not tried, 1 ready (self-test passed), -1 unavailable (compilation, self-test or FORMIC_METAL_GEMM=0)
+    id<MTLComputePipelineState> pso_gemm = nil, pso_ggemm = nil; int gemm_state = 0;
     uint64_t n_pso = 0; double t_pso = 0.0;                      // kernel pipelines created (lazily, first launch) and their time
     bool capturing = false; Graph* cap = nullptr;
     int cores = 8; uint64_t total = 0;
@@ -161,6 +168,157 @@ kernel void fmm_fill(constant FillA& a [[buffer(0)]], uint gid [[thread_position
     for (ulong i = gid; i < a.n; i += gsz) a.dst[i] = a.v;
 }
 )MSL";
+
+// Matrix products of the prompt reading (2026-12-16): what cuBLAS does for the CUDA build (native/q4_gpu.inc, q4_lin_blas,
+// q4_dense_blas, q4_qsc_blas, q4_ple_batch) and the routed experts of a block (q4_gmoe_blk, Metal path), on the simdgroup
+// matrices of Apple GPUs (every Apple7+ family: M1 and later). Tiles of 64 x 32 (fmm_gemm) or 64 x 64 (fmm_ggemm) outputs,
+// steps of 32 columns staged in threadgroup memory as fp32, 8 x 8 products accumulated in fp32. Not bit-identical to the
+// engine kernels (sum order), like the cuBLAS reading; checked against the CPU at the first use (gemm_selftest).
+const char* GEMM_SRC = R"MSL(
+#include <metal_stdlib>
+#include <metal_simdgroup_matrix>
+using namespace metal;
+// C[n][m] (stride ldc) = alpha * sum_k A[m][k] (stride lda) * B[n][k] (stride ldb) + beta * C[n][m]: cublasGemmEx(T, N) read in
+// row-major terms. Element types ta / tb: 0 fp32, 1 bf16. vec: bit 0 A, bit 1 B read 4 elements at a time (aligned, K % 4 == 0)
+struct GemmA { device const uchar* A; device const uchar* B; device float* C; int M, N, K, lda, ldb, ldc, ta, tb; float alpha, beta; int vec, pad; };
+// grouped (the routed experts of a block, q4_grp table: grp[0] groups; grp + 16: (expert, count <= 64, first) per group;
+// grp + 16 + 3 np: the pairs sorted by expert): Y[k][m] (stride M) = sum_j W_e[m][j] * X[x(k)][j] for each pair k of a group of
+// an expert e in [e0, e1); W_e = bf16 [M][K] at W + (e - e0) * ws; x(k) = k (xpair) or k / KK; rnd: outputs rounded to bf16
+struct GGemmA { device const ushort* W; device const float* X; device float* Y; device const int* grp; long ws; int M, K, ldx, np, KK, xpair, e0, e1, rnd, vec, pad; };
+
+static inline float fmm_bf(ushort u) { return as_type<float>(uint(u) << 16); }
+static inline float fmm_bf16r(float f) { uint b = as_type<uint>(f); b += 0x7fffu + ((b >> 16) & 1u); b &= 0xffff0000u; return as_type<float>(b); }
+static inline float fmm_ld(device const uchar* p, int t, ulong i) { return t ? fmm_bf(((device const ushort*)p)[i]) : ((device const float*)p)[i]; }
+static inline float4 fmm_ldf4(device const float* p) { return *((device const float4*)p); }
+static inline float4 fmm_ld4(device const uchar* p, int t, ulong i) {
+    if (t) { const ushort4 u = *((device const ushort4*)(((device const ushort*)p) + i)); return float4(fmm_bf(u.x), fmm_bf(u.y), fmm_bf(u.z), fmm_bf(u.w)); }
+    return *((device const float4*)(((device const float*)p) + i));
+}
+
+#define GBM 64
+#define GBN 32
+#define GBK 32
+#define GGN 64
+kernel void fmm_gemm(constant GemmA& p [[buffer(0)]], uint2 tg [[threadgroup_position_in_grid]],
+                     uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float sa[GBM * GBK];                // A tile [m][k] (then the results [n][m])
+    threadgroup float sb[GBN * GBK];                // B tile [n][k]
+    const int m0 = int(tg.x) * GBM, n0 = int(tg.y) * GBN, sm = int(sg & 1u) * 32, sn = int(sg >> 1) * 16;
+    simdgroup_float8x8 acc[2][4];                   // [n block][m block]: 16 x 32 outputs per simdgroup
+    for (int i = 0; i < 2; i++) for (int j = 0; j < 4; j++) acc[i][j] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+    for (int k0 = 0; k0 < p.K; k0 += GBK) {
+        if (p.vec & 1) {
+            for (int i = int(tid); i < GBM * GBK / 4; i += 128) {
+                const int r = i >> 3, kk = (i & 7) * 4, gm = m0 + r, gk = k0 + kk;
+                const float4 v = (gm < p.M && gk < p.K) ? fmm_ld4(p.A, p.ta, ulong(gm) * ulong(p.lda) + ulong(gk)) : float4(0.0f);
+                sa[r * GBK + kk] = v.x; sa[r * GBK + kk + 1] = v.y; sa[r * GBK + kk + 2] = v.z; sa[r * GBK + kk + 3] = v.w;
+            }
+        } else {
+            for (int i = int(tid); i < GBM * GBK; i += 128) {
+                const int r = i >> 5, kk = i & 31, gm = m0 + r, gk = k0 + kk;
+                sa[i] = (gm < p.M && gk < p.K) ? fmm_ld(p.A, p.ta, ulong(gm) * ulong(p.lda) + ulong(gk)) : 0.0f;
+            }
+        }
+        if (p.vec & 2) {
+            for (int i = int(tid); i < GBN * GBK / 4; i += 128) {
+                const int r = i >> 3, kk = (i & 7) * 4, gn = n0 + r, gk = k0 + kk;
+                const float4 v = (gn < p.N && gk < p.K) ? fmm_ld4(p.B, p.tb, ulong(gn) * ulong(p.ldb) + ulong(gk)) : float4(0.0f);
+                sb[r * GBK + kk] = v.x; sb[r * GBK + kk + 1] = v.y; sb[r * GBK + kk + 2] = v.z; sb[r * GBK + kk + 3] = v.w;
+            }
+        } else {
+            for (int i = int(tid); i < GBN * GBK; i += 128) {
+                const int r = i >> 5, kk = i & 31, gn = n0 + r, gk = k0 + kk;
+                sb[i] = (gn < p.N && gk < p.K) ? fmm_ld(p.B, p.tb, ulong(gn) * ulong(p.ldb) + ulong(gk)) : 0.0f;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int kk = 0; kk < GBK; kk += 8) {
+            simdgroup_float8x8 ma[4], mb[2];
+            for (int j = 0; j < 4; j++) simdgroup_load(ma[j], sa + (sm + 8 * j) * GBK + kk, GBK, ulong2(0, 0), true);   // [k][m]
+            for (int i = 0; i < 2; i++) simdgroup_load(mb[i], sb + (sn + 8 * i) * GBK + kk, GBK);                       // [n][k]
+            for (int i = 0; i < 2; i++) for (int j = 0; j < 4; j++) simdgroup_multiply_accumulate(acc[i][j], mb[i], ma[j], acc[i][j]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (int i = 0; i < 2; i++) for (int j = 0; j < 4; j++) simdgroup_store(acc[i][j], sa + (sn + 8 * i) * GBM + sm + 8 * j, GBM);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int i = int(tid); i < GBM * GBN; i += 128) {
+        const int r = i >> 6, c = i & 63, gn = n0 + r, gm = m0 + c;
+        if (gn < p.N && gm < p.M) {
+            const ulong o = ulong(gn) * ulong(p.ldc) + ulong(gm);
+            float v = p.alpha * sa[i];
+            if (p.beta != 0.0f) v = fma(p.beta, p.C[o], v);
+            p.C[o] = v;
+        }
+    }
+}
+kernel void fmm_ggemm(constant GGemmA& p [[buffer(0)]], uint2 tg [[threadgroup_position_in_grid]],
+                      uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float sh[GBM * GBK + GGN * GBK];    // A tile [m][k], B tile [t][k]; the results [t][m] (64 x 64) at the end
+    threadgroup int kp[GGN];                         // pair of each row of the group (-1 past its count)
+    threadgroup int xr[GGN];                         // its input row (-1)
+    const int g = int(tg.y);
+    if (g >= p.grp[0]) return;
+    const int e = p.grp[16 + 3 * g], cnt = p.grp[16 + 3 * g + 1], s0 = p.grp[16 + 3 * g + 2], m0 = int(tg.x) * GBM;
+    if (e < p.e0 || e >= p.e1 || m0 >= p.M) return;
+    threadgroup float* sa = sh;
+    threadgroup float* sb = sh + GBM * GBK;
+    if (tid < GGN) {
+        const int k = int(tid) < cnt ? p.grp[16 + 3 * p.np + s0 + int(tid)] : -1;
+        kp[tid] = k; xr[tid] = k < 0 ? -1 : (p.xpair ? k : k / p.KK);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    device const ushort* W = p.W + ulong(e - p.e0) * ulong(p.ws);
+    const int sm = int(sg & 1u) * 32, sn = int(sg >> 1) * 32;
+    simdgroup_float8x8 acc[4][4];                   // [t block][m block]: 32 x 32 outputs per simdgroup
+    for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) acc[i][j] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+    for (int k0 = 0; k0 < p.K; k0 += GBK) {
+        if (p.vec & 1) {
+            for (int i = int(tid); i < GBM * GBK / 4; i += 128) {
+                const int r = i >> 3, kk = (i & 7) * 4, gm = m0 + r, gk = k0 + kk;
+                float4 v = float4(0.0f);
+                if (gm < p.M && gk < p.K) { const ushort4 u = *((device const ushort4*)(W + ulong(gm) * ulong(p.K) + ulong(gk))); v = float4(fmm_bf(u.x), fmm_bf(u.y), fmm_bf(u.z), fmm_bf(u.w)); }
+                sa[r * GBK + kk] = v.x; sa[r * GBK + kk + 1] = v.y; sa[r * GBK + kk + 2] = v.z; sa[r * GBK + kk + 3] = v.w;
+            }
+        } else {
+            for (int i = int(tid); i < GBM * GBK; i += 128) {
+                const int r = i >> 5, kk = i & 31, gm = m0 + r, gk = k0 + kk;
+                sa[i] = (gm < p.M && gk < p.K) ? fmm_bf(W[ulong(gm) * ulong(p.K) + ulong(gk)]) : 0.0f;
+            }
+        }
+        if (p.vec & 2) {
+            for (int i = int(tid); i < GGN * GBK / 4; i += 128) {
+                const int t = i >> 3, kk = (i & 7) * 4, gk = k0 + kk, xrow = xr[t];
+                float4 v = float4(0.0f);
+                if (xrow >= 0 && gk < p.K) v = fmm_ldf4(p.X + ulong(xrow) * ulong(p.ldx) + ulong(gk));
+                sb[t * GBK + kk] = v.x; sb[t * GBK + kk + 1] = v.y; sb[t * GBK + kk + 2] = v.z; sb[t * GBK + kk + 3] = v.w;
+            }
+        } else {
+            for (int i = int(tid); i < GGN * GBK; i += 128) {
+                const int t = i >> 5, kk = i & 31, gk = k0 + kk, xrow = xr[t];
+                sb[i] = (xrow >= 0 && gk < p.K) ? p.X[ulong(xrow) * ulong(p.ldx) + ulong(gk)] : 0.0f;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int kk = 0; kk < GBK; kk += 8) {
+            simdgroup_float8x8 ma[4], mb[4];
+            for (int j = 0; j < 4; j++) simdgroup_load(ma[j], sa + (sm + 8 * j) * GBK + kk, GBK, ulong2(0, 0), true);   // [k][m]
+            for (int i = 0; i < 4; i++) simdgroup_load(mb[i], sb + (sn + 8 * i) * GBK + kk, GBK);                       // [t][k]
+            for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) simdgroup_multiply_accumulate(acc[i][j], mb[i], ma[j], acc[i][j]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) simdgroup_store(acc[i][j], sh + (sn + 8 * i) * GBM + sm + 8 * j, GBM);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int i = int(tid); i < GGN * GBM; i += 128) {
+        const int t = i >> 6, c = i & 63, gm = m0 + c, k = kp[t];
+        if (k >= 0 && gm < p.M) { const float v = sh[i]; p.Y[ulong(k) * ulong(p.M) + ulong(gm)] = p.rnd ? fmm_bf16r(v) : v; }
+    }
+}
+)MSL";
+struct GemmArgs { uint64_t A, B, C; int32_t M, N, K, lda, ldb, ldc, ta, tb; float alpha, beta; int32_t vec, pad; };
+struct GGemmArgs { uint64_t W, X, Y, grp; int64_t ws; int32_t M, K, ldx, np, KK, xpair, e0, e1, rnd, vec, pad; };
+static_assert(sizeof(GemmArgs) == 72 && sizeof(GGemmArgs) == 88, "argument structs must match GemmA / GGemmA of GEMM_SRC");
 
 // ------------------------------------------------------------------------------------------------ memory
 const size_t SLAB = (size_t)64 << 20, SUB_MAX = (size_t)1 << 20;
@@ -464,8 +622,122 @@ void replay(const Graph& G) {
             case 4: do_d2h_async(c.hdst, c.src, c.n, c.stream); break;
             case 5: event_record((Event*)c.event, c.stream); break;
             case 6: stream_wait(c.stream, (Event*)c.event); break;
+            case 7: dispatch(c.pso, c.args.data(), c.args.size(), c.g, c.b, 0, false, "gemm", c.stream); break;
         }
     }
+}
+
+// a dispatch of a backend pipeline (the matrix products): recorded like a kernel launch when a graph is being captured
+void raw_launch(id<MTLComputePipelineState> pso, const void* args, size_t n, const unsigned g[3], const unsigned b[3], void* stream, const char* name) {
+    if (D->capturing) {
+        Cmd c; c.kind = 7; c.pso = pso; c.args.assign((const uint8_t*)args, (const uint8_t*)args + n); c.stream = stream;
+        for (int i = 0; i < 3; i++) { c.g[i] = g[i]; c.b[i] = b[i]; }
+        D->cap->cmds.push_back(std::move(c)); return;
+    }
+    dispatch(pso, args, n, g, b, 0, false, name, stream);
+}
+
+// ---- matrix products (GEMM_SRC): compiled and checked against the CPU at the first use
+uint16_t fmm_f2bf(float f) { uint32_t u; memcpy(&u, &f, 4); u += 0x7fffu + ((u >> 16) & 1u); return (uint16_t)(u >> 16); }
+float fmm_bf2f(uint16_t h) { const uint32_t u = (uint32_t)h << 16; float f; memcpy(&f, &u, 4); return f; }
+int gemm_vec(uint64_t a, int ta, int lda, uint64_t b, int tb, int ldb, int k) {
+    return ((k % 4 == 0 && lda % 4 == 0 && a % (ta ? 8u : 16u) == 0) ? 1 : 0) | ((k % 4 == 0 && ldb % 4 == 0 && b % (tb ? 8u : 16u) == 0) ? 2 : 0);
+}
+bool gemm_selftest() {
+    uint32_t seed = 0x9e3779b9u;
+    auto rnd = [&seed]() { seed = seed * 1664525u + 1013904223u; return (float)((int)((seed >> 8) & 0xffffu) - 32768) / 32768.0f; };
+    bool ok = true;
+    // plain products: both element types, tiles cut at the edges, strides beyond the sizes, the scalar and the vector loads
+    struct Case { int M, N, K, lda, ldb, ldc, ta, tb; };
+    const Case cs[] = { { 100, 37, 72, 72, 72, 100, 1, 1 }, { 64, 32, 64, 64, 64, 64, 0, 0 }, { 130, 70, 33, 35, 33, 131, 0, 0 },
+                        { 70, 9, 136, 136, 140, 70, 1, 0 }, { 8, 300, 40, 40, 44, 9, 0, 1 } };
+    for (const Case& c : cs) {
+        const size_t ea = c.ta ? 2 : 4, eb = c.tb ? 2 : 4;
+        id<MTLBuffer> bA = new_buffer((size_t)c.M * c.lda * ea), bB = new_buffer((size_t)c.N * c.ldb * eb), bC = new_buffer((size_t)c.N * c.ldc * 4);
+        if (!bA || !bB || !bC) return false;
+        rs_add(bA); rs_add(bB); rs_add(bC);
+        std::vector<float> fa((size_t)c.M * c.lda), fb((size_t)c.N * c.ldb);
+        for (size_t i = 0; i < fa.size(); i++) { float v = rnd(); if (c.ta) { const uint16_t h = fmm_f2bf(v); ((uint16_t*)bA.contents)[i] = h; v = fmm_bf2f(h); } else ((float*)bA.contents)[i] = v; fa[i] = v; }
+        for (size_t i = 0; i < fb.size(); i++) { float v = rnd(); if (c.tb) { const uint16_t h = fmm_f2bf(v); ((uint16_t*)bB.contents)[i] = h; v = fmm_bf2f(h); } else ((float*)bB.contents)[i] = v; fb[i] = v; }
+        float* C = (float*)bC.contents; for (size_t i = 0; i < (size_t)c.N * c.ldc; i++) C[i] = 7.0f;
+        GemmArgs a{}; a.A = bA.gpuAddress; a.B = bB.gpuAddress; a.C = bC.gpuAddress; a.M = c.M; a.N = c.N; a.K = c.K; a.lda = c.lda; a.ldb = c.ldb; a.ldc = c.ldc;
+        a.ta = c.ta; a.tb = c.tb; a.alpha = 1.0f; a.beta = 0.0f; a.vec = gemm_vec(a.A, c.ta, c.lda, a.B, c.tb, c.ldb, c.K);
+        const unsigned g[3] = { (unsigned)((c.M + 63) / 64), (unsigned)((c.N + 31) / 32), 1 }, b[3] = { 128, 1, 1 };
+        dispatch(D->pso_gemm, &a, sizeof a, g, b, 0, false, "gemm-test");
+        if (wait_all() != E_OK) ok = false;
+        for (int n = 0; n < c.N && ok; n++)
+            for (int m = 0; m < c.ldc && ok; m++) {
+                const float got = C[(size_t)n * c.ldc + m];
+                if (m >= c.M) { if (got != 7.0f) ok = false; continue; }      // beyond M: untouched
+                double ref = 0.0, mag = 0.0;
+                for (int k = 0; k < c.K; k++) { const double t = (double)fa[(size_t)m * c.lda + k] * fb[(size_t)n * c.ldb + k]; ref += t; mag += fabs(t); }
+                if (!(fabs((double)got - ref) <= 1e-5 * mag + 1e-6)) ok = false;
+            }
+        rs_remove(bA); rs_remove(bB); rs_remove(bC); rs_commit();
+        if (!ok) return false;
+    }
+    // grouped products: 5 experts, those of [1, 4) computed, groups of at most 64 pairs (one of 64 exactly), both input kinds
+    for (int xpair = 0; xpair < 2 && ok; xpair++) {
+        const int E = 5, e0 = 1, e1 = 4, M = 100, K = 72, np = 330, KK = 2, xrows = xpair ? np : np / KK, ldx = 76;
+        std::vector<int> sel(np); for (int k = 0; k < np; k++) sel[k] = k < 64 ? 2 : (k * 7) % E;        // expert 2: 64 + its share
+        std::vector<int> cnt(E, 0); for (int k = 0; k < np; k++) cnt[sel[k]]++;
+        std::vector<int> tab(16 + 3 * np + np, 0); int ng = 0, q = 0;
+        for (int e = 0; e < E; e++) {
+            const int s = q;
+            for (int k = 0; k < np; k++) if (sel[k] == e) tab[16 + 3 * np + q++] = k;
+            for (int c0 = 0; c0 < cnt[e]; c0 += 64) { tab[16 + 3 * ng] = e; tab[16 + 3 * ng + 1] = std::min(64, cnt[e] - c0); tab[16 + 3 * ng + 2] = s + c0; ng++; }
+        }
+        tab[0] = ng;
+        id<MTLBuffer> bW = new_buffer((size_t)(e1 - e0) * M * K * 2), bX = new_buffer((size_t)xrows * ldx * 4), bY = new_buffer((size_t)np * M * 4), bG = new_buffer(tab.size() * 4);
+        if (!bW || !bX || !bY || !bG) return false;
+        rs_add(bW); rs_add(bX); rs_add(bY); rs_add(bG);
+        std::vector<float> fw((size_t)(e1 - e0) * M * K), fx((size_t)xrows * ldx);
+        for (size_t i = 0; i < fw.size(); i++) { const uint16_t h = fmm_f2bf(rnd()); ((uint16_t*)bW.contents)[i] = h; fw[i] = fmm_bf2f(h); }
+        for (size_t i = 0; i < fx.size(); i++) { fx[i] = rnd(); ((float*)bX.contents)[i] = fx[i]; }
+        float* Y = (float*)bY.contents; for (size_t i = 0; i < (size_t)np * M; i++) Y[i] = 7.0f;
+        memcpy(bG.contents, tab.data(), tab.size() * 4);
+        GGemmArgs a{}; a.W = bW.gpuAddress; a.X = bX.gpuAddress; a.Y = bY.gpuAddress; a.grp = bG.gpuAddress; a.ws = (int64_t)M * K; a.M = M; a.K = K; a.ldx = ldx;
+        a.np = np; a.KK = KK; a.xpair = xpair; a.e0 = e0; a.e1 = e1; a.rnd = 0; a.vec = gemm_vec(a.W, 1, K, a.X, 0, ldx, K) & ((a.ws % 4 == 0) ? 3 : 2);
+        const unsigned g[3] = { (unsigned)((M + 63) / 64), (unsigned)(ng + 3), 1 }, b[3] = { 128, 1, 1 };
+        dispatch(D->pso_ggemm, &a, sizeof a, g, b, 0, false, "ggemm-test");
+        if (wait_all() != E_OK) ok = false;
+        for (int k = 0; k < np && ok; k++) {
+            const int e = sel[k], xr = xpair ? k : k / KK;
+            for (int m = 0; m < M && ok; m++) {
+                const float got = Y[(size_t)k * M + m];
+                if (e < e0 || e >= e1) { if (got != 7.0f) ok = false; continue; }
+                double ref = 0.0, mag = 0.0;
+                for (int j = 0; j < K; j++) { const double t = (double)fw[((size_t)(e - e0) * M + m) * K + j] * fx[(size_t)xr * ldx + j]; ref += t; mag += fabs(t); }
+                if (!(fabs((double)got - ref) <= 1e-5 * mag + 1e-6)) ok = false;
+            }
+        }
+        rs_remove(bW); rs_remove(bX); rs_remove(bY); rs_remove(bG); rs_commit();
+    }
+    return ok;
+}
+bool gemm_init() {
+    if (D->gemm_state) return D->gemm_state > 0;
+    if (D->capturing) return false;                         // (tried again outside a capture)
+    D->gemm_state = -1;
+    if (const char* e = getenv("FORMIC_METAL_GEMM")) if (e[0] == '0') return false;
+    NSError* err = nil;
+    id<MTLLibrary> lib = [D->dev newLibraryWithSource:[NSString stringWithUTF8String:GEMM_SRC] options:[MTLCompileOptions new] error:&err];
+    if (!lib) { fprintf(stderr, "[metal] matrix products not compiled (%s): the prompts are read by the engine kernels\n", err ? err.localizedDescription.UTF8String : "?"); return false; }
+    id<MTLFunction> f1 = [lib newFunctionWithName:@"fmm_gemm"], f2 = [lib newFunctionWithName:@"fmm_ggemm"];
+    if (!f1 || !f2) return false;
+    D->pso_gemm = [D->dev newComputePipelineStateWithFunction:f1 error:&err];
+    D->pso_ggemm = [D->dev newComputePipelineStateWithFunction:f2 error:&err];
+    if (!D->pso_gemm || !D->pso_ggemm || D->pso_gemm.maxTotalThreadsPerThreadgroup < 128 || D->pso_ggemm.maxTotalThreadsPerThreadgroup < 128) {
+        fprintf(stderr, "[metal] matrix products: no pipeline (%s)\n", err ? err.localizedDescription.UTF8String : "threadgroup of 128 refused");
+        D->pso_gemm = nil; D->pso_ggemm = nil; return false;
+    }
+    wait_all();
+    if (!gemm_selftest()) {
+        fprintf(stderr, "[metal] matrix products: self-test against the CPU failed: the prompts are read by the engine kernels\n");
+        D->pso_gemm = nil; D->pso_ggemm = nil; return false;
+    }
+    if (env_on("FORMIC_METAL_VERBOSE")) fprintf(stderr, "[metal] matrix products on the simdgroup matrices: self-test passed\n");
+    D->gemm_state = 1; return true;
 }
 
 // ------------------------------------------------------------------------------------------------ init
@@ -723,6 +995,47 @@ CUresult fmm_cuGraphInstantiateWithFlags(void** ex, void* g, unsigned long long)
 CUresult fmm_cuGraphLaunch(void* ex, void*) { @autoreleasepool { LOCK; replay(*(Graph*)ex); return E_OK; } }
 CUresult fmm_cuGraphExecDestroy(void* ex) { delete (Graph*)ex; return E_OK; }
 CUresult fmm_cuGraphDestroy(void* g) { delete (Graph*)g; return E_OK; }
+
+// ---- the cuBLAS calls of the prompt reading (native/q4_gpu.inc, q4_blas_load on Metal builds): cublasCreate / Destroy /
+// SetStream / SetWorkspace / GemmEx with the cuBLAS signatures and status codes (0 success, 1 not initialised, 7 invalid
+// value), GemmEx for what the engine asks: op(A) = A^T, op(B) = B, A / B in fp32 (0) or bf16 (14), C in fp32 (0), alpha /
+// beta on the host; the compute type is ignored (always fp32 accumulation). fmm_ggemm: the grouped products of the routed
+// experts (see GGemmA). Device pointers are the gpuAddress values the CudaApi hands out.
+struct FmmBlas { void* stream = nullptr; };
+int fmm_blas_create(void** h) { @autoreleasepool {
+    if (!init_device()) return 1;
+    LOCK;
+    if (!gemm_init()) return 1;
+    *h = new FmmBlas(); return 0;
+}}
+int fmm_blas_destroy(void* h) { delete (FmmBlas*)h; return 0; }
+int fmm_blas_set_stream(void* h, void* s) { if (h) ((FmmBlas*)h)->stream = s; return 0; }
+int fmm_blas_set_ws(void*, void*, size_t) { return 0; }
+int fmm_blas_gemm(void* h, int transa, int transb, int m, int n, int k, const void* alpha, const void* A, int Atype, int lda,
+                  const void* B, int Btype, int ldb, const void* beta, void* C, int Ctype, int ldc, int, int) { @autoreleasepool {
+    if (!D || D->gemm_state <= 0) return 1;
+    if (transa != 1 || transb != 0 || Ctype != 0 || (Atype != 0 && Atype != 14) || (Btype != 0 && Btype != 14) || k < 0 || lda < k || ldb < k || ldc < m) return 7;
+    if (m <= 0 || n <= 0) return 0;
+    LOCK;
+    GemmArgs a{}; a.A = (uint64_t)(uintptr_t)A; a.B = (uint64_t)(uintptr_t)B; a.C = (uint64_t)(uintptr_t)C; a.M = m; a.N = n; a.K = k;
+    a.lda = lda; a.ldb = ldb; a.ldc = ldc; a.ta = Atype == 14 ? 1 : 0; a.tb = Btype == 14 ? 1 : 0;
+    a.alpha = alpha ? *(const float*)alpha : 1.0f; a.beta = beta ? *(const float*)beta : 0.0f; a.vec = gemm_vec(a.A, a.ta, lda, a.B, a.tb, ldb, k);
+    const unsigned g[3] = { (unsigned)((m + 63) / 64), (unsigned)((n + 31) / 32), 1 }, b[3] = { 128, 1, 1 };
+    raw_launch(D->pso_gemm, &a, sizeof a, g, b, h ? ((FmmBlas*)h)->stream : nullptr, "fmm_gemm");
+    return 0;
+}}
+int fmm_ggemm(void* h, unsigned long long W, int e0, int e1, long long ws, int M, int K, unsigned long long X, int ldx, unsigned long long Y,
+              unsigned long long grp, int np, int KK, int xpair, int rnd, int max_groups) { @autoreleasepool {
+    if (!D || D->gemm_state <= 0) return 1;
+    if (M <= 0 || K < 0 || ldx < K || KK <= 0 || ws < (long long)M * K) return 7;
+    if (max_groups <= 0 || e1 <= e0 || np <= 0) return 0;
+    LOCK;
+    GGemmArgs a{}; a.W = W; a.X = X; a.Y = Y; a.grp = grp; a.ws = ws; a.M = M; a.K = K; a.ldx = ldx; a.np = np; a.KK = KK; a.xpair = xpair ? 1 : 0;
+    a.e0 = e0; a.e1 = e1; a.rnd = rnd ? 1 : 0; a.vec = gemm_vec(W, 1, K, X, 0, ldx, K) & ((ws % 4 == 0) ? 3 : 2);
+    const unsigned g[3] = { (unsigned)((M + 63) / 64), (unsigned)max_groups, 1 }, b[3] = { 128, 1, 1 };
+    raw_launch(D->pso_ggemm, &a, sizeof a, g, b, h ? ((FmmBlas*)h)->stream : nullptr, "fmm_ggemm");
+    return 0;
+}}
 
 // ---- NVRTC
 int fmm_nvrtcCreateProgram(void** prog, const char* src, const char*, int, const char* const*, const char* const*) {

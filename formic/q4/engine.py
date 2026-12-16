@@ -383,6 +383,9 @@ class Q4Engine:
         if r["tensor_cores"]:
             return (f"prompt reading: by blocks of {r['block']} tokens on the Tensor Cores (fast; very close to the exact reading, "
                     f"not bit-identical; --exact-read reads them with the exact products)")
+        if r.get("cublas") and sys.platform == "darwin":
+            return (f"prompt reading: by blocks of {r['block']} tokens on the GPU matrix units (Metal; fast; very close to the exact "
+                    f"reading, not bit-identical; --exact-read reads them with the exact products)")
         return f"prompt reading: by blocks of {r['block']} tokens, exact"
 
     # ---- helpers
@@ -429,7 +432,8 @@ class Q4Engine:
             rm = self.m.read_mode(); card = self.m.gpu_card()
             rb = int(getattr(self, "_rb_plan", None) or rm.get("block") or min(4096, max(256, int(os.environ.get("FORMIC_Q4_READ_BLOCK", "256") or 256))))
             # cuBLAS is decided when the kernels are compiled, after this estimate: what it will be (Tensor Cores, sm_80 and later)
-            blas_on = rm.get("cublas") or (card[1] >= 80 and os.environ.get("FORMIC_Q4_READ_BLAS", "1") != "0" and os.environ.get("FORMIC_Q4_READ_TC", "1") != "0")
+            # (Metal: the same products on the simdgroup matrices of the backend, any Apple GPU)
+            blas_on = rm.get("cublas") or ((card[1] >= 80 or sys.platform == "darwin") and os.environ.get("FORMIC_Q4_READ_BLAS", "1") != "0" and os.environ.get("FORMIC_Q4_READ_TC", "1") != "0")
             blas = 0.25e9 + 0.016e6 * max(0, rb - 256) if blas_on else 0.0
             # + the streams of a group read layer by layer (8 192 rows, 32 KB each): on with experts in host memory, so on the
             # cards under 20 GB (the tiers are not known yet when the plan asks)
