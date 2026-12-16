@@ -25,7 +25,7 @@ DEFAULT_MODEL = "formic-v2-flash"
 # instance FORMIC_REPO_FORMIC_V1_5=org/name. default_ctx: context of `--ctx auto` on a GPU (V2 Flash computes its own).
 REGISTRY = {
     "formic-v2-flash": dict(
-        repo="YnsELY/Formic-V2-Flash", family="q4", title="Formic V2 Flash", base="Qwen4-35B-A3B",
+        repo="Ulycorp/Formic-V2-Flash", family="q4", title="Formic V2 Flash", base="Qwen4-35B-A3B",
         summary="Qwen4-35B-A3B (mixture of experts, 3B active) in a 14 GB core; vision, MTP",
         archives=("coeur.tar", "table_ple_4bits.tar", "annexes.tar"), sums="SHA256SUMS.txt",
         download_gb=24.6, package_gb=24.6, largest_archive_gb=13.6, cache_gb=52.0, aliases=("v2-flash", "flash", "formic-v2", "v2", "formic-v2-flash"),

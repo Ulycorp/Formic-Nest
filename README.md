@@ -35,7 +35,7 @@ formic chat       # or talk to the model in the terminal
 
 | Model | Based on | Download | Quality, measured | Status |
 |---|---|---|---|---|
-| `formic-v2-flash` | Qwen4-35B-A3B (mixture of experts, about 3 billion active parameters per token), text and images | 24.6 GB (14 GB core) | GPQA Diamond **86.9 %** (original: 86.9 %), MMMU-Pro **77.0 %** (original: 76 %) | default |
+| [`formic-v2-flash`](https://huggingface.co/Ulycorp/Formic-V2-Flash) | Qwen4-35B-A3B (mixture of experts, about 3 billion active parameters per token), text and images | 24.6 GB (14 GB core) | GPQA Diamond **86.9 %** (original: 86.9 %), MMMU-Pro **77.0 %** (original: 76 %) | default |
 | `formic-v1` | Qwen3.8-27B (dense), text and images | 9.97 GB | KL divergence 0.0596 from the original | available |
 | `formic-v1.5` | Inkling 2 Mini (mixture of experts), text and images | 8.86 GB | KL divergence 0.0584 from the original | experimental |
 
@@ -46,8 +46,9 @@ GPQA Diamond: 198 questions, 2 passes, reasoning `xhigh`. MMMU-Pro: 10 options, 
 download is the n-gram memory table it looks words up in (10.2 GB) and, for 0.7 GB, the draft-token block, the image part
 and the tokenizer files. Plan for the full 24.6 GB, plus the cache built on your machine (see [Requirements](#requirements)).
 
-> **The model weights are not published yet.** This repository contains the engine only. `formic pull` and the first
-> `formic serve` will work once the model repositories are public; until then they answer that the repository was not found.
+> **Formic V2 Flash is published on Hugging Face: [Ulycorp/Formic-V2-Flash](https://huggingface.co/Ulycorp/Formic-V2-Flash).**
+> `formic pull` and the first `formic serve` download it from there. Formic V1 and V1.5 are not published yet: for them these
+> commands answer that the repository was not found.
 
 ## Requirements
 
@@ -245,7 +246,7 @@ Problems and their fixes: [`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md).
 
 ## Current limits
 
-- The model weights are not published yet (see [Models](#models)).
+- Formic V1 and V1.5 are not published yet (see [Models](#models)).
 - Formic V2 Flash does not yet serve `logprobs`, repetition / presence / frequency penalties, `logit_bias`, JSON-constrained
   output, video or audio. Such a request is refused with a clear message.
 - macOS is not available yet (the Mac version is coming very soon). Windows is supported through WSL 2.
