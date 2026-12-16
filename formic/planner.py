@@ -125,7 +125,15 @@ def cgroup_memory():
         return best
     lim = read("/sys/fs/cgroup/memory/memory.limit_in_bytes"); cur = read("/sys/fs/cgroup/memory/memory.usage_in_bytes")     # cgroup v1
     try:
-        if lim and int(lim) < (1 << 60): return int(lim), max(0, int(lim) - int(cur or 0))
+        if lim and int(lim) < (1 << 60):
+            # the file pages count as available here too: the usage of v1 includes the page cache, and once the model is read a
+            # rented pod (vast.ai, 16 Dec.: limit 91.7 GB, usage 89.4 of which 84 GB of cache) showed 2.2 GB free -- every expert
+            # of the cache tier then went "on demand" and the prompts were read pass by pass (90 tokens/s instead of 1 500)
+            files = 0
+            for line in (read("/sys/fs/cgroup/memory/memory.stat") or "").splitlines():
+                a = line.split()
+                if len(a) == 2 and a[0] in ("total_active_file", "total_inactive_file"): files += int(a[1])
+            return int(lim), max(0, int(lim) - max(0, int(cur or 0) - files))
     except ValueError:
         pass
     return None

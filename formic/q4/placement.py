@@ -119,6 +119,7 @@ XC_SHARE = 0.5         # share of the VRAM left for the experts given to the cac
                        # 0.35 -> 91.5, 0.5 -> 95, 0.7 -> 91, 0.9 -> 86; limited to 15.5 GB: 0.35 -> 108.5, 0.5 -> 109.4
 XC_MIN_SLOTS = 320     # slots the cache tries to have at least: one layer of a prompt-reading block selects up to 256 experts
 
+FX_MARGIN = 0.8e9      # VRAM left over before every expert goes on the card in F1X4 (plan 'auto', see make_plan)
 HOST_BASE = 4.5e9      # host memory of a loaded engine before any expert is kept there (measured: 3.8 GB on the full model, 2026-12-11)
 
 
@@ -187,7 +188,11 @@ def make_plan(M, kind, counts=None, vram_bytes=None, reserve_bytes=0.7e9, costs=
         if r is None: raise ValueError("the card cannot take a cache of 64 experts")
         r[1].update(other_matrices_bytes=other); return r
     if kind == "auto":
-        if other + sizes[:, :, 0].sum() <= vram_bytes: return None, dict(plan="fx", vram_poids=float(other + sizes[:, :, 0].sum()))
+        # every expert in F1X4 only with FX_MARGIN to spare: the plan fills the card to the byte and what the prompt reading
+        # allocates as it goes (graphs, indexer buffers) is not in the estimate -- an RTX 3090 at a context of 40 960 kept
+        # 0.4 GB by this estimate, loaded at 24 058 MiB and ran out of memory at a 32K prompt (16 Dec.; 0.4 GB of margin was
+        # not enough); the cache plan reads it at ~2 000 tokens/s
+        if other + sizes[:, :, 0].sum() <= vram_bytes - FX_MARGIN: return None, dict(plan="fx", vram_poids=float(other + sizes[:, :, 0].sum()))
         if not unified and sizes.shape[2] > 2:
             # the cache even when nearly every expert would fit on the card: measured 2026-12-12 on an RTX 3090 at the context
             # 'fit' (117 760 positions), the plan without a cache left 207 experts (0.09 % of the uses of the calibration counts)
