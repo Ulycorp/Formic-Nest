@@ -62,8 +62,10 @@ and the tokenizer files. Plan for the full 24.6 GB, plus the cache built on your
 | Software | Python 3.11 or later, `g++` 9 or later (to build the engine core) | |
 
 No CUDA toolkit is needed: the GPU kernels are compiled for your card when a model loads, with the NVRTC library that
-`pip` installs. Without an NVIDIA card the engine can run on the processor, which works but is very slow. **macOS is not
-supported yet**: the Apple Silicon code is in the sources but has not been validated on a Mac for Formic V2 Flash.
+`pip` installs. Without an NVIDIA card the engine can run on the processor, which works but is very slow.
+
+**macOS: coming very soon.** Formic Nest is in beta and runs on NVIDIA GPUs only for now (Windows and Linux). The Mac
+version is in the sources and is being validated on Apple Silicon; until then the engine stops on macOS with a message.
 
 ## Installation
 
@@ -246,7 +248,7 @@ Problems and their fixes: [`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md).
 - The model weights are not published yet (see [Models](#models)).
 - Formic V2 Flash does not yet serve `logprobs`, repetition / presence / frequency penalties, `logit_bias`, JSON-constrained
   output, video or audio. Such a request is refused with a clear message.
-- macOS is not supported yet. Windows is supported through WSL 2.
+- macOS is not available yet (the Mac version is coming very soon). Windows is supported through WSL 2.
 - One exactness check of the development suite fails with non-default GPU launch settings (a conversation restored from a
   checkpoint and continued with another text did not match bit for bit). The default settings pass every check. It is being
   investigated.

@@ -80,6 +80,9 @@ _lib = None
 
 def lib():
     global _lib
+    from . import macos_blocked, MACOS_MESSAGE
+    if macos_blocked():
+        raise RuntimeError(MACOS_MESSAGE)
     if _lib is not None:
         return _lib
     L = ctypes.CDLL(_lib_path())
