@@ -250,9 +250,6 @@ Problems and their fixes: [`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md).
 - Formic V2 Flash does not yet serve `logprobs`, repetition / presence / frequency penalties, `logit_bias`, JSON-constrained
   output, video or audio. Such a request is refused with a clear message.
 - macOS is not available yet (the Mac version is coming very soon). Windows is supported through WSL 2.
-- One exactness check of the development suite fails with non-default GPU launch settings (a conversation restored from a
-  checkpoint and continued with another text did not match bit for bit). The default settings pass every check. It is being
-  investigated.
 
 ## Licence
 
