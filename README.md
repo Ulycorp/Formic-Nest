@@ -1,5 +1,7 @@
 # Formic-Nest
 
+**Website: [formic.ulycorp.com](https://formic.ulycorp.com)** · Model: [Ulycorp/Formic-V2-Flash](https://huggingface.co/Ulycorp/Formic-V2-Flash)
+
 **Formic Nest** is the inference engine of the **Formic** models. It runs them on your own computer and serves them behind
 an OpenAI-compatible API, so that your chat client, coding agent or script can use them like any other endpoint. Nothing is
 sent to a remote service: the only network access is downloading a model.
