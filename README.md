@@ -67,7 +67,8 @@ and the tokenizer files. Plan for the full 24.6 GB, plus the cache built on your
 No CUDA toolkit is needed: the GPU kernels are compiled for your card when a model loads, with the NVRTC library that
 `pip` installs. Without an NVIDIA card the engine can run on the processor, which works but is very slow.
 
-**macOS (Apple Silicon): beta.** The Mac version runs on Metal. It is built with `sh native/build_mac.sh` instead of `sh native/build.sh`. It has been tuned on one machine only (MacBook Pro M5 Max, 128 GB): other chips and smaller memories are not validated yet, and `formic doctor` does not describe the Metal GPU yet. Intel Macs are not supported.
+**macOS: coming very soon.** Formic Nest is in beta and runs on NVIDIA GPUs only for now (Windows and Linux). The Mac
+version is in the sources and is being validated on Apple Silicon; until then the engine stops on macOS with a message.
 
 ## Installation
 
@@ -250,7 +251,7 @@ Problems and their fixes: [`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md).
 - Formic V1 and V1.5 are not published yet (see [Models](#models)).
 - Formic V2 Flash does not yet serve `logprobs`, repetition / presence / frequency penalties, `logit_bias`, JSON-constrained
   output, video or audio. Such a request is refused with a clear message.
-- macOS (Apple Silicon) is a beta, validated on a single machine (M5 Max, 128 GB). Windows is supported through WSL 2.
+- macOS is not available yet (the Mac version is coming very soon). Windows is supported through WSL 2.
 
 ## Licence
 
