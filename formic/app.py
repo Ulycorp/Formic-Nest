@@ -564,9 +564,6 @@ def main(argv=None):
     for s in (sys.stdout, sys.stderr):                           # answers are UTF-8 whatever the console's code page
         try: s.reconfigure(encoding="utf-8", errors="replace")
         except (AttributeError, ValueError): pass
-    from . import macos_blocked, MACOS_MESSAGE
-    if macos_blocked():
-        print(f"formic {__version__}: {MACOS_MESSAGE}", file=sys.stderr); return 1
     ap = build_parser(); a = ap.parse_args(argv)
     if not getattr(a, "fn", None): ap.print_help(); return 0
     try:
