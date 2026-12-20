@@ -64,6 +64,44 @@ def sample_topk_p(v, ix, temperature, top_p, min_p, u):
     return int(idx[k]), float(p[k])
 
 
+# ---- Gumbel coupling of the drafts (FORMIC_SAMPLER=gumbel). A token is drawn as the argmax of log p + G over the candidates,
+# G a Gumbel noise fixed per (generation, position, token id): exactly the law p (the Gumbel-max trick), whatever the drafts. A
+# draft is the same argmax over the MTP block's law q, with the same noise: the two agree as often as the laws allow, where
+# reading them at the same uniform on their cumulative probabilities (the "rank" coupling, sample_topk) loses whenever the two
+# laws order or weigh their candidates a little differently. Measured on an Apple M5 Max, Formic V2 Flash, sampled writing, 724
+# first drafts on 6 texts: accepted 72.3 % (rank) -> 77.1 % (Gumbel); the best any coupling can reach is 78.1 % (sum of min(p, q)).
+# The tokens stay those of the decoding without drafts; a seed gives another text than with the rank coupling (the same law).
+_GM1, _GM2 = np.uint64(0x9E3779B97F4A7C15), np.uint64(0xD1B54A32D192ED03)
+
+
+def _gumbel(key, i, toks):
+    """Gumbel noise of the tokens `toks` at position i of the generation `key` (splitmix64 of the three: no state, no order)"""
+    with np.errstate(over="ignore"):
+        x = np.uint64(key) + np.uint64(i) * _GM1 + np.asarray(toks, dtype=np.uint64) * _GM2
+        x = (x ^ (x >> np.uint64(30))) * np.uint64(0xBF58476D1CE4E5B9); x = (x ^ (x >> np.uint64(27))) * np.uint64(0x94D049BB133111EB); x ^= x >> np.uint64(31)
+    u = ((x >> np.uint64(11)).astype(np.float64) + 0.5) / 9007199254740992.0
+    return -np.log(-np.log(u))
+
+
+def sample_topk_g(v, ix, temperature, top_p, min_p, key, i):
+    """The token of position i drawn from the law of sample_topk by the Gumbel-max trick (noise _gumbel(key, i, token)), and its
+    probability under that law."""
+    z = v.astype(np.float64) / temperature; p = np.exp(z - z[0]); p /= p.sum(); idx = ix
+    if top_p < 1.0:
+        c = np.cumsum(p); keep = min(int(np.searchsorted(c, top_p) + 1), len(p)); idx, p = idx[:keep], p[:keep] / p[:keep].sum()
+    if min_p > 0:
+        keep = p >= min_p * p[0]; idx, p = idx[keep], p[keep] / p[keep].sum()
+    with np.errstate(divide="ignore"):
+        k = int(np.argmax(np.log(p) + _gumbel(key, i, idx)))
+    return int(idx[k]), float(p[k])
+
+
+def sampler_kind():
+    """'gumbel' or 'rank' (FORMIC_SAMPLER). Default: gumbel on macOS (measured there), rank elsewhere (the texts of a seed unchanged)."""
+    v = os.environ.get("FORMIC_SAMPLER", "").strip().lower()
+    return v if v in ("gumbel", "rank") else ("gumbel" if sys.platform == "darwin" else "rank")
+
+
 def _generation_topk(m, S, new_in, max_new, temperature, top_p, top_k, min_p, rng, depth, stop, on_token, draft_fn, cut, room, cancel=None, draft_min_prob=0.0, drafter=None):
     """Sampled decoding with 0 < top_k <= TOPK_DEVICE: the engine returns the top_k best logits of each row (selected on the
     device), the tokens are drawn here. Token i of the output is always sample_topk(its row, U[i]) with U[i] the i-th uniform
@@ -73,9 +111,13 @@ def _generation_topk(m, S, new_in, max_new, temperature, top_p, top_k, min_p, rn
     drafter (formic.q4.dflash.Drafter): the drafts come from it instead (up to `depth`, at most 7), each drawn from its selector
     with the uniform of its position -- the same coupling, the same exactness."""
     U = []
-    def draw_p(v, ix, i):
-        while len(U) <= i: U.append(float(rng.random()))
-        return sample_topk_p(v, ix, temperature, top_p, min_p, U[i])
+    if sampler_kind() == "gumbel":                           # (the Gumbel coupling: see sample_topk_g)
+        gkey = int(rng.integers(0, 2 ** 63 - 1))
+        def draw_p(v, ix, i): return sample_topk_g(v, ix, temperature, top_p, min_p, gkey, i)
+    else:
+        def draw_p(v, ix, i):
+            while len(U) <= i: U.append(float(rng.random()))
+            return sample_topk_p(v, ix, temperature, top_p, min_p, U[i])
     def draw(v, ix, i): return draw_p(v, ix, i)[0]
     def drafts(row0, toks, base):
         """MTP entries of the rows whose next tokens are toks; then up to `depth` drafts of the tokens base, base + 1, ..."""
