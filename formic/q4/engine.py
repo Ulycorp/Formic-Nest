@@ -96,13 +96,39 @@ def sample_topk_g(v, ix, temperature, top_p, min_p, key, i):
     return int(idx[k]), float(p[k])
 
 
+class ContextLookup:
+    """Drafts taken from the context (prompt lookup): the tokens that followed the last occurrence of the last N tokens of the
+    context (prompt + what was written). A draft is checked like any other: the output does not depend on it."""
+    def __init__(self, context, n=3):
+        self.n = n; self.t = []; self.idx = {}
+        self.extend(context)
+
+    def extend(self, toks):
+        n, t, idx = self.n, self.t, self.idx
+        for x in toks:
+            if len(t) >= n: idx[tuple(t[-n:])] = len(t)     # the n-gram ending here is followed by x (at len(t))
+            t.append(int(x))
+
+    def propose(self, k):
+        if k <= 0 or len(self.t) < self.n: return []
+        j = self.idx.get(tuple(self.t[-self.n:]))
+        return self.t[j:j + k] if j is not None else []
+
+
+def lookup_on():
+    """FORMIC_Q4_LOOKUP=1 / 0: drafts taken from the context when they agree with the MTP block's first draft. Default: on on macOS
+    (measured there), off elsewhere."""
+    v = os.environ.get("FORMIC_Q4_LOOKUP", "").strip()
+    return v == "1" if v in ("0", "1") else sys.platform == "darwin"
+
+
 def sampler_kind():
     """'gumbel' or 'rank' (FORMIC_SAMPLER). Default: gumbel on macOS (measured there), rank elsewhere (the texts of a seed unchanged)."""
     v = os.environ.get("FORMIC_SAMPLER", "").strip().lower()
     return v if v in ("gumbel", "rank") else ("gumbel" if sys.platform == "darwin" else "rank")
 
 
-def _generation_topk(m, S, new_in, max_new, temperature, top_p, top_k, min_p, rng, depth, stop, on_token, draft_fn, cut, room, cancel=None, draft_min_prob=0.0, drafter=None):
+def _generation_topk(m, S, new_in, max_new, temperature, top_p, top_k, min_p, rng, depth, stop, on_token, draft_fn, cut, room, cancel=None, draft_min_prob=0.0, drafter=None, context=None):
     """Sampled decoding with 0 < top_k <= TOPK_DEVICE: the engine returns the top_k best logits of each row (selected on the
     device), the tokens are drawn here. Token i of the output is always sample_topk(its row, U[i]) with U[i] the i-th uniform
     of the generator: the output does not depend on the drafts. The drafts are drawn from the MTP block's top-k with the
@@ -125,13 +151,21 @@ def _generation_topk(m, S, new_in, max_new, temperature, top_p, top_k, min_p, rn
             if depth <= 0 or toks[-1] in stop or S.pos + 8 > S.max_ctx: return []
             return drafter.drafts(S, toks[-1], lambda sc, ids, i: draw_p(sc, ids, base + i), n=depth, min_prob=draft_min_prob)
         if not m.mtp_on: return []
+        if lk is not None: lk.extend(toks)
         if depth <= 0: S.spec_feed(row0, toks, 0); return []
         t, joint = draw_p(*S.topk_feed(row0, toks, top_k), base); d = [t]
+        if lk is not None:
+            # the context continues the same way as the MTP block's first draft: its next tokens are taken as the drafts (up to 7,
+            # what a pass holds), instead of chaining the block on itself
+            c = lk.propose(7)
+            if len(c) > 1 and c[0] == t: lstat[0] += 1; return c
         while len(d) < depth and S.mtp_n + 1 <= S.max_ctx and d[-1] not in stop and joint >= draft_min_prob:
             t, p = draw_p(*S.topk_feed(-1, [d[-1]], top_k), base + len(d)); joint *= p; d.append(t)
         if len(d) > 1: S.topk_unchain(len(d) - 1)
         return d
     out = []; fed = []; passes = drafted = accepted = 0
+    # (context: the whole prompt, its last token included; the tokens written are added as they come)
+    lk = ContextLookup(list(context) if context else list(new_in)) if (drafter is None and depth > 0 and lookup_on()) else None; lstat = [0]
     t0 = time.perf_counter()
     v, ix, rows = S.topk_prefill(new_in, top_k); nxt = draw(v, ix, 0)
     dr = drafts(rows - 1, [nxt], 1)
@@ -154,7 +188,7 @@ def _generation_topk(m, S, new_in, max_new, temperature, top_p, top_k, min_p, rn
             if len(out) >= max_new or t in stop: break
     dt = time.perf_counter() - t1
     st = dict(prefill_tokens=len(new_in), prefill_s=t_pre, new_tokens=len(out), decode_s=dt, decode_tok_s=(len(out) - 1) / dt if dt > 0 and len(out) > 1 else 0.0,
-              passes=passes, drafted=drafted, accepted=accepted, tokens_per_pass=(len(out) - 1) / max(1, passes),
+              passes=passes, drafted=drafted, accepted=accepted, tokens_per_pass=(len(out) - 1) / max(1, passes), lookup_passes=lstat[0],
               finish="stop" if out[-1] in stop else "cancelled" if (cancel and cancel()) else "length", sampler="top-k on the device")
     return out, st, fed
 
@@ -175,7 +209,7 @@ def run_generation(m, S, new_in, max_new, *args, **kw):
     return out, st, fed
 
 
-def _run_generation(m, S, new_in, max_new, temperature=0.0, top_p=1.0, top_k=0, min_p=0.0, seed=None, depth=1, stop=(), on_token=None, draft_fn=None, cancel=None, draft_min_prob=0.0, drafter=None):
+def _run_generation(m, S, new_in, max_new, temperature=0.0, top_p=1.0, top_k=0, min_p=0.0, seed=None, depth=1, stop=(), on_token=None, draft_fn=None, cancel=None, draft_min_prob=0.0, drafter=None, context=None):
     """The decoding loop on a model and a state (formic.q4.native): feed new_in, then generate up to max_new tokens.
     Greedy (temperature <= 0) or sampled; with the MTP block, `depth` drafts are verified per pass: a pass on [next token]
     + drafts gives the logits of every position, the tokens are chosen row after row (argmax, or one draw of the generator
@@ -187,7 +221,7 @@ def _run_generation(m, S, new_in, max_new, temperature=0.0, top_p=1.0, top_k=0, 
     cut = lambda d: d[:next((i + 1 for i, t in enumerate(d) if t in stop), len(d))]        # nothing is fed after a stop token
     room = lambda: max(0, S.max_ctx - S.pos - 2)
     if not greedy and 0 < top_k <= TOPK_DEVICE and top_k <= m.vocab:
-        return _generation_topk(m, S, new_in, max_new, temperature, top_p, top_k, min_p, rng, depth, stop, on_token, draft_fn, cut, room, cancel, draft_min_prob, drafter)
+        return _generation_topk(m, S, new_in, max_new, temperature, top_p, top_k, min_p, rng, depth, stop, on_token, draft_fn, cut, room, cancel, draft_min_prob, drafter, context)
     t0 = time.perf_counter()
     mdepth = 0 if drafter is not None else depth                      # MTP drafts only without the drafter
     argmax_draw = lambda sc, ids, i: (int(ids[0]), 1.0)
@@ -603,7 +637,7 @@ class Q4Engine:
         new_in = ids[len(self.fed):]; reused = len(self.fed)
         if len(ids) + 2 > self.ctx: raise ValueError(f"prompt of {len(ids)} tokens for a context of {self.ctx}")
         self.m.set_spec(min_prob=min_prob)
-        out, st, fed = run_generation(self.m, self.S, new_in, max_new, temperature, top_p, top_k, min_p, seed, depth, stop, on_token, draft_min_prob=min_prob, drafter=self.drafter)
+        out, st, fed = run_generation(self.m, self.S, new_in, max_new, temperature, top_p, top_k, min_p, seed, depth, stop, on_token, draft_min_prob=min_prob, drafter=self.drafter, context=ids)
         self.fed = ids + fed; st.update(prompt_tokens=len(ids), prefix_reused=reused)
         return out, st
 

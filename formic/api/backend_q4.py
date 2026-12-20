@@ -673,7 +673,7 @@ class Q4Backend:
             if self.parallel == 1: self.m.set_spec(min_prob=self.min_prob if depth else 0.0)   # parallel: set once at load (shared by the requests)
             out, stt, fed = run_generation(self.m, S, [ids[-1]], max_new, samp["temperature"], samp["top_p"], samp["top_k"], samp["min_p"], seed, depth,
                                            stop_ids, on_token, cancel=lambda: parser.stopped or cancelled(), draft_min_prob=self.min_prob if depth else 0.0,
-                                           drafter=self.eng.drafter)
+                                           drafter=self.eng.drafter, context=ids)
             slot.fed = list(keys) + fed                  # the prompt (keys), then the generated tokens fed during the generation
             slot.gen = len(fed)
         except RuntimeError as ex:
