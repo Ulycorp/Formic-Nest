@@ -302,16 +302,27 @@ __device__ __forceinline__ void fw_unit(const FXJob& J, const int u, const int l
 // (checked for every U in [-256, 255] and every positive fp16 step; with hs <= 0 only the sign of a zero weight can differ,
 // which no a0 / a1 accumulator can see: they start at +0 and an exact zero sum is +0). Same integer BF16 rounding.
 #if FMM_DECF
-#define FMM_W(U) bf16r(__fmaf_rn(__uint_as_float(0x4B400000u + (u32)(U)), hs, fmm_chs))
+#define FMM_W(U) fmm_r3w(__fmaf_rn(__uint_as_float(0x4B400000u + (u32)(U)), hs, fmm_chs))
 #else
-#define FMM_W(U) bf16r(__fmul_rn(__int2float_rn(U), hs))
+#define FMM_W(U) fmm_r3w(__fmul_rn(__int2float_rn(U), hs))
 #endif
 #if FMM_FW
+// FMM_XB (env FORMIC_METAL_XB, default 4): the inputs of FMM_XB tokens requested first, then their products (the same products in the
+// same order; 0 = token after token, each waiting for its own inputs).
+#if FMM_XB
+#define FMM_FW_FMA8(T_) { _Pragma("unroll") for (int t0_ = 0; t0_ < T_; t0_ += FMM_XB) { float4 xa_[FMM_XB], xb_[FMM_XB]; \
+        _Pragma("unroll") for (int u_ = 0; u_ < FMM_XB; u_++) if (t0_ + u_ < T_) { const float4* xx = (const float4*)(xp + (size_t)(t0_ + u_) * ldx); xa_[u_] = __ldg(xx); xb_[u_] = __ldg(xx + 1); } \
+        _Pragma("unroll") for (int u_ = 0; u_ < FMM_XB; u_++) if (t0_ + u_ < T_) { const int t = t0_ + u_; const float4 xa = xa_[u_], xb = xb_[u_]; \
+        a0[t] = __fmaf_rn(wv[0], xa.x, a0[t]); a1[t] = __fmaf_rn(wv[1], xa.y, a1[t]); a0[t] = __fmaf_rn(wv[2], xa.z, a0[t]); a1[t] = __fmaf_rn(wv[3], xa.w, a1[t]); \
+        a0[t] = __fmaf_rn(wv[4], xb.x, a0[t]); a1[t] = __fmaf_rn(wv[5], xb.y, a1[t]); a0[t] = __fmaf_rn(wv[6], xb.z, a0[t]); a1[t] = __fmaf_rn(wv[7], xb.w, a1[t]); } } \
+    xp += 8; }
+#else
 #define FMM_FW_FMA8(T_) { _Pragma("unroll") for (int t = 0; t < T_; t++) { \
         const float4* xx = (const float4*)(xp + (size_t)t * ldx); const float4 xa = __ldg(xx), xb = __ldg(xx + 1); \
         a0[t] = __fmaf_rn(wv[0], xa.x, a0[t]); a1[t] = __fmaf_rn(wv[1], xa.y, a1[t]); a0[t] = __fmaf_rn(wv[2], xa.z, a0[t]); a1[t] = __fmaf_rn(wv[3], xa.w, a1[t]); \
         a0[t] = __fmaf_rn(wv[4], xb.x, a0[t]); a1[t] = __fmaf_rn(wv[5], xb.y, a1[t]); a0[t] = __fmaf_rn(wv[6], xb.z, a0[t]); a1[t] = __fmaf_rn(wv[7], xb.w, a1[t]); } \
     xp += 8; }
+#endif
 template <int T>
 __device__ __noinline__ void fmm_fw_slow_pair(const u32* cw, float hs, const u32* exc, int& ei, int& rec, const float* xp, int ldx,
                                               int lane, int warp, float* a0, float* a1) {
@@ -793,6 +804,449 @@ __device__ void fw_kernel_body(const FXLaunch& Ls) {"""),
     const int t = blockIdx.x, tid = threadIdx.x;
     if (tid == 0) { count[t] = 0; atomicOr(flag, 1); }
 }"""),
+    # ---- Apple M5 Max (2026-12-18): the Gated DeltaNet of the block reading in three kernels (q4_gdp, q4_gdr / q4_gdrf, q4_gdo)
+    # was kept for CUDA; on Metal the single kernel q4_gdn was 24 % of the GPU time of a prompt reading. Same sources: only the
+    # guard changes (the state column in registers, Q4_SREG, is already what q4_gdn does on Metal).
+    # ---- and the dense QSA attention of a stage (q4_gblock_layer, Metal only; not bit-identical, like q4_atc of the Tensor-Core
+    # path): scores of every (row, head) against the keys [0, L) by one product on the matrix units, softmax over the visible
+    # keys here (q4_asd, probabilities written as bf16 in a row of L zeros), values by a second product, output gate (q4_aog).
+    # q4_aqb: the queries as bf16, by kv head ([nkv][rows * rq][hd]).
+    ("Q4_KERNEL_SRC", "#if __CUDA_ARCH__ > 0 && Q4_SREG\nstruct GdpP {", """struct AsdP { const float* Qr; u16* Qb; const float* S; u16* P; const int* vis; const int* nvis; int ldvis; const int* pos; int rows, nh, nkv, hd, L; float scale; };
+extern "C" __global__ void __launch_bounds__(256) q4_aqb(AsdP p) {
+    const int b = blockIdx.x, rq = p.nh / p.nkv, to = b / p.nh, h = b % p.nh, g = h / rq, hq = h % rq, i = threadIdx.x;
+    p.Qb[(((size_t)g * p.rows + to) * rq + hq) * p.hd + i] = (u16)(__float_as_uint(bf16r(p.Qr[((size_t)to * p.nh + h) * p.hd + i])) >> 16);
+}
+extern "C" __global__ void __launch_bounds__(256) q4_asd(AsdP p) {
+    const int b = blockIdx.x, rq = p.nh / p.nkv, to = b / p.nh, h = b % p.nh, g = h / rq, hq = h % rq, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, nw = blockDim.x >> 5;
+    const int e = p.pos[0] + to; const int* vis = p.vis ? p.vis + (size_t)to * p.ldvis : 0; const int nk = vis ? p.nvis[to] : e + 1;
+    const size_t o = (((size_t)g * p.rows + to) * rq + hq) * (size_t)p.L;
+    const float* S = p.S + o; u16* P = p.P + o;
+    __shared__ float ex[Q4_MAXK]; __shared__ float wmx[32]; __shared__ float wsm[32];
+    float mx = -__int_as_float(0x7f800000);
+    for (int r = tid; r < nk; r += blockDim.x) { const float v = __fmul_rn(S[vis ? vis[r] : r], p.scale); ex[r] = v; mx = fmaxf(mx, v); }
+#pragma unroll
+    for (int q = 16; q > 0; q >>= 1) mx = fmaxf(mx, __shfl_sync(0xffffffffu, mx, lane ^ q));
+    if (lane == 0) wmx[warp] = mx;
+    __syncthreads();
+    mx = wmx[0];
+    for (int w = 1; w < nw; w++) mx = fmaxf(mx, wmx[w]);
+    float sm = 0.f;
+    for (int r = tid; r < nk; r += blockDim.x) { const float x = fm_expf(__fsub_rn(ex[r], mx)); ex[r] = x; sm = __fadd_rn(sm, x); }
+#pragma unroll
+    for (int q = 16; q > 0; q >>= 1) sm = __fadd_rn(sm, __shfl_sync(0xffffffffu, sm, lane ^ q));
+    if (lane == 0) wsm[warp] = sm;
+    __syncthreads();
+    float den = wsm[0];
+    for (int w = 1; w < nw; w++) den = __fadd_rn(den, wsm[w]);
+    for (int r = tid; r < nk; r += blockDim.x) P[vis ? vis[r] : r] = (u16)(__float_as_uint(bf16r(__fdiv_rn(ex[r], den))) >> 16);
+}
+struct AogP { const float* O; QRed q; float* core; int ldcore, rows, nh, nkv, hd; };
+extern "C" __global__ void __launch_bounds__(512) q4_aog(AogP p) {
+    const int b = blockIdx.x, rq = p.nh / p.nkv, to = b / p.nh, h = b % p.nh, g = h / rq, hq = h % rq, hd = p.hd, i = threadIdx.x;
+    const float acc = p.O[(((size_t)g * p.rows + to) * rq + hq) * hd + i];
+    const float gate = qred(p.q, to, h * 2 * hd + hd + i);
+    p.core[(size_t)to * p.ldcore + (size_t)h * hd + i] = bf16r(__fmul_rn(bf16r(acc), bf16r(fm_sigmoidf(gate))));
+}
+#if Q4_SREG
+struct GdpP {"""),
+    # ---- the delta rule of the block reading for Apple GPUs (q4_gdrm, the fast one: not bit-identical, as q4_gdrf). q4_gdrf keeps
+    # the 128 values of a state column in one thread: on an Apple M5 Max a launch of 256 tokens took 1.16 ms (4.5 us per token and
+    # layer), a fifth of the GPU time of a prompt reading. Here a column is held by 4 threads of the same SIMD-group (32 values
+    # each, lane = 8 * quarter + column) and the two dot products are reduced by shuffles: 0.18 ms (outils/lab/gdr_lab.py).
+    # Grid: value heads * vd / (8 * SIMD-groups per block); key dimension 128 only (the host checks).
+    ("Q4_KERNEL_SRC", "struct GdoP {", """extern "C" __global__ void __launch_bounds__(256) q4_gdrm(GdrP p) {
+    const int tid = threadIdx.x, lane = tid & 31, sg = tid >> 5, nsg = blockDim.x >> 5, vd = p.vd, kd = p.kd, nv = p.nv, cpg = 8 * nsg, gph = vd / cpg;
+    const int h = blockIdx.x / gph, j = (blockIdx.x - h * gph) * cpg + sg * 8 + (lane & 7), qd = lane >> 3, kh = h / (nv / p.nk), KD = p.nk * kd, NV = nv * vd;
+    __shared__ float qs[Q4_GDR_TB * 128], ks[Q4_GDR_TB * 128];
+    float* Sg = p.ssm + (size_t)h * kd * vd + j + (size_t)(qd * 32) * vd;
+    float Sr[32];
+#pragma unroll
+    for (int i = 0; i < 32; i++) Sr[i] = Sg[(size_t)i * vd];
+    for (int t0 = 0; t0 < p.T; t0 += Q4_GDR_TB) {
+        const int nt = min(Q4_GDR_TB, p.T - t0);
+        __syncthreads();
+        for (int i = tid; i < nt * 128; i += blockDim.x) {
+            const int u = i / 128, c = i - u * 128; const size_t o = (size_t)(t0 + u) * KD + kh * kd + c;
+            qs[i] = p.gq[o]; ks[i] = p.gk[o];
+        }
+        __syncthreads();
+        for (int u = 0; u < nt; u++) {
+            const int t = t0 + u; const float* kk = ks + u * 128 + qd * 32; const float* qq = qs + u * 128 + qd * 32;
+            const float dec = p.gg[((size_t)t * nv + h) * 2], bt = p.gg[((size_t)t * nv + h) * 2 + 1], av = p.gv[(size_t)t * NV + h * vd + j];
+            float k4[4] = { 0.f, 0.f, 0.f, 0.f }, o4[4] = { 0.f, 0.f, 0.f, 0.f };
+#pragma unroll
+            for (int i = 0; i < 32; i++) { Sr[i] *= dec; k4[i & 3] = fmaf(Sr[i], kk[i], k4[i & 3]); }
+            float kv = (k4[0] + k4[1]) + (k4[2] + k4[3]);
+            kv += __shfl_sync(0xffffffffu, kv, lane ^ 8); kv += __shfl_sync(0xffffffffu, kv, lane ^ 16);     // the 4 quarters of the column
+            const float dl = (av - kv) * bt;
+#pragma unroll
+            for (int i = 0; i < 32; i++) { Sr[i] = fmaf(kk[i], dl, Sr[i]); o4[i & 3] = fmaf(Sr[i], qq[i], o4[i & 3]); }
+            float oo = (o4[0] + o4[1]) + (o4[2] + o4[3]);
+            oo += __shfl_sync(0xffffffffu, oo, lane ^ 8); oo += __shfl_sync(0xffffffffu, oo, lane ^ 16);
+            if (qd == 0) p.go[(size_t)t * NV + h * vd + j] = oo;
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 32; i++) Sg[(size_t)i * vd] = Sr[i];
+}
+struct GdoP {"""),
+    # ---- q4_grp on Metal, the starts of the groups and of the pairs of each expert: one thread added the counts of the 256 experts one
+    # after the other (about 10 us of the 18 us of a launch on an Apple M5 Max). FMM_GRPS (env FORMIC_METAL_GRPS, default 1): the
+    # same integer prefix sums inside each SIMD-group by shuffles, then across the SIMD-groups (one thread per expert).
+    ("Q4_KERNEL_SRC", "    if (tid == 0) { int g = 0, q = 0; for (int e = 0; e < p.E; e++) { gb[e] = g; pb[e] = q; g += (cnt[e] + GS - 1) / GS; q += cnt[e]; } p.grp[0] = g; }",
+     """    if (FMM_GRPS && p.E <= (int)blockDim.x) {
+        const int e = tid; const int gq = e < p.E ? (cnt[e] + GS - 1) / GS : 0, cq = e < p.E ? cnt[e] : 0;
+        int gs = gq, cs = cq;                               // inclusive sums inside the SIMD-group
+#pragma unroll
+        for (int o = 1; o < 32; o <<= 1) { const int a = __shfl_up_sync(0xffffffffu, gs, o), b = __shfl_up_sync(0xffffffffu, cs, o); if (lane >= o) { gs += a; cs += b; } }
+        if (lane == 31) { wc[0][warp] = gs; wc[1][warp] = cs; }
+        __syncthreads();
+        int g0 = 0, q0 = 0;
+        for (int w = 0; w < warp; w++) { g0 += wc[0][w]; q0 += wc[1][w]; }
+        if (e < p.E) { gb[e] = g0 + gs - gq; pb[e] = q0 + cs - cq; }
+        if (tid == (int)blockDim.x - 1) p.grp[0] = g0 + gs;
+    } else if (tid == 0) { int g = 0, q = 0; for (int e = 0; e < p.E; e++) { gb[e] = g; pb[e] = q; g += (cnt[e] + GS - 1) / GS; q += cnt[e]; } p.grp[0] = g; }"""),
+    # ---- q4_grp on Metal (no __match_any_sync): every thread scanned the whole pair list for its expert, 1 ms per launch on an
+    # Apple M5 Max with blocks of 2 048 rows (24 576 pairs), 5.5 % of the GPU time of a prompt reading. Here every thread
+    # places its own pairs with a shared atomic counter per expert. The pairs of an expert are then in any order: the result
+    # of a pair does not depend on its place in its group (same weights, same sums).
+    ("Q4_KERNEL_SRC", """    {
+        for (int e = tid; e < p.E; e += blockDim.x) {
+            const int c = cnt[e];
+            if (!c) continue;
+            int j = 0;
+            for (int k = 0; k < p.np && j < c; k++) if (p.sel[k] == e) { pairs[pb[e] + j] = k; j++; }
+        }
+    }
+}""", """    {
+        for (int e = tid; e < p.E; e += blockDim.x) cnt[e] = 0;                 // (the groups are written: the counts become the fill marks)
+        __syncthreads();
+        for (int k = tid; k < p.np; k += blockDim.x) { const int e = p.sel[k]; if (okx[e]) { const int j = atomicAdd(&cnt[e], 1); pairs[pb[e] + j] = k; } }
+    }
+}"""),    # ---- DIAGNOSTIC (FORMIC_Q4_READ_Q8SIM=1, Metal): the inputs of the dense products of the fast reading rounded to 8 bits per
+    # row (255 levels of the row's largest magnitude) before they are written as bf16: what activations in 8-bit integers would
+    # cost in fidelity, measured before any 8-bit path is built. Grid: one block per row.
+    ("Q4_KERNEL_SRC", "// fp32 rows (stride ldx) -> bf16 rows (stride n), the inputs of a cuBLAS product\n", """extern "C" __global__ void __launch_bounds__(256) q4_tobq(const float* X, int ldx, u16* Xb, int n, int rows) {
+    const int r = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, nw = blockDim.x >> 5;
+    __shared__ float wm[8];
+    const float* x = X + (size_t)r * ldx; float mx = 0.f;
+    for (int k = tid; k < n; k += blockDim.x) mx = fmaxf(mx, fabsf(x[k]));
+#pragma unroll
+    for (int q = 16; q > 0; q >>= 1) mx = fmaxf(mx, __shfl_sync(0xffffffffu, mx, lane ^ q));
+    if (lane == 0) wm[warp] = mx;
+    __syncthreads();
+    mx = wm[0];
+    for (int w = 1; w < nw; w++) mx = fmaxf(mx, wm[w]);
+    const float sc = mx > 0.f ? 127.f / mx : 0.f, inv = mx / 127.f;
+    for (int k = tid; k < n; k += blockDim.x) Xb[(size_t)r * n + k] = (u16)(__float_as_uint(bf16r(floorf(x[k] * sc + 0.5f) * inv)) >> 16);
+}
+// fp32 rows (stride ldx) -> bf16 rows (stride n), the inputs of a cuBLAS product
+"""),    # ---- q4_tobf for Apple GPUs: four values per load and one division per four values (the CUDA loop divides per value; on an
+    # Apple M5 Max the conversion was 7 % of the GPU time of a prompt reading). Same values.
+    ("Q4_KERNEL_SRC", "@body:q4_tobf", """{
+    if ((n & 3) == 0 && (ldx & 3) == 0) {
+        const size_t n4 = (size_t)(n >> 2), tot4 = (size_t)rows * n4;
+        for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < tot4; i += (size_t)gridDim.x * blockDim.x) {
+            const size_t r = i / n4, k = (i - r * n4) * 4;
+            const float4 v = __ldg((const float4*)(X + r * ldx + k)); u16* o = Xb + r * n + k;
+            o[0] = (u16)(__float_as_uint(bf16r(v.x)) >> 16); o[1] = (u16)(__float_as_uint(bf16r(v.y)) >> 16);
+            o[2] = (u16)(__float_as_uint(bf16r(v.z)) >> 16); o[3] = (u16)(__float_as_uint(bf16r(v.w)) >> 16);
+        }
+        return;
+    }
+    const size_t tot = (size_t)rows * n;
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < tot; i += (size_t)gridDim.x * blockDim.x) {
+        const size_t r = i / n, k = i - r * n;
+        Xb[i] = (u16)(__float_as_uint(bf16r(X[r * ldx + k])) >> 16);
+    }
+}"""),    # ---- DIAGNOSTIC (FORMIC_Q4_READ_W8SIM=1, Metal): the bf16 copies of the weights rounded to 8 bits per row (255 levels of the
+    # row's largest magnitude), in place: what weights in 8-bit integers would cost. Grid: one block per row.
+    ("Q4_KERNEL_SRC", "// DIAGNOSTIC anchor: 8-bit weights\n", """extern "C" __global__ void __launch_bounds__(256) q4_w8sim(u16* W, int n) {
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, nw = blockDim.x >> 5;
+    __shared__ float wm[8];
+    u16* w = W + ((size_t)blockIdx.x + (size_t)blockIdx.y * gridDim.x) * n; float mx = 0.f;
+    for (int k = tid; k < n; k += blockDim.x) mx = fmaxf(mx, fabsf(q4_bf(w[k])));
+#pragma unroll
+    for (int q = 16; q > 0; q >>= 1) mx = fmaxf(mx, __shfl_sync(0xffffffffu, mx, lane ^ q));
+    if (lane == 0) wm[warp] = mx;
+    __syncthreads();
+    mx = wm[0];
+    for (int i = 1; i < nw; i++) mx = fmaxf(mx, wm[i]);
+    const float sc = mx > 0.f ? 127.f / mx : 0.f, inv = mx / 127.f;
+    for (int k = tid; k < n; k += blockDim.x) w[k] = (u16)(__float_as_uint(bf16r(floorf(q4_bf(w[k]) * sc + 0.5f) * inv)) >> 16);
+}
+"""),    # ---- FX6 unit for Apple GPUs (switch FMM_FW6 = env FORMIC_METAL_FW6, default 1), SAME bits as fw6_unit. The dense products of
+    # Formic V2 Flash (q4_fw6_t*) were 31 % of a decoding pass on an Apple M5 Max and had no Metal variant: the 48 bits of a
+    # block were handled as one 64-bit value and each weight built by an integer -> float conversion and a product. Here the
+    # codes are cut out of two 32-bit words, already doubled, and the weight is one exact fma on the float whose bits are
+    # 0x4B400000 + 2 v + c (FMM_W of the F1X4 unit: (2 v + c) * hs is exact in fp32 -- 13 x 11 significant bits). Same
+    # accumulators, same order (FMM_FW_FMA8), same epilogue.
+    ("Q4_KERNEL_SRC", "template <int T, bool TC = false>\n__device__ __forceinline__ void fw6_unit(const FXJob& J, const int u, const int lane) {",
+     """#define FMM_WB(B_) fmm_r3w(__fmaf_rn(__uint_as_float(B_), hs, fmm_chs))
+#define FMM_FW6_BLK(LO, HI, W_) { \\
+        const int h_ = (W_) >> 2, q_ = (W_) & 3, c_ = (int)((meta >> (W_)) & 1u); \\
+        if (!esc) { \\
+            const int vmin_ = h_ ? ((int)meta >> 21) : ((int)(meta << 11) >> 21); \\
+            const u32 mb_ = 0x4B400000u + (u32)(2 * vmin_ + c_); \\
+            const u32 f0_ = (q_ & 1) ? (((LO) >> 16) | ((HI) << 16)) : (LO), f1_ = (q_ & 1) ? ((HI) >> 16) : ((HI) & 0xffffu); \\
+            wv[0] = FMM_WB(mb_ + ((f0_ << 1) & 126u)); wv[1] = FMM_WB(mb_ + ((f0_ >> 5) & 126u)); wv[2] = FMM_WB(mb_ + ((f0_ >> 11) & 126u)); \\
+            wv[3] = FMM_WB(mb_ + ((f0_ >> 17) & 126u)); wv[4] = FMM_WB(mb_ + ((f0_ >> 23) & 126u)); \\
+            wv[5] = FMM_WB(mb_ + (((f0_ >> 29) & 6u) | ((f1_ & 15u) << 3))); wv[6] = FMM_WB(mb_ + ((f1_ >> 3) & 126u)); wv[7] = FMM_WB(mb_ + ((f1_ >> 9) & 126u)); \\
+        } else { \\
+            const short* e_ = (const short*)(jexc + (size_t)rec * 16) + q_ * 8; \\
+            _Pragma("unroll") for (int i = 0; i < 8; i++) wv[i] = FMM_W(2 * (int)e_[i] + c_); \\
+        } \\
+        FMM_FW_FMA8(T) }
+#define FMM_FW6_ONE(J_) { \\
+        const int p_ = (J_) >> 3, w_ = (J_) & 7, hh_ = w_ >> 2, qq_ = w_ & 3, wi_ = 6 * hh_ + qq_ + (qq_ >> 1); \\
+        if (p_ != cur) { meta = __ldg(base + ((size_t)p_ * 13 + 12) * 32); cur = p_; } \\
+        if ((J_) == j0 || ((J_) & 3) == 0) { esc = (meta >> (8 + hh_)) & 1u; if (esc) { rec = ei; ei++; } } \\
+        u32 lo_ = 0u, hi_ = 0u; \\
+        if (!esc) { lo_ = __ldg(base + ((size_t)p_ * 13 + wi_) * 32); hi_ = __ldg(base + ((size_t)p_ * 13 + wi_ + 1) * 32); } \\
+        FMM_FW6_BLK(lo_, hi_, w_) }
+template <int T, bool TC = false>
+__device__ __forceinline__ void fw6_unit(const FXJob& J, const int u, const int lane) {"""),
+    ("Q4_KERNEL_SRC", "@wrap:fw6_unit:FMM_FW6", """    const int nb = J.n / 8, nseg = J.nseg, sbk = J.sbk, ldx = J.ldx;
+    const int tile = u / nseg, seg = u - tile * nseg;
+    const int row = 32 * tile + lane; const bool active = row < J.m;
+    const float hs = active ? J.hs[row] : 0.f;
+    const float fmm_chs = __fmul_rn(-12582912.0f, hs);       // exact: FMM_W
+    int ei = active ? (int)J.excb[(size_t)row * nseg + seg] : 0, rec = 0;
+    const u32* base = J.data + (size_t)tile * J.npairs * 13 * 32 + lane;
+    float a0[T], a1[T];
+#pragma unroll
+    for (int t = 0; t < T; t++) { a0[t] = 0.f; a1[t] = 0.f; }
+    const int j0 = seg * sbk, j1 = min(nb, j0 + sbk);
+    const float* xp = J.X + 8 * j0;
+    u32 meta = 0; int cur = -1; bool esc = false;
+    const u32* jexc = J.exc;                                 // (the macros name locals only: the Metal translation rewrites J)
+    float wv[8];
+    int j = j0;
+    for (; j < j1 && (j & 7); j++) FMM_FW6_ONE(j)
+    const int jp = j + ((j1 - j) & ~7);
+    u32 nx[13];
+    if (j < jp) {
+        const u32* pb = base + (size_t)(j >> 3) * (13 * 32);
+#pragma unroll
+        for (int k = 0; k < 13; k++) nx[k] = __ldg(pb + k * 32);
+    }
+    for (; j < jp; j += 8) {
+        u32 cw[13];
+#pragma unroll
+        for (int k = 0; k < 13; k++) cw[k] = nx[k];
+        if (j + 8 < jp) {                                           // next pair requested before this one is computed
+            const u32* pb = base + (size_t)((j >> 3) + 1) * (13 * 32);
+#pragma unroll
+            for (int k = 0; k < 13; k++) nx[k] = __ldg(pb + k * 32);
+        }
+        meta = cw[12]; cur = j >> 3;
+#pragma unroll
+        for (int h = 0; h < 2; h++) {
+            esc = (meta >> (8 + h)) & 1u; if (esc) { rec = ei; ei++; }
+#pragma unroll
+            for (int q = 0; q < 4; q++) { const int wi = 6 * h + q + (q >> 1); FMM_FW6_BLK(cw[wi], cw[wi + 1], 4 * h + q) }
+        }
+    }
+    for (; j < j1; j++) FMM_FW6_ONE(j)
+    if (active) {
+#pragma unroll
+        for (int t = 0; t < T; t++) {
+            const float acc = __fadd_rn(a0[t], a1[t]);
+            if (nseg == 1) J.Y[(size_t)t * J.ldy + row] = bf16r(acc);
+            else J.P[((size_t)seg * T + t) * J.m + row] = acc;
+        }
+    }
+"""),    # ---- q4_seg (the FX8 product inside q4_hcu) on Apple GPUs: FMM_SEG = env FORMIC_METAL_SEG, default 1. It kept two pairs of 18 words
+    # ahead of the one it computes (54 words live with the accumulators of the T tokens). 1: each pair read when it is used;
+    # 2: one pair ahead; 0: two pairs, as CUDA. Same words, same operations: same bits. Apple M5 Max: -1 % on a pass.
+    ("Q4_KERNEL_SRC", "    u32 nx[2][18];                                              // the next two pairs are requested before this one is computed\n#pragma unroll\n    for (int a = 0; a < 2; a++) {\n        const u32* pb = base + (size_t)((j0 >> 3) + a) * (18 * 32);\n#pragma unroll\n        for (int w = 0; w < 18; w++) nx[a][w] = j0 + 8 * a < j1 ? __ldg(pb + w * 32) : 0u;\n    }\n    for (int j = j0; j < j1; j += 8) {\n        u32 cw[18];\n#pragma unroll\n        for (int w = 0; w < 18; w++) { cw[w] = nx[0][w]; nx[0][w] = nx[1][w]; }\n        if (j + 16 < j1) {\n            const u32* pb = base + (size_t)((j >> 3) + 2) * (18 * 32);\n#pragma unroll\n            for (int w = 0; w < 18; w++) nx[1][w] = __ldg(pb + w * 32);\n        }\n",
+     """    u32 nx[2][18];
+#pragma unroll
+    for (int a = 0; a < 2; a++) {
+        const u32* pb = base + (size_t)((j0 >> 3) + a) * (18 * 32);
+#pragma unroll
+        for (int w = 0; w < 18; w++) nx[a][w] = (FMM_SEG != 1 && (a == 0 || FMM_SEG == 0) && j0 + 8 * a < j1) ? __ldg(pb + w * 32) : 0u;
+    }
+    for (int j = j0; j < j1; j += 8) {
+        u32 cw[18];
+        if (FMM_SEG == 1) {                                     // each pair read when it is used: 18 words live instead of 54
+            const u32* pb = base + (size_t)(j >> 3) * (18 * 32);
+#pragma unroll
+            for (int w = 0; w < 18; w++) cw[w] = __ldg(pb + w * 32);
+        } else if (FMM_SEG == 2) {                              // one pair ahead: 36 words live
+#pragma unroll
+            for (int w = 0; w < 18; w++) cw[w] = nx[0][w];
+            if (j + 8 < j1) {
+                const u32* pb = base + (size_t)((j >> 3) + 1) * (18 * 32);
+#pragma unroll
+                for (int w = 0; w < 18; w++) nx[0][w] = __ldg(pb + w * 32);
+            }
+        } else {
+#pragma unroll
+            for (int w = 0; w < 18; w++) { cw[w] = nx[0][w]; nx[0][w] = nx[1][w]; }
+            if (j + 16 < j1) {
+                const u32* pb = base + (size_t)((j >> 3) + 2) * (18 * 32);
+#pragma unroll
+                for (int w = 0; w < 18; w++) nx[1][w] = __ldg(pb + w * 32);
+            }
+        }
+"""),
+    # ---- q4_seg, the products: the 8 inputs of each token were read one by one between the products (8 T waits per block of 8
+    # weights: on an Apple M5 Max q4_hcu took 10 us for 1 token and 35 us for 4). FMM_SEGX (env FORMIC_METAL_SEGX, default 1): the
+    # inputs of the T tokens first, then the same products in the same order; and the weights rounded with fmm_r3 (FMM_VK). Same bits.
+    ("Q4_KERNEL_SRC", "#pragma unroll\n                for (int i = 0; i < 8; i++) wv[i] = bf16r(uf[i]);\n#pragma unroll\n                for (int t = 0; t < T; t++) {\n                    const float* xx = xp + (size_t)t * ldx;\n                    a0[t] = __fmaf_rn(wv[0], xx[0], a0[t]); a1[t] = __fmaf_rn(wv[1], xx[1], a1[t]);\n                    a0[t] = __fmaf_rn(wv[2], xx[2], a0[t]); a1[t] = __fmaf_rn(wv[3], xx[3], a1[t]);\n                    a0[t] = __fmaf_rn(wv[4], xx[4], a0[t]); a1[t] = __fmaf_rn(wv[5], xx[5], a1[t]);\n                    a0[t] = __fmaf_rn(wv[6], xx[6], a0[t]); a1[t] = __fmaf_rn(wv[7], xx[7], a1[t]);\n                }\n",
+     """#pragma unroll
+                for (int i = 0; i < 8; i++) wv[i] = fmm_r3(uf[i]);
+                if (FMM_SEGX) {                                 // the inputs of the T tokens requested first, then the products (same order)
+                    float xv[T][8];
+#pragma unroll
+                    for (int t = 0; t < T; t++) {
+                        const float* xx = xp + (size_t)t * ldx;
+#pragma unroll
+                        for (int i = 0; i < 8; i++) xv[t][i] = xx[i];
+                    }
+#pragma unroll
+                    for (int t = 0; t < T; t++) {
+                        a0[t] = __fmaf_rn(wv[0], xv[t][0], a0[t]); a1[t] = __fmaf_rn(wv[1], xv[t][1], a1[t]);
+                        a0[t] = __fmaf_rn(wv[2], xv[t][2], a0[t]); a1[t] = __fmaf_rn(wv[3], xv[t][3], a1[t]);
+                        a0[t] = __fmaf_rn(wv[4], xv[t][4], a0[t]); a1[t] = __fmaf_rn(wv[5], xv[t][5], a1[t]);
+                        a0[t] = __fmaf_rn(wv[6], xv[t][6], a0[t]); a1[t] = __fmaf_rn(wv[7], xv[t][7], a1[t]);
+                    }
+                } else {
+#pragma unroll
+                for (int t = 0; t < T; t++) {
+                    const float* xx = xp + (size_t)t * ldx;
+                    a0[t] = __fmaf_rn(wv[0], xx[0], a0[t]); a1[t] = __fmaf_rn(wv[1], xx[1], a1[t]);
+                    a0[t] = __fmaf_rn(wv[2], xx[2], a0[t]); a1[t] = __fmaf_rn(wv[3], xx[3], a1[t]);
+                    a0[t] = __fmaf_rn(wv[4], xx[4], a0[t]); a1[t] = __fmaf_rn(wv[5], xx[5], a1[t]);
+                    a0[t] = __fmaf_rn(wv[6], xx[6], a0[t]); a1[t] = __fmaf_rn(wv[7], xx[7], a1[t]);
+                }
+                }
+"""),
+    # ---- FMM_VK: the weights decoded two by two (bf16x2: an integer times the row's step) rounded with fmm_r3 (prelude)
+    ("FV2_KERNEL_SRC", "    ra = bf16r(a); rb = bf16r(b);", "#if FMM_VK & 2\n    ra = fmm_r3(a); rb = fmm_r3(b);\n#else\n    ra = bf16r(a); rb = bf16r(b);\n#endif"),
+    # ---- the grouped F1X4 unit (fwg_unit: an expert decoded once for the tokens of a pass that selected it) for Apple GPUs
+    # (switch FMM_FWG = env FORMIC_METAL_FWG, default 1), SAME bits. It had kept the generic decode: on an Apple M5 Max a grouped
+    # decode cost about 2.5 times a decode of q4_fwm, so that grouping lost although a third to a half of the expert decodes of
+    # an MTP pass are redundant (outils/lab/expert_sharing.py). Here: the decode of the Metal fw_unit (FMM_W, no divergence on
+    # the escapes), the products of the group's tokens on their own rows, and units of 3 and 6 tokens (a group of 3 ran the
+    # unit of 4).
+    ("Q4_KERNEL_SRC", "// fw_unit (F1X4) for the tokens of one group\ntemplate <int T, bool TC>\n__device__ __forceinline__ void fwg_unit(const FXJob& J, const MkP& p, const Q4GrpE& ge, const int* pairs, const int u, const int lane, const int warp) {",
+     """#if FMM_XB
+#define FMM_FWG_FMA8(T_) { _Pragma("unroll") for (int t0_ = 0; t0_ < T_; t0_ += FMM_XB) { float4 xa_[FMM_XB], xb_[FMM_XB]; \\
+        _Pragma("unroll") for (int u_ = 0; u_ < FMM_XB; u_++) if (t0_ + u_ < T_) { const float4* xx = (const float4*)(Xp + xo[t0_ + u_]); xa_[u_] = __ldg(xx); xb_[u_] = __ldg(xx + 1); } \\
+        _Pragma("unroll") for (int u_ = 0; u_ < FMM_XB; u_++) if (t0_ + u_ < T_) { const int t = t0_ + u_; const float4 xa = xa_[u_], xb = xb_[u_]; \\
+        a0[t] = __fmaf_rn(wv[0], xa.x, a0[t]); a1[t] = __fmaf_rn(wv[1], xa.y, a1[t]); a0[t] = __fmaf_rn(wv[2], xa.z, a0[t]); a1[t] = __fmaf_rn(wv[3], xa.w, a1[t]); \\
+        a0[t] = __fmaf_rn(wv[4], xb.x, a0[t]); a1[t] = __fmaf_rn(wv[5], xb.y, a1[t]); a0[t] = __fmaf_rn(wv[6], xb.z, a0[t]); a1[t] = __fmaf_rn(wv[7], xb.w, a1[t]); \\
+        xo[t] += 8; } } }
+#else
+#define FMM_FWG_FMA8(T_) { _Pragma("unroll") for (int t = 0; t < T_; t++) { \\
+        const float4* xx = (const float4*)(Xp + xo[t]); const float4 xa = __ldg(xx), xb = __ldg(xx + 1); \\
+        a0[t] = __fmaf_rn(wv[0], xa.x, a0[t]); a1[t] = __fmaf_rn(wv[1], xa.y, a1[t]); a0[t] = __fmaf_rn(wv[2], xa.z, a0[t]); a1[t] = __fmaf_rn(wv[3], xa.w, a1[t]); \\
+        a0[t] = __fmaf_rn(wv[4], xb.x, a0[t]); a1[t] = __fmaf_rn(wv[5], xb.y, a1[t]); a0[t] = __fmaf_rn(wv[6], xb.z, a0[t]); a1[t] = __fmaf_rn(wv[7], xb.w, a1[t]); \\
+        xo[t] += 8; } }
+#endif
+// fw_unit (F1X4) for the tokens of one group
+template <int T, bool TC>
+__device__ __forceinline__ void fwg_unit(const FXJob& J, const MkP& p, const Q4GrpE& ge, const int* pairs, const int u, const int lane, const int warp) {"""),
+    ("Q4_KERNEL_SRC", "            if (ge.c == 1) fwg_unit<1, false>(J, p, ge, pairs, u, lane, warp); else if (ge.c == 2) fwg_unit<2, false>(J, p, ge, pairs, u, lane, warp);\n            else if (ge.c <= 4) fwg_unit<4, false>(J, p, ge, pairs, u, lane, warp); else fwg_unit<8, false>(J, p, ge, pairs, u, lane, warp);",
+     """            if (ge.c == 1) fwg_unit<1, false>(J, p, ge, pairs, u, lane, warp); else if (ge.c == 2) fwg_unit<2, false>(J, p, ge, pairs, u, lane, warp);
+            else if (ge.c == 3) fwg_unit<3, false>(J, p, ge, pairs, u, lane, warp); else if (ge.c == 4) fwg_unit<4, false>(J, p, ge, pairs, u, lane, warp);
+            else if (ge.c <= 6) fwg_unit<6, false>(J, p, ge, pairs, u, lane, warp); else fwg_unit<8, false>(J, p, ge, pairs, u, lane, warp);"""),
+    ("Q4_KERNEL_SRC", "@wrap:fwg_unit:FMM_FWG", """    const int nb = J.n / 8, nseg = J.nseg, sbk = J.sbk;
+    const int tile = u / nseg, seg = u - tile * nseg;        // (the merged units belong to the Tensor Cores)
+    const int row = 32 * tile + lane; const bool active = row < J.m;
+    const float hs = active ? J.hs[row] : 0.f;
+    const float fmm_chs = __fmul_rn(-12582912.0f, hs);       // exact: FMM_W
+    const u32* base = J.data + (size_t)tile * J.npairs * 9 * 32 + lane;
+    const float* Xp = p.X;
+    size_t xo[T]; float a0[T], a1[T], dacc[1][2][4];
+#pragma unroll
+    for (int t = 0; t < T; t++) {
+        const int k = pairs[ge.s + (t < ge.c ? t : 0)];
+        xo[t] = (size_t)(p.xpair ? k : k / p.KK) * p.ldx + 8 * (size_t)(seg * sbk); a0[t] = 0.f; a1[t] = 0.f;
+    }
+    int ei = active ? (int)J.excb[(size_t)row * nseg + seg] : 0, rec = 0;
+    const int j0 = seg * sbk, j1 = min(nb, j0 + sbk);
+    u32 meta = 0; int cur = -1; bool esc = false;
+    auto one = [&](const int j) {
+        const int pq = j >> 3, w = j & 7, h = w >> 2;
+        if (pq != cur) { meta = __ldg(base + ((size_t)pq * 9 + 8) * 32); cur = pq; }
+        if (j == j0 || (j & 3) == 0) { esc = (meta >> (24 + h)) & 1u; if (esc) { rec = ei; ei++; } }
+        const int c = (int)((meta >> (16 + w)) & 1u);
+        u32 pk[FMM_PK];
+        if (!esc) fw_dec(__ldg(base + ((size_t)pq * 9 + w) * 32), 2 * (int)(signed char)((meta >> (8 * h)) & 255u) + c, hs, pk);
+        else fw_dec_esc((const signed char*)(J.exc + (size_t)rec * 8) + (w & 3) * 8, c, hs, pk);
+        grp_prod_pk<T, false>(p.X, pk, lane, warp, ge.c, xo, a0, a1, dacc);
+    };
+    int j = j0;
+    for (; j < j1 && (j & 7); j++) one(j);
+    const int jp = j + ((j1 - j) & ~7);
+    u32 nx[9];
+    if (j < jp) {
+        const u32* pb = base + (size_t)(j >> 3) * (9 * 32);
+#pragma unroll
+        for (int w = 0; w < 9; w++) nx[w] = __ldg(pb + w * 32);
+    }
+    for (; j < jp; j += 8) {
+        u32 cw[9];
+#pragma unroll
+        for (int w = 0; w < 9; w++) cw[w] = nx[w];
+        if (j + 8 < jp) {
+            const u32* pb = base + (size_t)((j >> 3) + 1) * (9 * 32);
+#pragma unroll
+            for (int w = 0; w < 9; w++) nx[w] = __ldg(pb + w * 32);
+        }
+        meta = cw[8]; cur = j >> 3;
+        if (!__any_sync(0xffffffffu, ((meta >> 24) & 3u) != 0u)) {     // no escaped half in the pair for any lane
+            for (int w = 0; w < 8; w++) {
+                const int off = 2 * (int)(signed char)((meta >> (8 * (w >> 2))) & 255u) + (int)((meta >> (16 + w)) & 1u);
+                float wv[8];
+#pragma unroll
+                for (int i = 0; i < 8; i++) wv[i] = FMM_W(2 * (int)((cw[w] >> (4 * i)) & 15u) + off);
+                FMM_FWG_FMA8(T)
+            }
+            continue;
+        }
+        for (int h = 0; h < 2; h++) {                                  // (as the Metal fw_unit: a select instead of a divergence)
+            const u32 eh = (meta >> (24 + h)) & 1u;
+            if (eh) { rec = ei; ei++; }
+            const int vmin = (int)(signed char)((meta >> (8 * h)) & 255u);
+            if (!__any_sync(0xffffffffu, eh != 0u)) {
+                for (int q = 0; q < 4; q++) {
+                    const int w = 4 * h + q, off = 2 * vmin + (int)((meta >> (16 + w)) & 1u);
+                    float wv[8];
+#pragma unroll
+                    for (int i = 0; i < 8; i++) wv[i] = FMM_W(2 * (int)((cw[w] >> (4 * i)) & 15u) + off);
+                    FMM_FWG_FMA8(T)
+                }
+                continue;
+            }
+            const u32* ep = J.exc + (size_t)rec * 8;
+            for (int q = 0; q < 4; q++) {
+                const int w = 4 * h + q, c = (int)((meta >> (16 + w)) & 1u);
+                const u32 e0 = eh ? __ldg(ep + 2 * q) : 0u, e1 = eh ? __ldg(ep + 2 * q + 1) : 0u;
+                float wv[8];
+#pragma unroll
+                for (int i = 0; i < 8; i++) {
+                    const int ve = (int)(signed char)((((i < 4) ? e0 : e1) >> (8 * (i & 3))) & 255u);
+                    const int v = eh ? ve : vmin + (int)((cw[w] >> (4 * i)) & 15u);
+                    wv[i] = FMM_W(2 * v + c);
+                }
+                FMM_FWG_FMA8(T)
+            }
+        }
+    }
+    for (; j < j1; j++) one(j);
+    if (active) {
+#pragma unroll
+        for (int t = 0; t < T; t++) {
+            if (t >= ge.c) continue;
+            const int k = pairs[ge.s + t]; const float acc = __fadd_rn(a0[t], a1[t]);
+            if (nseg == 1) p.Y[(size_t)k * p.m + row] = bf16r(acc); else p.P[(size_t)k * p.pstride + (size_t)seg * J.m + row] = acc;
+        }
+    }
+"""),
 ]
 
 # ------------------------------------------------------------------------------------------------------- types
@@ -1838,8 +2292,39 @@ def apply_patches(frags):
             if c != 1:
                 raise SystemExit(f"cu2msl: patch for {name} matches {c} times (CUDA source changed? review the Metal port)")
             body = body.replace(old, new)
+        for rx, rep in REWRITES:
+            body, n = rx.subn(rep, body)
+            REWRITE_COUNT[rx.pattern] = REWRITE_COUNT.get(rx.pattern, 0) + n
         out.append((name, fn, body))
     return out
+
+
+# ---- REWRITES: a construct that occurs in many units, rewritten wherever it is found (every fragment). Same operations, same order.
+# The products of a block of 8 weights with the T tokens: each token requested its 8 inputs, waited, and did its products. On Apple
+# GPUs (FMM_XB, see FMM_FW_FMA8) the inputs of FMM_XB tokens are requested first. Checked: at least one match in all (else the CUDA
+# source changed).
+_W = r"(?P<w>\w+)"
+REWRITES = [(re.compile(
+    r"#pragma unroll\n(?P<i>[ \t]*)for \(int t = 0; t < T; t\+\+\) \{\n"
+    r"[ \t]*const float4\* xx = \(const float4\*\)\(xp \+ \(size_t\)t \* ldx\);\n"
+    r"[ \t]*const float4 xa = __ldg\(xx\), xb = __ldg\(xx \+ 1\);\n"
+    r"[ \t]*a0\[t\] = __fmaf_rn\(" + _W + r"\[0\], xa\.x, a0\[t\]\); a1\[t\] = __fmaf_rn\((?P=w)\[1\], xa\.y, a1\[t\]\);\n"
+    r"[ \t]*a0\[t\] = __fmaf_rn\((?P=w)\[2\], xa\.z, a0\[t\]\); a1\[t\] = __fmaf_rn\((?P=w)\[3\], xa\.w, a1\[t\]\);\n"
+    r"[ \t]*a0\[t\] = __fmaf_rn\((?P=w)\[4\], xb\.x, a0\[t\]\); a1\[t\] = __fmaf_rn\((?P=w)\[5\], xb\.y, a1\[t\]\);\n"
+    r"[ \t]*a0\[t\] = __fmaf_rn\((?P=w)\[6\], xb\.z, a0\[t\]\); a1\[t\] = __fmaf_rn\((?P=w)\[7\], xb\.w, a1\[t\]\);\n"
+    r"[ \t]*\}\n"),
+    "#pragma unroll\n\\g<i>for (int t0_ = 0; t0_ < T; t0_ += (FMM_XB ? FMM_XB : 1)) {\n"
+    "\\g<i>    float4 xa_[FMM_XB ? FMM_XB : 1], xb_[FMM_XB ? FMM_XB : 1];\n"
+    "#pragma unroll\n\\g<i>    for (int u_ = 0; u_ < (FMM_XB ? FMM_XB : 1); u_++) if (t0_ + u_ < T) { const float4* xx = (const float4*)(xp + (size_t)(t0_ + u_) * ldx); xa_[u_] = __ldg(xx); xb_[u_] = __ldg(xx + 1); }\n"
+    "#pragma unroll\n\\g<i>    for (int u_ = 0; u_ < (FMM_XB ? FMM_XB : 1); u_++) if (t0_ + u_ < T) {\n"
+    "\\g<i>        const int t = t0_ + u_; const float4 xa = xa_[u_], xb = xb_[u_];\n"
+    "\\g<i>        a0[t] = __fmaf_rn(\\g<w>[0], xa.x, a0[t]); a1[t] = __fmaf_rn(\\g<w>[1], xa.y, a1[t]);\n"
+    "\\g<i>        a0[t] = __fmaf_rn(\\g<w>[2], xa.z, a0[t]); a1[t] = __fmaf_rn(\\g<w>[3], xa.w, a1[t]);\n"
+    "\\g<i>        a0[t] = __fmaf_rn(\\g<w>[4], xb.x, a0[t]); a1[t] = __fmaf_rn(\\g<w>[5], xb.y, a1[t]);\n"
+    "\\g<i>        a0[t] = __fmaf_rn(\\g<w>[6], xb.z, a0[t]); a1[t] = __fmaf_rn(\\g<w>[7], xb.w, a1[t]);\n"
+    "\\g<i>    }\n"
+    "\\g<i>}\n")]
+REWRITE_COUNT = {}
 
 
 def translate_all(frags):
@@ -1910,6 +2395,10 @@ def main():
         dump = sys.argv[sys.argv.index("--dump") + 1]
         os.makedirs(dump, exist_ok=True)
     frags = apply_patches(read_fragments())
+    for rx, _ in REWRITES:
+        if REWRITE_COUNT.get(rx.pattern, 0) < 1:
+            raise SystemExit("cu2msl: a rewrite matches nothing (CUDA source changed? review the Metal port)")
+    print("cu2msl: rewrites applied:", sum(REWRITE_COUNT.values()), file=sys.stderr)
     res, ctx = translate_all(frags)
     prelude = open(os.path.join(HERE, "prelude.metal"), encoding="utf-8").read()
     lines = ["// msl_gen.inc -- GENERATED by native/metal/cu2msl.py from the CUDA kernel sources: DO NOT EDIT.",

@@ -798,6 +798,18 @@ FM_API void fm_q4_state_read_block(void* p, void* s, int rows) { (void)p; ((Q4St
 // indexer keys, group keys, 3D positions): with a checkpoint taken at position n (fm_q4_state_load on the destination), a
 // second conversation starts from the first n tokens of the first one without reading them, and the first one is untouched.
 static bool q4_gfork(Q4Model& m, Q4State& A, Q4State& B, int n);
+// Experts per token of the fast block reading when it differs from the writing's (q4_read_topk; Metal: the prompts read with the
+// model's own 8 experts while the answers are written with 12). The override holds for the calling thread while it enqueues a
+// block (fm_q4_feed): every function of the GPU graph takes its configuration through q4_cfg.
+// (q4_cfg returns a reference: to the model's configuration, or to the calling thread's copy of it while the override holds --
+// a copy per call left dangling pointers behind, 2026-12-18)
+static thread_local fm_q4_config q4_tl_cfg; static thread_local const void* q4_tl_model = nullptr;
+static inline const fm_q4_config& q4_cfg(const Q4Model& m) { return q4_tl_model == (const void*)&m ? q4_tl_cfg : m.c; }
+struct Q4TopkScope {
+    explicit Q4TopkScope(const Q4Model& m, int k) { if (k > 0) { q4_tl_cfg = m.c; q4_tl_cfg.top_k = k; q4_tl_model = (const void*)&m; } }
+    ~Q4TopkScope() { q4_tl_model = nullptr; }
+};
+static int q4_read_topk(const Q4Model& m);
 static int q4_read_block(const Q4Model& m); static int q4_read_block_of(const Q4Model& m, const Q4State& S); static int q4_gblock(Q4Model& m, Q4State& S, const int32_t* tok, int N, const int32_t* nxt); static void q4_gblock_rows(Q4State& S, int ch, bool on);
 static bool q4_gblk_mtp_take(Q4State& S);
 static bool q4_gblock_fits(const Q4Model& m, const Q4State& S, int pos, int N); static int q4_read_layers(const Q4Model& m);
@@ -1272,11 +1284,26 @@ FM_API int fm_q4_feed(void* p, void* s, const int32_t* tokens, int n, int next_t
         // The rows read by blocks are the same whatever the block size: the Tensor-Core reading does not depend on it.
         auto size_at = [&](int left) {                      // sizes kept to a few values (powers of 2 from 64, then 48 / 32 / 16): each new size
             int p2 = 64;                                    // is one more CUDA graph to capture, and a block of 1 024 rows takes long to capture
+#if defined(__APPLE__) && defined(FORMIC_METAL)
+            // Metal: a graph is a recorded command list, cheap to capture, and a small block fills the tiles of the routed
+            // experts badly (1 000 rows as 512 + 256 + 128 + 64 + 32 + 8 were read at 673 tokens/s where whole blocks give
+            // 1 174, Apple M5 Max): what is left goes in one block of whole 64 rows (1 000 = 960 + 32 + 8)
+            if (left >= 64 && left < rb && gpu) return left / 64 * 64;
+#endif
             while (p2 * 2 <= left && p2 * 2 <= rb) p2 *= 2;
             return left >= rb ? rb : left >= 64 ? p2 : left >= 16 ? left / 16 * 16 : 0;
         };
         int N = 0;
         if (rb >= 2 * Q4_TG) N = size_at(n - t0);
+#if defined(__APPLE__) && defined(FORMIC_METAL)
+        if (gpu && N > 64) {    // Metal: a block that crosses the start of the indexer, or a growth of its grid, is refused by q4_gblock
+            // and its rows went by blocks of 64 (a block of 4 096 rows from position 0: 32 blocks of 64 first). Cut it there.
+            const int lim = c.idx_budget + c.idx_group - 1, pos = S.pos; int room = N;
+            if (pos + Q4_TG - 1 < lim) room = std::min(room, lim - pos);
+            { int cap = 4096; const int g0 = (pos + Q4_TG) / c.idx_group + 1; while (cap < g0) cap <<= 1; room = std::min(room, c.idx_group * cap - 1 - pos); }
+            if (room < N && room >= 64) N = room / 64 * 64;
+        }
+#endif
         // several blocks read layer by layer (q4_gsuper): the blocks this loop would read one after the other, up to
         // q4_read_layers rows; the state advances chunk by chunk afterwards, with the MTP entries, as below
         // (from two blocks of any size: a prompt of 2 047 rows with blocks of 1 024 is 1 024 + 512 + 256 + ..., read block by
@@ -1291,7 +1318,7 @@ FM_API int fm_q4_feed(void* p, void* s, const int32_t* tokens, int n, int next_t
                 Ns.push_back(Nb); rows += Nb; u += Nb;
             }
             std::vector<int32_t> nxg(rows); for (int i = 0; i < rows; i++) nxg[i] = t0 + i + 1 < n ? tokens[t0 + i + 1] : next_tok;
-            const int r = Ns.size() >= 2 ? q4_gsuper(m, S, tokens + t0, Ns, m.mtp_on ? nxg.data() : nullptr) : 1;
+            int r = 1; if (Ns.size() >= 2) { Q4TopkScope tk(m, q4_read_topk(m)); r = q4_gsuper(m, S, tokens + t0, Ns, m.mtp_on ? nxg.data() : nullptr); }
             if (r < 0) return -1;
             if (r == 0) {
                 const bool mdone = q4_gblk_mtp_take(S);
@@ -1314,7 +1341,7 @@ FM_API int fm_q4_feed(void* p, void* s, const int32_t* tokens, int n, int next_t
         std::vector<int32_t> nxb;
         while (N) {
             nxb.resize(N); for (int i = 0; i < N; i++) nxb[i] = t0 + i + 1 < n ? tokens[t0 + i + 1] : next_tok;
-            const int r = q4_gblock(m, S, tokens + t0, N, m.mtp_on ? nxb.data() : nullptr);
+            int r; { Q4TopkScope tk(m, q4_read_topk(m)); r = q4_gblock(m, S, tokens + t0, N, m.mtp_on ? nxb.data() : nullptr); }
             if (r < 0) return -1;
             if (r == 0) break;
             N = N > 64 ? 64 : N > 16 ? 16 : 0;

@@ -68,6 +68,25 @@ typedef unsigned int u32;
 #define __fmaf_rn(a, b, c) metal::fma((float)(a), (float)(b), (float)(c))
 #define __frcp_rn(x) (1.0f / (float)(x))
 #define __fsqrt_rn(x) metal::precise::sqrt((float)(x))
+// ---- FMM_VK (env FORMIC_METAL_VK, default 1): the BF16 rounding of a decoded weight (nearest, ties to even) by three
+// floating-point operations instead of the five integer ones of bf16r: g = x * 65537, r = g + (x - g) (Veltkamp's splitting at
+// 16 bits; contraction is off, each operation is rounded once). The same bits for EVERY float32 mantissa and both signs as long as
+// nothing overflows or becomes subnormal (enumerated on the CPU and on the GPU: outils/lab/bf16_round3.py, bf16_round3_gpu.py);
+// a weight is an integer times an fp16 step: far inside. Only -0 differs (+0 here), which no accumulator can see (they start at
+// +0 and an exact zero sum is +0). Apple M5 Max: a SIMD-group runs about 217 million operations per second whatever they are.
+#ifndef FMM_VK
+#define FMM_VK 0
+#endif
+#if FMM_VK
+static inline __attribute__((always_inline)) float fmm_r3(const float x) { const float g = x * 65537.0f; return g + (x - g); }
+#else
+#define fmm_r3(x) bf16r(x)
+#endif
+#if FMM_VK & 1
+#define fmm_r3w(x) fmm_r3(x)
+#else
+#define fmm_r3w(x) bf16r(x)
+#endif
 #define __fdividef(a, b) ((float)(a) / (float)(b))
 #define fmaf(a, b, c) metal::fma((float)(a), (float)(b), (float)(c))
 #define sqrtf(x) metal::precise::sqrt((float)(x))

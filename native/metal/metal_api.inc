@@ -102,3 +102,5 @@ FM_API int fm_metal_available() { return 1; }
 FM_API int fm_metal_device_info(double* out, int n) { return fmm_device_info(out, n); }
 FM_API double fm_metal_bench_alu(int reps) { return fmm_bench_alu(reps); }
 FM_API int fm_metal_settle() { return fmm_settle(); }
+extern "C" int fmm_gemm_info(int*, int);
+FM_API int fm_metal_gemm_info(int* out, int n) { return fmm_gemm_info(out, n); }

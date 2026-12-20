@@ -30,8 +30,16 @@ FORMAT = 2
 SWITCH_ORDER = ["FORMIC_Q4_LIN_WARPS", "FORMIC_Q4_EXP_WARPS", "FORMIC_Q4_PF_LIN_WARPS", "FORMIC_Q4_PF_EXP_WARPS", "FORMIC_Q4_FW_MULT", "FORMIC_Q4_PF_FW_MULT",
                 "FORMIC_Q4_DENSE_MULT", "FORMIC_Q4_LIN_TARGET", "FORMIC_Q4_FW8", "FORMIC_Q4_HCU_WARPS", "FORMIC_Q4_FUSE_HCU", "FORMIC_Q4_GRAPH",
                 "FORMIC_Q4_GDN_BATCH", "FORMIC_Q4_FWV_RA", "FORMIC_Q4_READ_BLOCK", "FORMIC_Q4_READ_GROUP", "FORMIC_Q4_READ_WIDE", "FORMIC_Q4_READ_TC",
-                "FORMIC_Q4_HCU_SPLIT", "FORMIC_Q4_READ_WX", "FORMIC_Q4_READ_ROWS"]
+                "FORMIC_Q4_HCU_SPLIT", "FORMIC_Q4_READ_WX", "FORMIC_Q4_READ_ROWS",
+                # Metal only (fm_q4_gpu_switches gives them on Apple GPUs): the decoding switches written for them, then the kernel variants
+                "FORMIC_Q4_DEC_GROUP", "FORMIC_Q4_GDN_DEC_SPLIT", "FORMIC_Q4_T2AS3",
+                "FORMIC_METAL_XB", "FORMIC_METAL_VK", "FORMIC_METAL_FW", "FORMIC_METAL_FWG", "FORMIC_METAL_FW6", "FORMIC_METAL_NOPF", "FORMIC_METAL_SEGX"]
 COMPILED = ("FORMIC_Q4_GDN_BATCH", "FORMIC_Q4_FWV_RA")             # macros of the kernel source
+
+
+def compiled(name):
+    """a switch that is a macro of the kernel source: one compilation of the module per value (the Metal kernel variants too)"""
+    return name in COMPILED or name.startswith("FORMIC_METAL_")
 # A numerical mode, not a setting: the reading of the prompts on the Tensor Cores (not bit-identical) or with the exact
 # products is the operator's choice (--read-exact). Never explored, never written in a profile, never applied from one.
 MODES = ("FORMIC_Q4_READ_TC",)
@@ -62,11 +70,45 @@ SPACE = [
 ]
 
 
+# Apple GPUs (Metal). The prompts are read on the matrix units (fast reading) whose products and tilings are chosen and checked
+# when the engine loads, and whose size of blocks follows the memory: none of the switches of the reading above acts on them
+# but READ_WIDE, which makes them slower (an Apple M5 Max, 8 000 tokens: 2 500 -> 1 650 tokens/s; the reading of the tuning
+# was exact then, its switches read back turned the fast reading off). Explored here: the switches of the decoding that act on
+# Apple GPUs, and the Metal variants of the kernels (bit-identical, chosen on an M5 Max; another Mac may prefer others), each
+# judged on the writing of the user -- sampled, with the MTP drafts of the engine's default depth. The reading is measured on
+# a prompt of METAL_PREFILL tokens read as `formic serve` reads it, to check that nothing slows it and to report its speed.
+SPACE_METAL = [
+    ("FORMIC_Q4_DEC_GROUP", (0, 2, 3, 4), "decode"),                  # passes of at least this many rows: an expert shared by them decoded once
+    ("FORMIC_Q4_GDN_DEC_SPLIT", (0, 2, 3), "decode"),                 # passes of at least this many rows: Gated DeltaNet by three kernels
+    ("FORMIC_Q4_T2AS3", (0, 1), "decode"),                            # FX6 / FX8 products of a pass of 2 rows by the kernels of 3
+    ("FORMIC_METAL_XB", (0, 2, 4, 8), "decode"),                      # inputs of XB rows requested before their products
+    ("FORMIC_METAL_VK", (0, 3), "decode"),                            # BF16 rounding of the decoded weights in 3 float operations
+    ("FORMIC_METAL_FW", (0, 1), "decode"),                            # the F1X4 unit written for Apple GPUs
+    ("FORMIC_METAL_FWG", (0, 1), "decode"),                           # the grouped F1X4 unit written for Apple GPUs
+    ("FORMIC_METAL_FW6", (0, 1), "decode"),                           # the FX6 unit written for Apple GPUs
+    ("FORMIC_METAL_NOPF", (0, 32), "decode"),                         # F1X4 units of at most this many pairs read without read-ahead
+    ("FORMIC_METAL_SEGX", (0, 1), "decode"),                          # the FX8 product of the hyper-connections: inputs first
+    ("FORMIC_Q4_HCU_SPLIT", (0, 1, 2), "decode"),
+    ("FORMIC_Q4_FUSE_HCU", (0, 1), "decode"),
+    ("FORMIC_Q4_LIN_WARPS", (1, 2, 4, 8), "decode"),
+    ("FORMIC_Q4_EXP_WARPS", (1, 2, 4, 8), "decode"),
+    ("FORMIC_Q4_DENSE_MULT", (8, 16, 32), "decode"),
+    ("FORMIC_Q4_FW_MULT", (1, 2, 4), "decode"),
+]
+METAL_PREFILL = 8192
+METAL_DEPTHS = ((2, 0.5), (3, 0.5), (4, 0.6))                         # beside DEPTH_CONFIGS, the depths around the default of a Mac
+
+
+def on_metal(e):
+    """the engine runs on an Apple GPU (Metal backend)"""
+    return bool(e.gpu) and sys.platform == "darwin"
+
+
 def family(name):
     """the workload that judges a switch: its SPACE entry, else prompt reading for the _PF_ / _READ_ ones. (The final race used
     to look for "_PF_" in the name only: READ_BLOCK / READ_WIDE were judged on decoding and reset -- RTX 3090, 2026-12-10:
     "défauts conservés" with +10.9 % of prompt reading measured.)"""
-    for n, _, w in SPACE:
+    for n, _, w in SPACE + SPACE_METAL:
         if n == name: return w
     return "prefill" if ("_PF_" in name or "_READ_" in name) else "decode"
 COSTS_DEFAULT = (1.0, 4.0, 7.0, 1.0)
@@ -120,7 +162,11 @@ def load_profile(fp, path=None):
         d = json.load(open(p, encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    return d if d.get("format") == FORMAT and d.get("model") == "q4" else None
+    if not (d.get("format") == FORMAT and d.get("model") == "q4"): return None
+    # a Mac profile made before the tuning knew Apple GPUs measured the exact reading and turned the fast one off: it slowed the
+    # reading by a third (READ_WIDE); such a profile is not applied (formic tune makes a new one)
+    if (d.get("machine") or {}).get("os") == "Darwin" and d.get("space") != "metal": return None
+    return d
 
 
 def apply_switches(m, switches, log=None, respect_env=True, compiled=True):
@@ -128,7 +174,7 @@ def apply_switches(m, switches, log=None, respect_env=True, compiled=True):
     done = {}
     for k, v in (switches or {}).items():
         if k not in SWITCH_ORDER or k in MODES or (respect_env and os.environ.get(k)): continue
-        if k in COMPILED and not compiled: continue
+        if globals()["compiled"](k) and not compiled: continue
         m.gpu_option(k, int(v)); done[k] = int(v)
     return done
 
@@ -150,17 +196,18 @@ def _sig(e, tail_tok):
     return hashlib.sha256(np.ascontiguousarray(lg).tobytes()).hexdigest()[:16]
 
 
-def measure_decode(e, ids, n_tokens, depth, seed=1234):
-    """Sampled decoding (the sampler of the model's generation_config), `depth` MTP drafts per pass. -> (tokens / s, signature)"""
-    e.reset(); out, st = e.generate(ids, max_new=n_tokens, seed=seed, depth=depth, reuse=False, stop=(), **_sampling(e))
+def measure_decode(e, ids, n_tokens, depth, seed=1234, min_prob=0.0):
+    """Sampled decoding (the sampler of the model's generation_config), `depth` MTP drafts per pass (chained while their joint
+    probability stays above min_prob). -> (tokens / s, signature)"""
+    e.reset(); out, st = e.generate(ids, max_new=n_tokens, seed=seed, depth=depth, min_prob=min_prob, reuse=False, stop=(), **_sampling(e))
     sig = hashlib.sha256((json.dumps([out, st["passes"], st["drafted"], st["accepted"]]) + _sig(e, out[-1])).encode()).hexdigest()[:16]
     return st["decode_tok_s"], sig, st
 
 
-def measure_prefill(e, toks):
-    """Reading of a prompt of len(toks) tokens. -> (tokens / s, signature)"""
+def measure_prefill(e, toks, chunk=1024):
+    """Reading of a prompt of len(toks) tokens, by slices of `chunk` tokens. -> (tokens / s, signature)"""
     from .engine import feed_prompt
-    e.reset(); t0 = time.perf_counter(); feed_prompt(e.m, e.S, toks[:-1], toks[-1], chunk=1024); s = _sig(e, toks[-1]); dt = time.perf_counter() - t0
+    e.reset(); t0 = time.perf_counter(); feed_prompt(e.m, e.S, toks[:-1], toks[-1], chunk=chunk); s = _sig(e, toks[-1]); dt = time.perf_counter() - t0
     e.fed = []
     return len(toks) / dt, s, dict(seconds=dt)
 
@@ -188,24 +235,33 @@ def _beats(new, old, min_gain):
     return mn >= mo * (1 + min_gain) and q > mo
 
 
-def tune_switches(e, n_tokens=48, prefill_tokens=192, rounds=3, min_gain=0.02, depth=None, log=print, only=None, guard=None, confirm=3):
-    """Coordinate search over SPACE on a loaded engine. Returns dict(switches, start, trace, reference signatures)."""
-    m = e.m; guard = guard or _Guard(); depth = (1 if m.mtp_on else 0) if depth is None else depth
-    ids = _chat_ids(e, PROMPTS[0][1]); long_ids = list(e.tok.encode(LONG_TEXT * 40))[:prefill_tokens]
+def long_tokens(e, n):
+    """n tokens of LONG_TEXT repeated (the prompt of the reading measurements)"""
+    one = list(e.tok.encode(LONG_TEXT)); return (one * (n // max(1, len(one)) + 1))[:n]
+
+
+def tune_switches(e, n_tokens=48, prefill_tokens=192, rounds=3, min_gain=0.02, depth=None, log=print, only=None, guard=None, confirm=3,
+                  min_prob=0.0, space=None, chunk=1024):
+    """Coordinate search over `space` (SPACE) on a loaded engine. Returns dict(switches, start, trace, reference signatures).
+    The decoding is measured with `depth` MTP drafts chained while their joint probability stays above min_prob; the reading by
+    slices of `chunk` tokens."""
+    m = e.m; guard = guard or _Guard(); depth = (1 if m.mtp_on else 0) if depth is None else depth; space = SPACE if space is None else space
+    ids = _chat_ids(e, PROMPTS[0][1]); long_ids = list(e.tok.encode(LONG_TEXT * 40))[:prefill_tokens] if prefill_tokens <= 2000 else long_tokens(e, prefill_tokens)
     info = m.gpu_graph_info(); has_xv = info.get("f1xv", 0) > 0
     start = m.gpu_switches(); cur = dict(start)
     for k, v in cur.items(): m.gpu_option(k, v, compile=False)           # every switch explicit: they no longer follow one another
     m.gpu_option(COMPILED[0], cur[COMPILED[0]], compile=True)
-    work = dict(decode=lambda: measure_decode(e, ids, n_tokens, depth), prefill=lambda: measure_prefill(e, long_ids))
-    warm = dict(decode=lambda: measure_decode(e, ids, 8, depth), prefill=lambda: measure_prefill(e, long_ids))   # the whole prompt: the graph of each block size
-    ref = {}
+    work = dict(decode=lambda: measure_decode(e, ids, n_tokens, depth, min_prob=min_prob), prefill=lambda: measure_prefill(e, long_ids, chunk))
+    warm = dict(decode=lambda: measure_decode(e, ids, 8, depth, min_prob=min_prob), prefill=lambda: measure_prefill(e, long_ids, chunk))   # the whole prompt: the graph of each block size
+    ref = {}; ref_tok_s = {}
     for w in work:
-        warm[w](); sc, sg, _ = work[w](); ref[w] = sg
+        warm[w](); sc, sg, _ = work[w](); ref[w] = sg; ref_tok_s[w] = sc
         log(f"  reference {w}: {sc:.2f} tok/s")
     trace = []; rejected = []
     def setv(name, v):
-        m.gpu_option(name, v, compile=name in COMPILED)
-    for name, cands, w in SPACE:
+        m.gpu_option(name, v, compile=compiled(name))
+    for name, cands, w in space:
+        if name not in cur: continue                                       # (a switch this engine does not give: not on this GPU)
         if only and name not in only: continue
         if name == "FORMIC_Q4_FWV_RA" and not has_xv: continue
         if w == "prefill" and len(long_ids) < 16: continue
@@ -214,6 +270,7 @@ def tune_switches(e, n_tokens=48, prefill_tokens=192, rounds=3, min_gain=0.02, d
         cands = list(dict.fromkeys([cur[name]] + [c for c in cands]))
         runs = {c: [] for c in cands}; bad = set()
         blocked = name in COMPILED                                         # a compiled switch: one compilation per candidate, not per run
+        # (the Metal variants compile in about 2 s and free the old module: their candidates take turns as the others do)
         plan = [[c] * rounds for c in cands] if blocked else [(cands if r % 2 == 0 else cands[::-1]) for r in range(rounds)]
         for seq in plan:
             last = None
@@ -240,17 +297,17 @@ def tune_switches(e, n_tokens=48, prefill_tokens=192, rounds=3, min_gain=0.02, d
         log(f"  {name:<24} {w:<8} " + "  ".join(f"{c}:{med[c]:.2f}" for c in med) + f"   -> {keep}"
             + ("" if keep == cur[name] else f"  (was {cur[name]}, confirmed)") + ("  (difference not confirmed: within the noise)" if confirmed is False else ""))
         cur[name] = keep; setv(name, keep)
-    return dict(switches=cur, start=start, trace=trace, rejected=rejected, ref=ref, ids=ids, long_ids=long_ids, depth=depth)
+    return dict(switches=cur, start=start, trace=trace, rejected=rejected, ref=ref, ref_tok_s=ref_tok_s, ids=ids, long_ids=long_ids, depth=depth, min_prob=min_prob, chunk=chunk)
 
 
 def race(e, configs, workloads, rounds=4, log=print, guard=None):
     """Interleaved race of whole configurations {label: switches}. -> {label: {workload: (median, ci)}}"""
     m = e.m; guard = guard or _Guard(); labels = list(configs); runs = {l: {w: [] for w in workloads} for l in labels}
-    comp = any(configs[a].get(k) != configs[b].get(k) for a in labels for b in labels for k in COMPILED)
+    comp = {k for a in labels for b in labels for k in configs[a] if compiled(k) and configs[a].get(k) != configs[b].get(k)}
     cur = {}
     def use(l):
         for k, v in configs[l].items():
-            if cur.get(k) != v: m.gpu_option(k, v, compile=k in COMPILED and comp); cur[k] = v
+            if cur.get(k) != v: m.gpu_option(k, v, compile=k in comp); cur[k] = v
     for r in range(rounds):
         guard.check()
         for l in (labels if r % 2 == 0 else labels[::-1]):
@@ -266,14 +323,14 @@ DEPTH_CONFIGS = ((0, 0.0), (1, 0.0), (2, 0.0), (3, 0.0), (3, 0.5), (3, 0.75), (5
 def depth_label(d, mp): return str(d) if not mp else f"{d}@{mp:g}"
 
 
-def tune_depth(e, n_tokens=64, rounds=2, configs=DEPTH_CONFIGS, min_gain=0.02, log=print, guard=None, done=None, on_run=None):
+def tune_depth(e, n_tokens=64, rounds=2, configs=DEPTH_CONFIGS, min_gain=0.02, log=print, guard=None, done=None, on_run=None, base=None, texts=None):
     """Sampled decoding of several kinds of text for each (depth, min_prob): the output is the same for all of them (checked);
     the one kept is the fastest on the mean of the texts (depth 1 unless another one is at least min_gain faster). A fixed
     depth d verifies d drafts per pass; with min_prob a further draft is chained only while the product of the probabilities
     of the drafts stays above it. done / on_run: runs already made / called after each run (resumable measurement)."""
     m = e.m; guard = guard or _Guard()
     if not m.mtp_on: return dict(depth=0, min_prob=0.0, table={})
-    sets = [(lab, _chat_ids(e, txt)) for lab, txt in PROMPTS]; runs = list(done or []); ref = {}; same = True
+    sets = list(texts) if texts else [(lab, _chat_ids(e, txt)) for lab, txt in PROMPTS]; runs = list(done or []); ref = {}; same = True
     have = {(r["config"], r["text"], r["round"]) for r in runs}
     for r in runs: ref.setdefault(r["text"], r["tokens"])
     # Text by text: one untimed generation of the whole text first, then the configurations in turn, the order rotating at each
@@ -306,7 +363,8 @@ def tune_depth(e, n_tokens=64, rounds=2, configs=DEPTH_CONFIGS, min_gain=0.02, l
                         drafts_per_pass=round(dr / max(1, ps), 3), acceptance=round(sum(r["accepted"] for r in rs) / max(1, dr), 4),
                         par_texte={k: round(v, 3) for k, v in per.items()})
         log(f"  depth {L:<7}: {mean[(d, mp)]:.2f} tok/s; {table[L]['tokens_per_pass']:.2f} tokens per pass; {table[L]['drafts_per_pass']:.2f} drafts per pass, {100 * table[L]['acceptance']:.0f} % accepted")
-    base = (1, 0.0) if (1, 0.0) in mean else next(iter(mean)); best = max(mean, key=mean.get); keep = best if mean[best] >= mean[base] * (1 + min_gain) else base
+    # (base: the engine's own default -- depth 1 without profile, 3 drafts at 0.5 on a Mac --, kept unless another one is min_gain faster)
+    base = base if base in mean else ((1, 0.0) if (1, 0.0) in mean else next(iter(mean))); best = max(mean, key=mean.get); keep = best if mean[best] >= mean[base] * (1 + min_gain) else base
     if not same: keep = base
     log(f"  -> depth {depth_label(*keep)}" + ("" if same else "  !! outputs differ with the depth"))
     return dict(depth=keep[0], min_prob=keep[1], table=table, same_output=same, runs=[{k: v for k, v in r.items() if k != "tokens"} for r in runs])
@@ -321,12 +379,19 @@ def tune(e, quick=False, log=print, rounds=None, n_tokens=None, write=True, only
     rounds = rounds or (2 if quick else 3); n_tokens = n_tokens or (32 if quick else 48)
     fp = fingerprint(m, e.device); util = _gpu_util()
     log(f"automatic tuning: {fp['gpu']} ({fp['sms']} SMs, {fp['vram_gb']} GB), memory available {_avail_gb() and round(_avail_gb(), 1)} GB, GPU busy {util} %")
-    defaults = dict(m.gpu_switches())
+    defaults = dict(m.gpu_switches()); metal = on_metal(e); d0 = (e.depth_default, e.min_prob_default)
     log("1. GPU kernels (each value is checked bit for bit)")
-    r = tune_switches(e, n_tokens=n_tokens, prefill_tokens=520 if quick else 1040, rounds=rounds, log=log, only=only, guard=guard)
+    if metal:                                                          # Apple GPU: SPACE_METAL, judged on the writing and reading of the user
+        rm = m.read_mode(); chunk = max(256, int(rm.get("block") or 0)); n_tokens = n_tokens if n_tokens > 48 or quick else 64
+        log(f"  Apple GPU: decoding sampled with {depth_label(*d0)} MTP drafts, {n_tokens} tokens; reading of {4096 if quick else METAL_PREFILL} tokens "
+            f"({'matrix units, fast' if rm.get('metal_products') else 'exact'}, blocks of {rm.get('block')} rows)")
+        r = tune_switches(e, n_tokens=n_tokens, prefill_tokens=4096 if quick else METAL_PREFILL, rounds=rounds, log=log, only=only, guard=guard,
+                          depth=d0[0] if m.mtp_on else 0, min_prob=d0[1], space=SPACE_METAL, chunk=chunk)
+    else:
+        r = tune_switches(e, n_tokens=n_tokens, prefill_tokens=520 if quick else 1040, rounds=rounds, log=log, only=only, guard=guard)
     tuned = r["switches"]; changed = {k: v for k, v in tuned.items() if v != defaults.get(k)}
-    work = dict(decode=(lambda: measure_decode(e, r["ids"], n_tokens, r["depth"]), lambda: measure_decode(e, r["ids"], 8, r["depth"])),
-                prefill=(lambda: measure_prefill(e, r["long_ids"]), lambda: measure_prefill(e, r["long_ids"])))
+    work = dict(decode=(lambda: measure_decode(e, r["ids"], n_tokens, r["depth"], min_prob=r["min_prob"]), lambda: measure_decode(e, r["ids"], 8, r["depth"], min_prob=r["min_prob"])),
+                prefill=(lambda: measure_prefill(e, r["long_ids"], r["chunk"]), lambda: measure_prefill(e, r["long_ids"], r["chunk"])))
     verdict = "defaults kept (nothing faster found)"; gain = {}
     if changed:
         log("2. final race: tuned settings against the defaults")
@@ -334,6 +399,8 @@ def tune(e, quick=False, log=print, rounds=None, n_tokens=None, write=True, only
         gain = {w: dict(default=round(res["default"][w][0], 3), tuned=round(res["tuned"][w][0], 3), gain_pct=round(100 * (res["tuned"][w][0] / res["default"][w][0] - 1), 2)) for w in work}
         for w in work: log(f"  {w:<8} default {gain[w]['default']:.2f}  tuned {gain[w]['tuned']:.2f} tok/s  ({gain[w]['gain_pct']:+.1f} %)")
         dec_ok = gain["decode"]["gain_pct"] >= 100 * confirm_gain; pf_ok = gain["prefill"]["gain_pct"] >= 100 * confirm_gain
+        if metal and dec_ok and gain["prefill"]["gain_pct"] < -2.0:     # (Mac: no switch of the reading is explored; one of the writing that slows it is not kept)
+            log(f"  the settings of the writing slow the reading down ({gain['prefill']['gain_pct']:+.1f} %): not kept"); dec_ok = False
         # each family of switches is judged on its own workload (family(): decoding, or prompt reading)
         if not dec_ok or not pf_ok:
             # keep only the family that is confirmed; the other one goes back to its defaults
@@ -346,12 +413,32 @@ def tune(e, quick=False, log=print, rounds=None, n_tokens=None, write=True, only
     for k, v in tuned.items(): m.gpu_option(k, v, compile=False)
     m.gpu_option(COMPILED[0], tuned[COMPILED[0]], compile=True)
     if depth:
-        log("3. depth of the MTP drafts (sampled decoding, three kinds of text)")
-        d = tune_depth(e, n_tokens=48 if quick else 64, rounds=1 if quick else 2, log=log, guard=guard)
-    else: d = dict(depth=1 if m.mtp_on else 0, min_prob=0.0, table=None)
+        log("3. depth of the MTP drafts (sampled decoding, " + ("the five texts of the writing benchmark)" if metal else "three kinds of text)"))
+        cfgs = tuple(dict.fromkeys(DEPTH_CONFIGS + (METAL_DEPTHS if metal else ()) + ((d0,) if m.mtp_on and d0[0] > 0 else ())))
+        if metal:
+            # Apple GPU: the five texts of the writing benchmark (formic.q4.cli, as the user's chat template gives them), 128 tokens each,
+            # 3 % to beat the default. Measured on an M5 Max: on the three short texts of PROMPTS (64 tokens) depth 5@0.75 came out 4.5 %
+            # ahead of 3@0.5, and was 1 % behind on these five texts of 160 tokens (84.4 against 85.5 tokens/s, same tokens).
+            from .cli import BENCH_PROMPTS
+            texts = [(lab, list(e.tok.apply_chat_template([{"role": "user", "content": q}], add_generation_prompt=True))) for lab, q in BENCH_PROMPTS.items()]
+            d = tune_depth(e, n_tokens=64 if quick else 128, rounds=1 if quick else 2, log=log, guard=guard, configs=cfgs, base=d0, texts=texts, min_gain=0.03)
+        else:
+            d = tune_depth(e, n_tokens=48 if quick else 64, rounds=1 if quick else 2, log=log, guard=guard, configs=cfgs, base=d0)
+    else: d = dict(depth=d0[0] if m.mtp_on else 0, min_prob=d0[1], table=None)
+    measured = None
+    if metal:                                                          # what the user will see with this profile (reading measured now, writing from the depth table)
+        log("4. check: reading and writing with the settings kept")
+        measure_prefill(e, r["long_ids"], r["chunk"]); rd = sorted(measure_prefill(e, r["long_ids"], r["chunk"])[0] for _ in range(3))[1]
+        wr = ((d.get("table") or {}).get(depth_label(d["depth"], d.get("min_prob", 0.0))) or {}).get("tok_s")
+        r0 = (r.get("ref_tok_s") or {}).get("prefill") if not changed else None          # (the same settings at the start, GPU still cool)
+        measured = dict(reading_tok_s=round(rd, 1), reading_tok_s_start=round(r0, 1) if r0 else None, reading_tokens=len(r["long_ids"]), minutes=round((time.time() - t0) / 60, 1),
+                        writing_tok_s=wr, writing="sampled, the five texts of the writing benchmark, MTP " + depth_label(d["depth"], d.get("min_prob", 0.0)))
+        log(f"  reading {rd:.0f} tokens/s (prompt of {len(r['long_ids'])} tokens, after {measured['minutes']:.0f} minutes of load)"
+            + (f", {r0:.0f} at the start of the tuning (the GPU slows down when it stays hot)" if r0 else "")
+            + (f"; writing {wr:.1f} tokens/s ({measured['writing']})" if wr else ""))
     prof = dict(format=FORMAT, model="q4", id=fp_id(fp), machine=fp, date=time.strftime("%Y-%m-%d %H:%M:%S"), runtime=qn.lib().fm_version().decode(),
                 switches={k: v for k, v in tuned.items() if k not in MODES}, changed=changed, depth=d["depth"], min_prob=d.get("min_prob", 0.0), costs=None, verdict=verdict, gain=gain, depth_table=d.get("table"),
-                trace=r["trace"], rejected=r["rejected"], exact=(not r["rejected"]) and d.get("same_output", True),
+                trace=r["trace"], rejected=r["rejected"], exact=(not r["rejected"]) and d.get("same_output", True), space="metal" if metal else "cuda", measured=measured,
                 reading=m.read_mode(), context=dict(ctx=e.ctx, placement=(e.placement or {}).get("plan"), experts=(e.placement or {}).get("experts"), mtp=bool(m.mtp_on), quick=bool(quick)),
                 seconds=round(time.time() - t0, 1))
     if extra: prof.update(extra)

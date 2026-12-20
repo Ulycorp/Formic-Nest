@@ -51,7 +51,7 @@ def lib():
             "fm_q4_forward_ids": ([vp, vp, vp, i32, vp, vp, i32, i32], i32),
             "fm_q4_embed_cache": ([vp, ctypes.c_char_p, i32], i32),
             "fm_q4_ple_warm": ([vp, i32], i32), "fm_q4_set_spec": ([vp, f32, i32], None), "fm_q4_set_ondemand": ([vp, ctypes.c_double, ctypes.c_double], None),
-            "fm_q4_set_top_k": ([vp, i32], i32), "fm_q4_blas_keep": ([vp, ctypes.c_double], ctypes.c_double), "fm_q4_set_xcache": ([vp, ctypes.c_double], None), "fm_q4_xc_stats": ([vp, ctypes.POINTER(ctypes.c_double), i32, i32], i32),
+            "fm_q4_set_top_k": ([vp, i32], i32), "fm_q4_blas_keep": ([vp, ctypes.c_double], ctypes.c_double), "fm_q4_mx_keep": ([vp, ctypes.c_double], ctypes.c_double), "fm_q4_set_xcache": ([vp, ctypes.c_double], None), "fm_q4_xc_stats": ([vp, ctypes.POINTER(ctypes.c_double), i32, i32], i32),
             "fm_q4_spec_prefill": ([vp, vp, vp, i32, i32, vp, vp], i32), "fm_q4_spec_step": ([vp, vp, vp, i32, i32, vp, vp, vp], i32),
             "fm_q4_spec_prefill_logits": ([vp, vp, vp, i32, vp], i32),
             "fm_q4_feed": ([vp, vp, vp, i32, i32], i32), "fm_q4_state_read_info": ([vp, vp], i32), "fm_q4_vision_open": ([vp, ctypes.c_char_p, i32], i32), "fm_q4_has_vision": ([vp], i32),
@@ -275,6 +275,15 @@ class Q4Model(qn.Model):
         if r < 0: raise RuntimeError(qn._err())
         return r
 
+    def mx_keep(self, max_bytes):
+        """bf16 copies of the routed experts of whole layers kept on the card for the prompt reading on the matrix units (Metal;
+        up to max_bytes, from the first layer); bytes kept"""
+        f = getattr(lib(), "fm_q4_mx_keep", None)
+        if f is None: return 0.0
+        r = float(f(self.h, float(max_bytes)))
+        if r < 0: raise RuntimeError(qn._err())
+        return r
+
     def set_top_k(self, k):
         """experts per token for every later pass (before the decoding states are first used)"""
         if lib().fm_q4_set_top_k(self.h, int(k)) != 0: raise RuntimeError(qn._err())
@@ -288,7 +297,7 @@ class Q4Model(qn.Model):
     def gpu_switches(self):
         """The switches in force, by environment-variable name (formic.q4.tune)."""
         from .tune import SWITCH_ORDER
-        a = (ctypes.c_int * 32)(); n = lib().fm_q4_gpu_switches(self.h, a, 32)
+        a = (ctypes.c_int * 64)(); n = lib().fm_q4_gpu_switches(self.h, a, 64)
         return {SWITCH_ORDER[i]: int(a[i]) for i in range(min(n, len(SWITCH_ORDER)))}
 
     def read_mode(self):
@@ -297,7 +306,7 @@ class Q4Model(qn.Model):
         a = (ctypes.c_int * 12)()
         if lib().fm_q4_read_mode(self.h, a) != 0: return dict(block=0, wide=0, tensor_cores=False, on_demand=False)
         return dict(block=int(a[0]), wide=int(a[1]), tensor_cores=bool(a[2]), on_demand=bool(a[3]), cublas=bool(a[4] & 2),
-                    cublas_loaded=bool(a[4] & 1), matrix_experts=bool(a[4] & 4), metal_products=bool(a[4] & 8), cublas_products=int(a[5]), engine_products=int(a[6]), layers=int(a[7]),
+                    cublas_loaded=bool(a[4] & 1), matrix_experts=bool(a[4] & 4), metal_products=bool(a[4] & 8), int8_products=bool(a[4] & 16), cublas_products=int(a[5]), engine_products=int(a[6]), layers=int(a[7]),
                     merged_layers=int(a[8]), tiled_layers=int(a[9]), fx68_experts=int(a[10]), fv2_experts=int(a[11]))
 
     def gpu_card(self):

@@ -39,7 +39,7 @@ every image token carries the identity of its image, so a new image never reuses
 
 Not served yet for this model (the request is refused with a clear message): logprobs, repetition / presence / frequency
 penalties, logit_bias, allowed / banned token lists, response_format json_object / json_schema, constrain_tools, video, audio."""
-import os, time, tempfile, threading
+import os, sys, time, tempfile, threading
 from .types import EngineError
 from .output import Q4Output
 
@@ -283,11 +283,27 @@ class Q4Backend:
         """one more side state for the session (up to max_slots; None when the server has none or the device has no room)"""
         if len(sess.slots) >= self.max_slots() or not self.side_ctx or sess.side_failed: return None
         try:
-            st = self.m.new_state(int(self.side_ctx)); st.set_read_block(64)       # half the block buffers of the main state
+            st = self.m.new_state(int(self.side_ctx)); st.set_read_block(self._side_read_block())
             sl = Q4Slot("side" if len(sess.slots) == 1 else f"side{len(sess.slots)}", st, self.side_ctx, True); sess.slots.append(sl)
         except RuntimeError as ex:
             sess.side_failed = True; self.log(f"[prefix] no more decoding states ({len(sess.slots)}): {ex}"); return None
         return sl
+
+    def _side_read_block(self):
+        """Rows per prompt-reading block of a side state: 64 (half the block buffers of the main state on CUDA). On an Apple GPU
+        blocks of 64 rows leave the matrix units of the fast reading: a second conversation was read at 28 tokens/s on an M5 Max
+        (main state: 3 100). There, 2 048 rows (3 070 tokens/s, 5.0 GB of block buffers) or 1 024 (2 780 tokens/s, 4.5 GB) when the
+        GPU has the room for them and 2 GB more, else 64 as before. FORMIC_SIDE_READ_BLOCK sets the rows."""
+        env = os.environ.get("FORMIC_SIDE_READ_BLOCK")
+        if env: return max(0, int(env))
+        if sys.platform != "darwin" or not self.eng.gpu: return 64
+        try:
+            rm = self.m.read_mode(); free = float(self.m.gpu_card()[3])
+            if not rm.get("metal_products"): return 64
+            for rows, need in ((2048, 5.0e9), (1024, 4.5e9)):
+                if free >= need + 2.0e9: return min(rows, int(rm.get("block") or rows))
+        except Exception: pass
+        return 64
 
     def _side(self, sess):
         """the side slot of a session (created at its first use; None when the server has none or the device has no room)"""

@@ -3,7 +3,7 @@ V1.5 (Inkling 2 Mini). The command line is formic/app.py, the model store formic
 formic/host.py."""
 import os as _os
 import sys as _sys
-__version__ = "0.5.4"
+__version__ = "0.5.5"
 # macOS: not available in this beta -- the Mac (Metal) version is written but not validated on a Mac yet. Every entry point
 # stops with this message: the command line (formic.app.main) and the native library (formic.native.lib), through which
 # every model runs. FORMIC_ALLOW_MACOS=1 lifts it, for the validation runs of the Mac version only.

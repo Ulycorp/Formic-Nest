@@ -67,7 +67,7 @@ struct Cmd {
     void* stream = nullptr; void* event = nullptr;
     Func* f = nullptr; unsigned g[3] = { 1, 1, 1 }, b[3] = { 1, 1, 1 }, smem = 0; std::vector<uint8_t> args;
     CUdeviceptr dst = 0, src = 0; const void* hsrc = nullptr; void* hdst = nullptr; size_t n = 0; unsigned val = 0;
-    id<MTLComputePipelineState> pso = nil;
+    id<MTLComputePipelineState> pso = nil; const char* name = "gemm";   // (kind 7: a static label for the profiles)
 };
 struct Graph { std::vector<Cmd> cmds; };
 struct Event { unsigned flags = 0; double t = 0; void* stream = nullptr; bool dirty = false; uint64_t epoch = 0; };
@@ -93,6 +93,16 @@ struct Dev {
     // matrix products on the simdgroup matrices (GEMM_SRC): the cuBLAS calls of the prompt reading served on Metal.
     // gemm_state: 0 not tried, 1 ready (self-test passed), -1 unavailable (compilation, self-test or FORMIC_METAL_GEMM=0)
     id<MTLComputePipelineState> pso_gemm = nil, pso_ggemm = nil; int gemm_state = 0;
+    // grouped products on gathered inputs (GEMM2_SRC): gather_state 0 not tried, 1 ready (self-test passed), -1 unavailable
+    id<MTLComputePipelineState> pso_gather = nil, pso_ggemm2 = nil; int gather_state = 0;
+    // the products on the matrix units through Metal Performance Primitives (MPP_SRC; Metal 4): mpp_state 0 not tried, 1 ready
+    // (compiled, self-test passed), -1 unavailable (older system, compilation, self-test, FORMIC_METAL_MPP=0); pso_mpp[ta][tb]:
+    // element types of A / B (0 fp32, 1 bf16); tiles mpp_tn x mpp_tm by mpp_sg SIMD-groups, grouped: 64 x gmpp_gm by gmpp_sg
+    id<MTLComputePipelineState> pso_mpp[2][2] = { { nil, nil }, { nil, nil } }, pso_gmpp = nil, pso_mpp_nn = nil;
+    // 8-bit products (int8 x int8 on the matrix units): i8_state 0 not tried, 1 ready (self-test passed), -1 unavailable
+    // (no Metal Performance Primitives, self-test, FORMIC_METAL_I8=0)
+    id<MTLComputePipelineState> pso_rowscale = nil, pso_x8q = nil, pso_w8q = nil, pso_gather8 = nil, pso_gemm_i8 = nil, pso_ggemm_i8 = nil; int i8_state = 0;
+    int mpp_state = 0, mpp_tn = 64, mpp_tm = 64, mpp_sg = 4, gmpp_gm = 64, gmpp_sg = 4, mpp_w = 32; double mpp_tflops = 0.0;
     uint64_t n_pso = 0; double t_pso = 0.0;                      // kernel pipelines created (lazily, first launch) and their time
     bool capturing = false; Graph* cap = nullptr;
     int cores = 8; uint64_t total = 0;
@@ -112,6 +122,10 @@ struct Dev {
     // depends on work still pending (earlier work of its own stream, or of another stream through an awaited event); dispatches
     // of independent streams (FORMIC_INK_PAR branches) may then overlap. 0: every dispatch ordered after the previous one.
     bool streams = false; int disp_in_enc = 0; uint64_t epoch = 1;
+    // One-stream engines (Formic V2 Flash: fmm_serial_hint): while every dispatch has come from one stream, the encoders are
+    // serial and no barrier is encoded (Apple M5 Max: 18.07 -> 17.39 ms per decoding pass of 862 dispatches); as soon as a second
+    // stream shows up (several conversations decoded at once) the stream-aware barriers on concurrent encoders take over for good.
+    bool serial_ok = false, multi = false, enc_conc = false; void* s0 = nullptr;
     std::map<void*, bool> sdirty, sneed;
     uint64_t n_barrier = 0;
 };
@@ -248,7 +262,7 @@ kernel void fmm_gemm(constant GemmA& p [[buffer(0)]], uint2 tg [[threadgroup_pos
             const ulong o = ulong(gn) * ulong(p.ldc) + ulong(gm);
             float v = p.alpha * sa[i];
             if (p.beta != 0.0f) v = fma(p.beta, p.C[o], v);
-            p.C[o] = v;
+            p.C[o] = p.pad ? fmm_bf16r(v) : v;              // (pad: outputs rounded to bf16)
         }
     }
 }
@@ -316,9 +330,319 @@ kernel void fmm_ggemm(constant GGemmA& p [[buffer(0)]], uint2 tg [[threadgroup_p
     }
 }
 )MSL";
+// Grouped products on inputs gathered by expert (2026-12-18, Apple M5 Max). fmm_ggemm above gathers the input rows of a group
+// inside the product kernel: 0.67 TFLOP/s on the M5 Max where fmm_gemm gives 11. Here the rows of the groups of a chunk are
+// first written in the order of the table, as bf16 (fmm_ggather: Xs [s0 + t][K]), so that a group is a plain product
+// [cnt <= 64][K] x W_e^T [M][K] on contiguous rows; the results go straight to the rows of their pairs (rounded to bf16 when
+// rnd). fmm_ggemm2: that product on the simdgroup matrices, tiles of 64 x 32 (the loop of fmm_gemm): every Apple GPU.
+const char* GEMM2_SRC = R"MSL(
+#include <metal_stdlib>
+#include <metal_simdgroup_matrix>
+using namespace metal;
+struct GG2A { device const ushort* W; device const float* X; device float* Y; device const int* grp; device ushort* Xs; long ws; int M, K, ldx, np, KK, xpair, e0, e1, rnd, pad; };
+static inline float fmm_bf(ushort u) { return as_type<float>(uint(u) << 16); }
+static inline float fmm_bf16r(float f) { uint b = as_type<uint>(f); b += 0x7fffu + ((b >> 16) & 1u); b &= 0xffff0000u; return as_type<float>(b); }
+static inline ushort fmm_f2bf(float f) { uint b = as_type<uint>(f); b += 0x7fffu + ((b >> 16) & 1u); return ushort(b >> 16); }
+// grid (groups, 1), 256 threads: the rows of group g (expert in [e0, e1)) as bf16, in the order of the table
+kernel void fmm_ggather(constant GG2A& p [[buffer(0)]], uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    const int g = int(tg.x);
+    if (g >= p.grp[0]) return;
+    const int e = p.grp[16 + 3 * g], cnt = p.grp[16 + 3 * g + 1], s0 = p.grp[16 + 3 * g + 2];
+    if (e < p.e0 || e >= p.e1) return;
+    device const int* ord = p.grp + 16 + 3 * p.np + s0;
+    if (p.pad) {                                    // DIAGNOSTIC (FORMIC_Q4_READ_Q8SIM): rows rounded to 8 bits (255 levels of the row's largest magnitude)
+        threadgroup float pm[256];
+        { const int t = int(tid >> 2), q = int(tid & 3u); float mx = 0.0f;
+          if (t < cnt) { const int pr = ord[t], xr = p.xpair ? pr : pr / p.KK; for (int k = q; k < p.K; k += 4) mx = max(mx, fabs(p.X[ulong(xr) * ulong(p.ldx) + ulong(k)])); }
+          pm[tid] = mx; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int i = int(tid); i < cnt * p.K; i += 256) {
+            const int t = i / p.K, k = i - t * p.K, pr = ord[t], xr = p.xpair ? pr : pr / p.KK;
+            const float mx = max(max(pm[4 * t], pm[4 * t + 1]), max(pm[4 * t + 2], pm[4 * t + 3])), sc = mx > 0.0f ? 127.0f / mx : 0.0f;
+            p.Xs[ulong(s0 + t) * ulong(p.K) + ulong(k)] = fmm_f2bf(floor(p.X[ulong(xr) * ulong(p.ldx) + ulong(k)] * sc + 0.5f) * (mx / 127.0f));
+        }
+        return;
+    }
+    if ((p.K & 3) == 0 && (p.ldx & 3) == 0 && (ulong(p.X) & 15ul) == 0ul && (ulong(p.Xs) & 7ul) == 0ul) {
+        const int n4 = p.K >> 2;
+        for (int i = int(tid); i < cnt * n4; i += 256) {
+            const int t = i / n4, k = (i - t * n4) * 4, pr = ord[t], xr = p.xpair ? pr : pr / p.KK;
+            const float4 v = *((device const float4*)(p.X + ulong(xr) * ulong(p.ldx) + ulong(k)));
+            *((device ushort4*)(p.Xs + ulong(s0 + t) * ulong(p.K) + ulong(k))) = ushort4(fmm_f2bf(v.x), fmm_f2bf(v.y), fmm_f2bf(v.z), fmm_f2bf(v.w));
+        }
+    } else {
+        for (int i = int(tid); i < cnt * p.K; i += 256) {
+            const int t = i / p.K, k = i - t * p.K, pr = ord[t], xr = p.xpair ? pr : pr / p.KK;
+            p.Xs[ulong(s0 + t) * ulong(p.K) + ulong(k)] = fmm_f2bf(p.X[ulong(xr) * ulong(p.ldx) + ulong(k)]);
+        }
+    }
+}
+// ---- 8-bit products (fmp_gemm_i8 / fmp_ggemm_i8): scales and conversions. A row of inputs or of weights becomes 8-bit integers
+// round(x / scale) with scale = the row's largest magnitude / 127.
+struct Q8A { device const float* X; device char* Xq; device float* sc; device const ushort* W; int ldx, K, rows, pad; };
+static inline float fmm_rowmax(float mx, uint lane, uint sg, threadgroup float* wm) {      // every thread gets the row's largest magnitude
+    mx = max(mx, simd_shuffle_xor(mx, ushort(16))); mx = max(mx, simd_shuffle_xor(mx, ushort(8))); mx = max(mx, simd_shuffle_xor(mx, ushort(4)));
+    mx = max(mx, simd_shuffle_xor(mx, ushort(2))); mx = max(mx, simd_shuffle_xor(mx, ushort(1)));
+    if (lane == 0u) wm[sg] = mx;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return max(max(max(wm[0], wm[1]), max(wm[2], wm[3])), max(max(wm[4], wm[5]), max(wm[6], wm[7])));
+}
+// grid (rows, 1), 256 threads: sc [r] = scale of row r of X (fp32, stride ldx)
+kernel void fmm_rowscale(constant Q8A& p [[buffer(0)]], uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                         uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float wm[8];
+    device const float* x = p.X + ulong(tg.x) * ulong(p.ldx); float mx = 0.0f;
+    for (int k = int(tid); k < p.K; k += 256) mx = max(mx, fabs(x[k]));
+    mx = fmm_rowmax(mx, lane, sg, wm);
+    if (tid == 0u) p.sc[tg.x] = mx / 127.0f;
+}
+// grid (rows, 1), 256 threads: row r of X (fp32, stride ldx) -> Xq [r][K] int8 and sc [r]
+kernel void fmm_x8q(constant Q8A& p [[buffer(0)]], uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float wm[8];
+    device const float* x = p.X + ulong(tg.x) * ulong(p.ldx); device char* q = p.Xq + ulong(tg.x) * ulong(p.K); float mx = 0.0f;
+    for (int k = int(tid); k < p.K; k += 256) mx = max(mx, fabs(x[k]));
+    mx = fmm_rowmax(mx, lane, sg, wm);
+    const float inv = mx > 0.0f ? 127.0f / mx : 0.0f;
+    for (int k = int(tid); k < p.K; k += 256) q[k] = char(int(floor(x[k] * inv + 0.5f)));
+    if (tid == 0u) p.sc[tg.x] = mx / 127.0f;
+}
+// grid (rows, 1), 256 threads: row r of W (bf16, K values) -> Xq [r][K] int8 and sc [r] (the weights, once at load)
+kernel void fmm_w8q(constant Q8A& p [[buffer(0)]], uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float wm[8];
+    device const ushort* w = p.W + ulong(tg.x) * ulong(p.K); device char* q = p.Xq + ulong(tg.x) * ulong(p.K); float mx = 0.0f;
+    for (int k = int(tid); k < p.K; k += 256) mx = max(mx, fabs(fmm_bf(w[k])));
+    mx = fmm_rowmax(mx, lane, sg, wm);
+    const float inv = mx > 0.0f ? 127.0f / mx : 0.0f;
+    for (int k = int(tid); k < p.K; k += 256) q[k] = char(int(floor(fmm_bf(w[k]) * inv + 0.5f)));
+    if (tid == 0u) p.sc[tg.x] = mx / 127.0f;
+}
+// the rows of the groups of a chunk gathered as 8-bit integers with the scales of their source rows (sxs [input row], fmm_rowscale)
+struct GG8A { device const char* W; device const float* X; device float* Y; device const int* grp; device char* Xs; device const float* sw; device const float* sxs;
+              long ws; int M, K, ldx, np, KK, xpair, e0, e1, rnd, pad; };
+kernel void fmm_ggather8(constant GG8A& p [[buffer(0)]], uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    const int g = int(tg.x);
+    if (g >= p.grp[0]) return;
+    const int e = p.grp[16 + 3 * g], cnt = p.grp[16 + 3 * g + 1], s0 = p.grp[16 + 3 * g + 2];
+    if (e < p.e0 || e >= p.e1) return;
+    device const int* ord = p.grp + 16 + 3 * p.np + s0;
+    if ((p.K & 3) == 0 && (p.ldx & 3) == 0 && (ulong(p.X) & 15ul) == 0ul && (ulong(p.Xs) & 3ul) == 0ul) {
+        const int n4 = p.K >> 2;
+        for (int i = int(tid); i < cnt * n4; i += 256) {
+            const int t = i / n4, k = (i - t * n4) * 4, pr = ord[t], xr = p.xpair ? pr : pr / p.KK;
+            const float sc = p.sxs[xr], inv = sc > 0.0f ? 1.0f / sc : 0.0f;
+            const int4 q = int4(floor(*((device const float4*)(p.X + ulong(xr) * ulong(p.ldx) + ulong(k))) * inv + 0.5f));
+            *((device uint*)(p.Xs + ulong(s0 + t) * ulong(p.K) + ulong(k))) = (uint(q.x) & 255u) | ((uint(q.y) & 255u) << 8) | ((uint(q.z) & 255u) << 16) | ((uint(q.w) & 255u) << 24);
+        }
+    } else {
+        for (int i = int(tid); i < cnt * p.K; i += 256) {
+            const int t = i / p.K, k = i - t * p.K, pr = ord[t], xr = p.xpair ? pr : pr / p.KK;
+            const float sc = p.sxs[xr], inv = sc > 0.0f ? 1.0f / sc : 0.0f;
+            p.Xs[ulong(s0 + t) * ulong(p.K) + ulong(k)] = char(int(floor(p.X[ulong(xr) * ulong(p.ldx) + ulong(k)] * inv + 0.5f)));
+        }
+    }
+}
+#define GBM 64
+#define GBN 32
+#define GBK 32
+// grid ((M + 63) / 64, 2 groups), 128 threads: rows [32 h, 32 h + 32) of group g, h = tg.y & 1
+kernel void fmm_ggemm2(constant GG2A& p [[buffer(0)]], uint2 tg [[threadgroup_position_in_grid]],
+                       uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float sa[GBM * GBK];                // W tile [m][k] (then the results [t][m])
+    threadgroup float sb[GBN * GBK];                // input tile [t][k]
+    const int g = int(tg.y >> 1), t0 = int(tg.y & 1u) * GBN;
+    if (g >= p.grp[0]) return;
+    const int e = p.grp[16 + 3 * g], cnt = p.grp[16 + 3 * g + 1], s0 = p.grp[16 + 3 * g + 2], m0 = int(tg.x) * GBM;
+    if (e < p.e0 || e >= p.e1 || m0 >= p.M || t0 >= cnt) return;
+    device const ushort* W = p.W + ulong(e - p.e0) * ulong(p.ws);
+    device const ushort* XS = p.Xs + ulong(s0 + t0) * ulong(p.K);
+    const int sm = int(sg & 1u) * 32, sn = int(sg >> 1) * 16, nt = min(GBN, cnt - t0);
+    const bool v4 = (p.K & 3) == 0 && (p.ws & 3) == 0 && (ulong(p.W) & 7ul) == 0ul && (ulong(p.Xs) & 7ul) == 0ul;
+    simdgroup_float8x8 acc[2][4];                   // [t block][m block]: 16 x 32 outputs per simdgroup
+    for (int i = 0; i < 2; i++) for (int j = 0; j < 4; j++) acc[i][j] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+    for (int k0 = 0; k0 < p.K; k0 += GBK) {
+        if (v4) {
+            for (int i = int(tid); i < GBM * GBK / 4; i += 128) {
+                const int r = i >> 3, kk = (i & 7) * 4, gm = m0 + r, gk = k0 + kk;
+                float4 v = float4(0.0f);
+                if (gm < p.M && gk < p.K) { const ushort4 u = *((device const ushort4*)(W + ulong(gm) * ulong(p.K) + ulong(gk))); v = float4(fmm_bf(u.x), fmm_bf(u.y), fmm_bf(u.z), fmm_bf(u.w)); }
+                sa[r * GBK + kk] = v.x; sa[r * GBK + kk + 1] = v.y; sa[r * GBK + kk + 2] = v.z; sa[r * GBK + kk + 3] = v.w;
+            }
+            for (int i = int(tid); i < GBN * GBK / 4; i += 128) {
+                const int r = i >> 3, kk = (i & 7) * 4, gk = k0 + kk;
+                float4 v = float4(0.0f);
+                if (r < nt && gk < p.K) { const ushort4 u = *((device const ushort4*)(XS + ulong(r) * ulong(p.K) + ulong(gk))); v = float4(fmm_bf(u.x), fmm_bf(u.y), fmm_bf(u.z), fmm_bf(u.w)); }
+                sb[r * GBK + kk] = v.x; sb[r * GBK + kk + 1] = v.y; sb[r * GBK + kk + 2] = v.z; sb[r * GBK + kk + 3] = v.w;
+            }
+        } else {
+            for (int i = int(tid); i < GBM * GBK; i += 128) {
+                const int r = i >> 5, kk = i & 31, gm = m0 + r, gk = k0 + kk;
+                sa[i] = (gm < p.M && gk < p.K) ? fmm_bf(W[ulong(gm) * ulong(p.K) + ulong(gk)]) : 0.0f;
+            }
+            for (int i = int(tid); i < GBN * GBK; i += 128) {
+                const int r = i >> 5, kk = i & 31, gk = k0 + kk;
+                sb[i] = (r < nt && gk < p.K) ? fmm_bf(XS[ulong(r) * ulong(p.K) + ulong(gk)]) : 0.0f;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int kk = 0; kk < GBK; kk += 8) {
+            simdgroup_float8x8 ma[4], mb[2];
+            for (int j = 0; j < 4; j++) simdgroup_load(ma[j], sa + (sm + 8 * j) * GBK + kk, GBK, ulong2(0, 0), true);   // [k][m]
+            for (int i = 0; i < 2; i++) simdgroup_load(mb[i], sb + (sn + 8 * i) * GBK + kk, GBK);                       // [t][k]
+            for (int i = 0; i < 2; i++) for (int j = 0; j < 4; j++) simdgroup_multiply_accumulate(acc[i][j], mb[i], ma[j], acc[i][j]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (int i = 0; i < 2; i++) for (int j = 0; j < 4; j++) simdgroup_store(acc[i][j], sa + (sn + 8 * i) * GBM + sm + 8 * j, GBM);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    device const int* ord = p.grp + 16 + 3 * p.np + s0 + t0;
+    for (int i = int(tid); i < GBM * GBN; i += 128) {
+        const int r = i >> 6, c = i & 63, gm = m0 + c;
+        if (r < nt && gm < p.M) { const float v = sa[i]; p.Y[ulong(ord[r]) * ulong(p.M) + ulong(gm)] = p.rnd ? fmm_bf16r(v) : v; }
+    }
+}
+)MSL";
+// The same products on the matrix units of the GPU through Metal Performance Primitives (matmul2d, Metal 4; tensors built in
+// the kernel on the GPU addresses): Apple M5 Max, bf16 x bf16 -> fp32: 30 TFLOP/s against 11 for the simdgroup matrices; the
+// grouped products 14.6 against 0.67. Compiled only where Metal offers it (macOS 26 and later) and kept only if the self-test
+// against the CPU passes: otherwise, and with FORMIC_METAL_MPP=0, the simdgroup kernels above. The results are accumulated
+// in the registers of the threads (cooperative tensor) and written once: no read of the destination, no zero fill.
+// Macros: FMP_TN x FMP_TM outputs per threadgroup of FMP_SG SIMD-groups (plain products), FMP_GN (= 64: a group) x FMP_GM by
+// FMP_GSG SIMD-groups (grouped products).
+const char* MPP_SRC = R"MSL(
+#include <metal_stdlib>
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace metal;
+using namespace mpp::tensor_ops;
+struct GemmA { device uchar* A; device uchar* B; device float* C; int M, N, K, lda, ldb, ldc, ta, tb; float alpha, beta; int vec, pad; };
+struct GG2A { device const ushort* W; device const float* X; device float* Y; device const int* grp; device ushort* Xs; long ws; int M, K, ldx, np, KK, xpair, e0, e1, rnd, pad; };
+static inline float fmp_bf16r(float f) { uint b = as_type<uint>(f); b += 0x7fffu + ((b >> 16) & 1u); b &= 0xffff0000u; return as_type<float>(b); }
+// C [n][m] = sum_k A [m][k] B [n][k]: left operand B (rows n), right operand A given transposed
+template <typename TA_, typename TB_>
+static inline __attribute__((always_inline)) void fmp_gemm(constant GemmA& p, uint2 tg) {
+    constexpr auto desc = matmul2d_descriptor(FMP_TN, FMP_TM, static_cast<int>(dynamic_extent), false, true, false);
+    matmul2d<desc, execution_simdgroups<FMP_SG>> op;
+    tensor<device TB_, dextents<int32_t, 2>, tensor_inline> tL((device TB_*)p.B, dextents<int32_t, 2>(p.K, p.N), array<int32_t, 2>{ 1, p.ldb });
+    tensor<device TA_, dextents<int32_t, 2>, tensor_inline> tR((device TA_*)p.A, dextents<int32_t, 2>(p.K, p.M), array<int32_t, 2>{ 1, p.lda });
+    tensor<device float, dextents<int32_t, 2>, tensor_inline> tC(p.C, dextents<int32_t, 2>(p.M, p.N), array<int32_t, 2>{ 1, p.ldc });
+    auto mL = tL.slice(0, int(tg.y) * FMP_TN); auto mR = tR.slice(0, int(tg.x) * FMP_TM); auto mC = tC.slice(int(tg.x) * FMP_TM, int(tg.y) * FMP_TN);
+    auto cT = op.get_destination_cooperative_tensor<decltype(mL), decltype(mR), float>();
+#pragma unroll
+    for (uint16_t i = 0; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) cT[i] = 0.0f;
+    op.run(mL, mR, cT);
+    if (p.pad) {                                    // outputs rounded to bf16, in the registers
+#pragma unroll
+        for (uint16_t i = 0; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) cT[i] = fmp_bf16r(cT[i]);
+    }
+    cT.store(mC);
+}
+kernel void fmp_gemm_bb(constant GemmA& p [[buffer(0)]], uint2 tg [[threadgroup_position_in_grid]]) { fmp_gemm<bfloat, bfloat>(p, tg); }
+kernel void fmp_gemm_bf(constant GemmA& p [[buffer(0)]], uint2 tg [[threadgroup_position_in_grid]]) { fmp_gemm<bfloat, float>(p, tg); }
+kernel void fmp_gemm_fb(constant GemmA& p [[buffer(0)]], uint2 tg [[threadgroup_position_in_grid]]) { fmp_gemm<float, bfloat>(p, tg); }
+kernel void fmp_gemm_ff(constant GemmA& p [[buffer(0)]], uint2 tg [[threadgroup_position_in_grid]]) { fmp_gemm<float, float>(p, tg); }
+// C [n][m] = sum_k B [n][k] A [k][m] (A [K][M] with stride lda: the right operand as it is, bf16 x bf16): the values of the dense
+// attention of a stage (probabilities x value cache)
+kernel void fmp_gemm_nn(constant GemmA& p [[buffer(0)]], uint2 tg [[threadgroup_position_in_grid]]) {
+    constexpr auto desc = matmul2d_descriptor(FMP_TN, FMP_TM, static_cast<int>(dynamic_extent), false, false, false);
+    matmul2d<desc, execution_simdgroups<FMP_SG>> op;
+    tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tL((device bfloat*)p.B, dextents<int32_t, 2>(p.K, p.N), array<int32_t, 2>{ 1, p.ldb });
+    tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tR((device bfloat*)p.A, dextents<int32_t, 2>(p.M, p.K), array<int32_t, 2>{ 1, p.lda });
+    tensor<device float, dextents<int32_t, 2>, tensor_inline> tC(p.C, dextents<int32_t, 2>(p.M, p.N), array<int32_t, 2>{ 1, p.ldc });
+    auto mL = tL.slice(0, int(tg.y) * FMP_TN); auto mR = tR.slice(int(tg.x) * FMP_TM, 0); auto mC = tC.slice(int(tg.x) * FMP_TM, int(tg.y) * FMP_TN);
+    auto cT = op.get_destination_cooperative_tensor<decltype(mL), decltype(mR), float>();
+#pragma unroll
+    for (uint16_t i = 0; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) cT[i] = 0.0f;
+    op.run(mL, mR, cT);
+    cT.store(mC);
+}
+// 8-bit products (2026-12-18): int8 x int8 -> int32 runs at 117 TOP/s on an Apple M5 Max where bf16 x bf16 gives 62 TFLOP/s. The
+// weights are 8-bit integers with a scale per row (sa [M]), the inputs 8-bit integers with a scale per row (sb [N]); the
+// integer sums are exact, the result float(sum) * sb[n] * sa[m] is written once from the registers (rounded to bf16 when rnd).
+struct GemmI8A { device char* A; device char* B; device float* C; device const float* sa; device const float* sb; int M, N, K, lda, ldb, ldc, rnd, pad; };
+struct GG8A { device const char* W; device const float* X; device float* Y; device const int* grp; device char* Xs; device const float* sw; device const float* sxs;
+              long ws; int M, K, ldx, np, KK, xpair, e0, e1, rnd, pad; };
+kernel void fmp_gemm_i8(constant GemmI8A& p [[buffer(0)]], uint2 tg [[threadgroup_position_in_grid]]) {
+    constexpr auto desc = matmul2d_descriptor(FMP_TN, FMP_TM, static_cast<int>(dynamic_extent), false, true, false);
+    matmul2d<desc, execution_simdgroups<FMP_SG>> op;
+    tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> tL((device int8_t*)p.B, dextents<int32_t, 2>(p.K, p.N), array<int32_t, 2>{ 1, p.ldb });
+    tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> tR((device int8_t*)p.A, dextents<int32_t, 2>(p.K, p.M), array<int32_t, 2>{ 1, p.lda });
+    const int m0 = int(tg.x) * FMP_TM, n0 = int(tg.y) * FMP_TN;
+    auto mL = tL.slice(0, n0); auto mR = tR.slice(0, m0);
+    auto cT = op.get_destination_cooperative_tensor<decltype(mL), decltype(mR), int32_t>();
+#pragma unroll
+    for (uint16_t i = 0; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) cT[i] = 0;
+    op.run(mL, mR, cT);
+#pragma unroll
+    for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+        if (!cT.is_valid_element(i)) continue;
+        const auto ix = cT.get_multidimensional_index(i);
+        const int gm = m0 + int(ix[0]), gn = n0 + int(ix[1]);
+        if (gm < p.M && gn < p.N) { const float v = float(cT[i]) * (p.sb[gn] * p.sa[gm]); p.C[ulong(gn) * ulong(p.ldc) + ulong(gm)] = p.rnd ? fmp_bf16r(v) : v; }
+    }
+}
+// grid ((M + FMP_GM - 1) / FMP_GM, groups): group g on its rows gathered as 8-bit integers (fmm_ggather8), weights W_e int8 [M][K]
+// with their row scales sw [e][M]
+kernel void fmp_ggemm_i8(constant GG8A& p [[buffer(0)]], uint2 tg [[threadgroup_position_in_grid]]) {
+    const int g = int(tg.y);
+    if (g >= p.grp[0]) return;
+    const int e = p.grp[16 + 3 * g], cnt = p.grp[16 + 3 * g + 1], s0 = p.grp[16 + 3 * g + 2], m0 = int(tg.x) * FMP_GM;
+    if (e < p.e0 || e >= p.e1 || m0 >= p.M) return;
+    constexpr auto desc = matmul2d_descriptor(FMP_GN, FMP_GM, static_cast<int>(dynamic_extent), false, true, false);
+    matmul2d<desc, execution_simdgroups<FMP_GSG>> op;
+    tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> tL((device int8_t*)(p.Xs + ulong(s0) * ulong(p.K)), dextents<int32_t, 2>(p.K, cnt));
+    tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> tR((device int8_t*)(p.W + ulong(e - p.e0) * ulong(p.ws)), dextents<int32_t, 2>(p.K, p.M));
+    auto mR = tR.slice(0, m0);
+    auto cT = op.get_destination_cooperative_tensor<decltype(tL), decltype(mR), int32_t>();
+#pragma unroll
+    for (uint16_t i = 0; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) cT[i] = 0;
+    op.run(tL, mR, cT);
+    device const int* ord = p.grp + 16 + 3 * p.np + s0;
+    device const float* sw = p.sw + ulong(e - p.e0) * ulong(p.M);
+#pragma unroll
+    for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+        if (!cT.is_valid_element(i)) continue;
+        const auto ix = cT.get_multidimensional_index(i);
+        const int gm = m0 + int(ix[0]), t = int(ix[1]);
+        if (gm < p.M && t < cnt) { const int pr = ord[t]; const float v = float(cT[i]) * (p.sxs[p.xpair ? pr : pr / p.KK] * sw[gm]);
+                                   p.Y[ulong(pr) * ulong(p.M) + ulong(gm)] = p.rnd ? fmp_bf16r(v) : v; }
+    }
+}
+// grid ((M + FMP_GM - 1) / FMP_GM, groups): group g on its gathered rows (fmm_ggather), the results to the rows of its pairs
+kernel void fmp_ggemm(constant GG2A& p [[buffer(0)]], uint2 tg [[threadgroup_position_in_grid]]) {
+    const int g = int(tg.y);
+    if (g >= p.grp[0]) return;
+    const int e = p.grp[16 + 3 * g], cnt = p.grp[16 + 3 * g + 1], s0 = p.grp[16 + 3 * g + 2], m0 = int(tg.x) * FMP_GM;
+    if (e < p.e0 || e >= p.e1 || m0 >= p.M) return;
+    constexpr auto desc = matmul2d_descriptor(FMP_GN, FMP_GM, static_cast<int>(dynamic_extent), false, true, false);
+    matmul2d<desc, execution_simdgroups<FMP_GSG>> op;
+    tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tL((device bfloat*)(p.Xs + ulong(s0) * ulong(p.K)), dextents<int32_t, 2>(p.K, cnt));
+    tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tR((device bfloat*)(p.W + ulong(e - p.e0) * ulong(p.ws)), dextents<int32_t, 2>(p.K, p.M));
+    auto mR = tR.slice(0, m0);
+    auto cT = op.get_destination_cooperative_tensor<decltype(tL), decltype(mR), float>();
+#pragma unroll
+    for (uint16_t i = 0; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) cT[i] = 0.0f;
+    op.run(tL, mR, cT);
+    device const int* ord = p.grp + 16 + 3 * p.np + s0;
+#pragma unroll
+    for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+        if (!cT.is_valid_element(i)) continue;
+        const auto ix = cT.get_multidimensional_index(i);
+        const int gm = m0 + int(ix[0]), t = int(ix[1]);
+        if (gm < p.M && t < cnt) { const float v = cT[i]; p.Y[ulong(ord[t]) * ulong(p.M) + ulong(gm)] = p.rnd ? fmp_bf16r(v) : v; }
+    }
+}
+)MSL";
 struct GemmArgs { uint64_t A, B, C; int32_t M, N, K, lda, ldb, ldc, ta, tb; float alpha, beta; int32_t vec, pad; };
 struct GGemmArgs { uint64_t W, X, Y, grp; int64_t ws; int32_t M, K, ldx, np, KK, xpair, e0, e1, rnd, vec, pad; };
 static_assert(sizeof(GemmArgs) == 72 && sizeof(GGemmArgs) == 88, "argument structs must match GemmA / GGemmA of GEMM_SRC");
+struct GG2Args { uint64_t W, X, Y, grp, Xs; int64_t ws; int32_t M, K, ldx, np, KK, xpair, e0, e1, rnd, pad; };
+struct Q8Args { uint64_t X, Xq, sc, W; int32_t ldx, K, rows, pad; };
+struct GemmI8Args { uint64_t A, B, C, sa, sb; int32_t M, N, K, lda, ldb, ldc, rnd, pad; };
+struct GG8Args { uint64_t W, X, Y, grp, Xs, sw, sxs; int64_t ws; int32_t M, K, ldx, np, KK, xpair, e0, e1, rnd, pad; };
+static_assert(sizeof(Q8Args) == 48 && sizeof(GemmI8Args) == 72 && sizeof(GG8Args) == 104, "argument structs must match Q8A / GemmI8A / GG8A");
+static_assert(sizeof(GG2Args) == 88, "argument struct must match GG2A of GEMM2_SRC / MPP_SRC");
 
 // ------------------------------------------------------------------------------------------------ memory
 const size_t SLAB = (size_t)64 << 20, SUB_MAX = (size_t)1 << 20;
@@ -389,8 +713,9 @@ void ensure_enc() {
         D->cur = nil; D->pending = true;
         return;
     }
-    D->enc = (D->barrier || D->streams) ? [D->cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]
-                                        : [D->cb computeCommandEncoderWithDispatchType:MTLDispatchTypeSerial];
+    D->enc_conc = D->barrier || (D->streams && !(D->serial_ok && !D->multi));
+    D->enc = D->enc_conc ? [D->cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]
+                         : [D->cb computeCommandEncoderWithDispatchType:MTLDispatchTypeSerial];
     D->cur = nil; D->pending = true;
     D->disp_in_enc = 0; D->sdirty.clear(); D->sneed.clear(); D->epoch++;   // the previous command buffer completes first
 }
@@ -434,6 +759,12 @@ CUresult wait_all() {
     return r;
 }
 bool idle() { return !D->pending && !D->enc && !D->cb; }
+// A buffer allocated while a command buffer is being encoded: the kernels reach it through its GPU address only, and the
+// residency set is committed when an encoder is created (ensure_enc), so the open command buffer would run without it --
+// on Apple GPUs its writes are then dropped and its reads give zeros, with no error (M5 Max, 2026-12-18: the bf16 copies
+// of the dense matrices, written at load between two allocations, were empty). The open command buffer is committed
+// (not waited for): the next dispatch starts a new one, after the residency set has been committed with the new buffer.
+void alloc_in_stream() { if (D->cb || D->enc) flush(); }
 
 void dispatch(id<MTLComputePipelineState> pso, const void* args, size_t argsize, const unsigned g[3], const unsigned b[3], unsigned smem, bool dyn,
               const char* name = "copy/fill", void* stream = nullptr) {
@@ -442,7 +773,8 @@ void dispatch(id<MTLComputePipelineState> pso, const void* args, size_t argsize,
     ensure_enc();
     if (D->cur != pso) { [D->enc setComputePipelineState:pso]; D->cur = pso; }
     if (D->barrier && D->disp_in_cb) [D->enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-    if (D->streams && !D->barrier) {
+    if (stream && stream != D->s0) { if (!D->s0) D->s0 = stream; else D->multi = true; }
+    if (D->streams && !D->barrier && D->enc_conc) {
         static const bool nob = env_on("FORMIC_METAL_SKIP_BARRIER");     // DIAGNOSTIC ONLY (races): cost of the barriers
         if (!nob && D->disp_in_enc > 0 && (stream == nullptr || D->sdirty[stream] || D->sneed[stream])) {
             [D->enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
@@ -622,7 +954,7 @@ void replay(const Graph& G) {
             case 4: do_d2h_async(c.hdst, c.src, c.n, c.stream); break;
             case 5: event_record((Event*)c.event, c.stream); break;
             case 6: stream_wait(c.stream, (Event*)c.event); break;
-            case 7: dispatch(c.pso, c.args.data(), c.args.size(), c.g, c.b, 0, false, "gemm", c.stream); break;
+            case 7: dispatch(c.pso, c.args.data(), c.args.size(), c.g, c.b, 0, false, c.name, c.stream); break;
         }
     }
 }
@@ -630,7 +962,7 @@ void replay(const Graph& G) {
 // a dispatch of a backend pipeline (the matrix products): recorded like a kernel launch when a graph is being captured
 void raw_launch(id<MTLComputePipelineState> pso, const void* args, size_t n, const unsigned g[3], const unsigned b[3], void* stream, const char* name) {
     if (D->capturing) {
-        Cmd c; c.kind = 7; c.pso = pso; c.args.assign((const uint8_t*)args, (const uint8_t*)args + n); c.stream = stream;
+        Cmd c; c.kind = 7; c.pso = pso; c.args.assign((const uint8_t*)args, (const uint8_t*)args + n); c.stream = stream; c.name = name;
         for (int i = 0; i < 3; i++) { c.g[i] = g[i]; c.b[i] = b[i]; }
         D->cap->cmds.push_back(std::move(c)); return;
     }
@@ -643,15 +975,52 @@ float fmm_bf2f(uint16_t h) { const uint32_t u = (uint32_t)h << 16; float f; memc
 int gemm_vec(uint64_t a, int ta, int lda, uint64_t b, int tb, int ldb, int k) {
     return ((k % 4 == 0 && lda % 4 == 0 && a % (ta ? 8u : 16u) == 0) ? 1 : 0) | ((k % 4 == 0 && ldb % 4 == 0 && b % (tb ? 8u : 16u) == 0) ? 2 : 0);
 }
-bool gemm_selftest() {
+// which kernels serve the products: the plain ones (MPP when ready and alpha = 1, beta = 0, else the simdgroup matrices) ...
+void gemm_dispatch(const GemmArgs& a, void* stream, const char* name, int impl /* -1 auto, 0 simdgroup, 2 MPP */) {
+    const bool mpp = impl == 2 || (impl < 0 && D->mpp_state > 0 && a.alpha == 1.0f && a.beta == 0.0f);
+    static const char* const labels[2][2] = { { "gemm_ff", "gemm_fb" }, { "gemm_bf", "gemm_bb" } };       // weights / inputs: f fp32, b bf16
+    if (name && !strcmp(name, "fmm_gemm")) name = labels[a.ta ? 1 : 0][a.tb ? 1 : 0];
+    if (mpp) {
+        const unsigned g[3] = { (unsigned)((a.M + D->mpp_tm - 1) / D->mpp_tm), (unsigned)((a.N + D->mpp_tn - 1) / D->mpp_tn), 1 }, b[3] = { (unsigned)(D->mpp_w * D->mpp_sg), 1, 1 };
+        raw_launch(D->pso_mpp[a.ta ? 1 : 0][a.tb ? 1 : 0], &a, sizeof a, g, b, stream, name);
+    } else {
+        const unsigned g[3] = { (unsigned)((a.M + 63) / 64), (unsigned)((a.N + 31) / 32), 1 }, b[3] = { 128, 1, 1 };
+        raw_launch(D->pso_gemm, &a, sizeof a, g, b, stream, name);
+    }
+}
+// ... and the grouped ones: impl 0 = fmm_ggemm (rows gathered inside the product), 1 = gathered rows + simdgroup matrices,
+// 2 = gathered rows + MPP. xs: an area of np * K bf16 for the gathered rows (impl 1 and 2).
+void ggemm_dispatch(int impl, uint64_t W, int e0, int e1, int64_t ws, int M, int K, uint64_t X, int ldx, uint64_t Y, uint64_t grp, int np, int KK, int xpair, int rnd,
+                    int max_groups, uint64_t xs, void* stream, const char* name) {
+    if (impl == 0) {
+        GGemmArgs a{}; a.W = W; a.X = X; a.Y = Y; a.grp = grp; a.ws = ws; a.M = M; a.K = K; a.ldx = ldx; a.np = np; a.KK = KK; a.xpair = xpair ? 1 : 0;
+        a.e0 = e0; a.e1 = e1; a.rnd = rnd ? 1 : 0; a.vec = gemm_vec(W, 1, K, X, 0, ldx, K) & ((ws % 4 == 0) ? 3 : 2);
+        const unsigned g[3] = { (unsigned)((M + 63) / 64), (unsigned)max_groups, 1 }, b[3] = { 128, 1, 1 };
+        raw_launch(D->pso_ggemm, &a, sizeof a, g, b, stream, name); return;
+    }
+    GG2Args a{}; a.W = W; a.X = X; a.Y = Y; a.grp = grp; a.Xs = xs; a.ws = ws; a.M = M; a.K = K; a.ldx = ldx; a.np = np; a.KK = KK; a.xpair = xpair ? 1 : 0;
+    a.e0 = e0; a.e1 = e1; a.rnd = rnd ? 1 : 0;
+    { static const bool q8 = env_on("FORMIC_Q4_READ_Q8SIM"); a.pad = q8 ? 1 : 0; }       // (diagnostic: 8-bit inputs)
+    { const unsigned g[3] = { (unsigned)max_groups, 1, 1 }, b[3] = { 256, 1, 1 }; raw_launch(D->pso_gather, &a, sizeof a, g, b, stream, "fmm_ggather"); }
+    if (impl == 2) {
+        const unsigned g[3] = { (unsigned)((M + D->gmpp_gm - 1) / D->gmpp_gm), (unsigned)max_groups, 1 }, b[3] = { (unsigned)(D->mpp_w * D->gmpp_sg), 1, 1 };
+        raw_launch(D->pso_gmpp, &a, sizeof a, g, b, stream, name);
+    } else {
+        const unsigned g[3] = { (unsigned)((M + 63) / 64), (unsigned)(2 * max_groups), 1 }, b[3] = { 128, 1, 1 };
+        raw_launch(D->pso_ggemm2, &a, sizeof a, g, b, stream, name);
+    }
+}
+// self-test against the CPU: plain = the plain products by impl 0 (simdgroup) or 2 (MPP); grouped = the grouped ones by impl 0 / 1 / 2
+bool gemm_selftest(int plain, int grouped) {
     uint32_t seed = 0x9e3779b9u;
     auto rnd = [&seed]() { seed = seed * 1664525u + 1013904223u; return (float)((int)((seed >> 8) & 0xffffu) - 32768) / 32768.0f; };
     bool ok = true;
     // plain products: both element types, tiles cut at the edges, strides beyond the sizes, the scalar and the vector loads
     struct Case { int M, N, K, lda, ldb, ldc, ta, tb; };
     const Case cs[] = { { 100, 37, 72, 72, 72, 100, 1, 1 }, { 64, 32, 64, 64, 64, 64, 0, 0 }, { 130, 70, 33, 35, 33, 131, 0, 0 },
-                        { 70, 9, 136, 136, 140, 70, 1, 0 }, { 8, 300, 40, 40, 44, 9, 0, 1 } };
+                        { 70, 9, 136, 136, 140, 70, 1, 0 }, { 8, 300, 40, 40, 44, 9, 0, 1 }, { 200, 150, 264, 264, 264, 200, 1, 1 } };
     for (const Case& c : cs) {
+        if (plain < 0) break;
         const size_t ea = c.ta ? 2 : 4, eb = c.tb ? 2 : 4;
         id<MTLBuffer> bA = new_buffer((size_t)c.M * c.lda * ea), bB = new_buffer((size_t)c.N * c.ldb * eb), bC = new_buffer((size_t)c.N * c.ldc * 4);
         if (!bA || !bB || !bC) return false;
@@ -662,8 +1031,7 @@ bool gemm_selftest() {
         float* C = (float*)bC.contents; for (size_t i = 0; i < (size_t)c.N * c.ldc; i++) C[i] = 7.0f;
         GemmArgs a{}; a.A = bA.gpuAddress; a.B = bB.gpuAddress; a.C = bC.gpuAddress; a.M = c.M; a.N = c.N; a.K = c.K; a.lda = c.lda; a.ldb = c.ldb; a.ldc = c.ldc;
         a.ta = c.ta; a.tb = c.tb; a.alpha = 1.0f; a.beta = 0.0f; a.vec = gemm_vec(a.A, c.ta, c.lda, a.B, c.tb, c.ldb, c.K);
-        const unsigned g[3] = { (unsigned)((c.M + 63) / 64), (unsigned)((c.N + 31) / 32), 1 }, b[3] = { 128, 1, 1 };
-        dispatch(D->pso_gemm, &a, sizeof a, g, b, 0, false, "gemm-test");
+        gemm_dispatch(a, nullptr, "gemm-test", plain);
         if (wait_all() != E_OK) ok = false;
         for (int n = 0; n < c.N && ok; n++)
             for (int m = 0; m < c.ldc && ok; m++) {
@@ -676,8 +1044,10 @@ bool gemm_selftest() {
         rs_remove(bA); rs_remove(bB); rs_remove(bC); rs_commit();
         if (!ok) return false;
     }
-    // grouped products: 5 experts, those of [1, 4) computed, groups of at most 64 pairs (one of 64 exactly), both input kinds
-    for (int xpair = 0; xpair < 2 && ok; xpair++) {
+    // grouped products: 5 experts, those of [1, 4) computed, groups of at most 64 pairs (one of 64 exactly), both input kinds,
+    // outputs left in fp32 then rounded to bf16
+    for (int v = 0; v < 4 && ok && grouped >= 0; v++) {
+        const int xpair = v & 1, rb = v >> 1;
         const int E = 5, e0 = 1, e1 = 4, M = 100, K = 72, np = 330, KK = 2, xrows = xpair ? np : np / KK, ldx = 76;
         std::vector<int> sel(np); for (int k = 0; k < np; k++) sel[k] = k < 64 ? 2 : (k * 7) % E;        // expert 2: 64 + its share
         std::vector<int> cnt(E, 0); for (int k = 0; k < np; k++) cnt[sel[k]]++;
@@ -688,18 +1058,16 @@ bool gemm_selftest() {
             for (int c0 = 0; c0 < cnt[e]; c0 += 64) { tab[16 + 3 * ng] = e; tab[16 + 3 * ng + 1] = std::min(64, cnt[e] - c0); tab[16 + 3 * ng + 2] = s + c0; ng++; }
         }
         tab[0] = ng;
-        id<MTLBuffer> bW = new_buffer((size_t)(e1 - e0) * M * K * 2), bX = new_buffer((size_t)xrows * ldx * 4), bY = new_buffer((size_t)np * M * 4), bG = new_buffer(tab.size() * 4);
-        if (!bW || !bX || !bY || !bG) return false;
-        rs_add(bW); rs_add(bX); rs_add(bY); rs_add(bG);
+        id<MTLBuffer> bW = new_buffer((size_t)(e1 - e0) * M * K * 2), bX = new_buffer((size_t)xrows * ldx * 4), bY = new_buffer((size_t)np * M * 4), bG = new_buffer(tab.size() * 4),
+                      bS = new_buffer((size_t)np * K * 2);
+        if (!bW || !bX || !bY || !bG || !bS) return false;
+        rs_add(bW); rs_add(bX); rs_add(bY); rs_add(bG); rs_add(bS);
         std::vector<float> fw((size_t)(e1 - e0) * M * K), fx((size_t)xrows * ldx);
         for (size_t i = 0; i < fw.size(); i++) { const uint16_t h = fmm_f2bf(rnd()); ((uint16_t*)bW.contents)[i] = h; fw[i] = fmm_bf2f(h); }
-        for (size_t i = 0; i < fx.size(); i++) { fx[i] = rnd(); ((float*)bX.contents)[i] = fx[i]; }
+        for (size_t i = 0; i < fx.size(); i++) { fx[i] = fmm_bf2f(fmm_f2bf(rnd())); ((float*)bX.contents)[i] = fx[i]; }   // bf16-valued inputs, as the engine's
         float* Y = (float*)bY.contents; for (size_t i = 0; i < (size_t)np * M; i++) Y[i] = 7.0f;
         memcpy(bG.contents, tab.data(), tab.size() * 4);
-        GGemmArgs a{}; a.W = bW.gpuAddress; a.X = bX.gpuAddress; a.Y = bY.gpuAddress; a.grp = bG.gpuAddress; a.ws = (int64_t)M * K; a.M = M; a.K = K; a.ldx = ldx;
-        a.np = np; a.KK = KK; a.xpair = xpair; a.e0 = e0; a.e1 = e1; a.rnd = 0; a.vec = gemm_vec(a.W, 1, K, a.X, 0, ldx, K) & ((a.ws % 4 == 0) ? 3 : 2);
-        const unsigned g[3] = { (unsigned)((M + 63) / 64), (unsigned)(ng + 3), 1 }, b[3] = { 128, 1, 1 };
-        dispatch(D->pso_ggemm, &a, sizeof a, g, b, 0, false, "ggemm-test");
+        ggemm_dispatch(grouped, bW.gpuAddress, e0, e1, (int64_t)M * K, M, K, bX.gpuAddress, ldx, bY.gpuAddress, bG.gpuAddress, np, KK, xpair, rb, ng + 3, bS.gpuAddress, nullptr, "ggemm-test");
         if (wait_all() != E_OK) ok = false;
         for (int k = 0; k < np && ok; k++) {
             const int e = sel[k], xr = xpair ? k : k / KK;
@@ -708,12 +1076,201 @@ bool gemm_selftest() {
                 if (e < e0 || e >= e1) { if (got != 7.0f) ok = false; continue; }
                 double ref = 0.0, mag = 0.0;
                 for (int j = 0; j < K; j++) { const double t = (double)fw[((size_t)(e - e0) * M + m) * K + j] * fx[(size_t)xr * ldx + j]; ref += t; mag += fabs(t); }
-                if (!(fabs((double)got - ref) <= 1e-5 * mag + 1e-6)) ok = false;
+                if (rb) { if (got != fmm_bf2f(fmm_f2bf(got)) || !(fabs((double)got - ref) <= 1e-5 * mag + 1e-6 + fabs(ref) / 128.0)) ok = false; }
+                else if (!(fabs((double)got - ref) <= 1e-5 * mag + 1e-6)) ok = false;
             }
         }
-        rs_remove(bW); rs_remove(bX); rs_remove(bY); rs_remove(bG); rs_commit();
+        rs_remove(bW); rs_remove(bX); rs_remove(bY); rs_remove(bG); rs_remove(bS); rs_commit();
     }
     return ok;
+}
+// Metal Performance Primitives: compile MPP_SRC for one tiling; false when Metal does not offer it here
+bool mpp_compile(int tn, int tm, int sg, int gm, int gsg, __strong id<MTLComputePipelineState> out[8], std::string* why) {
+    @autoreleasepool {
+        MTLCompileOptions* co = [MTLCompileOptions new];
+        co.preprocessorMacros = @{ @"FMP_TN": @(tn).stringValue, @"FMP_TM": @(tm).stringValue, @"FMP_SG": @(sg).stringValue, @"FMP_GN": @"64", @"FMP_GM": @(gm).stringValue, @"FMP_GSG": @(gsg).stringValue };
+        NSError* err = nil;
+        id<MTLLibrary> lib = [D->dev newLibraryWithSource:[NSString stringWithUTF8String:MPP_SRC] options:co error:&err];
+        if (!lib) { if (why) *why = err ? err.localizedDescription.UTF8String : "compilation failed"; return false; }
+        const char* names[8] = { "fmp_gemm_ff", "fmp_gemm_fb", "fmp_gemm_bf", "fmp_gemm_bb", "fmp_ggemm", "fmp_gemm_nn", "fmp_gemm_i8", "fmp_ggemm_i8" };   // [ta][tb], grouped, NN, 8-bit plain and grouped
+        for (int i = 0; i < 8; i++) {
+            id<MTLFunction> f = [lib newFunctionWithName:[NSString stringWithUTF8String:names[i]]];
+            out[i] = f ? [D->dev newComputePipelineStateWithFunction:f error:&err] : nil;
+            const int need = ((i == 4 || i == 7) ? gsg : sg);
+            if (!out[i] || (int)out[i].threadExecutionWidth * need > (int)out[i].maxTotalThreadsPerThreadgroup) {
+                if (why) *why = std::string(names[i]) + ": " + (out[i] ? "threadgroup too large" : err ? err.localizedDescription.UTF8String : "no pipeline"); return false; }
+        }
+        return true;
+    }
+}
+// TFLOP/s of the plain bf16 x bf16 product of the current MPP pipelines (2048 x 1024 x 2048, best of 3 after a warm-up)
+double mpp_measure(id<MTLBuffer> bA, id<MTLBuffer> bB, id<MTLBuffer> bC, int M, int N, int K) {
+    GemmArgs a{}; a.A = bA.gpuAddress; a.B = bB.gpuAddress; a.C = bC.gpuAddress; a.M = M; a.N = N; a.K = K; a.lda = K; a.ldb = K; a.ldc = M; a.ta = 1; a.tb = 1; a.alpha = 1.0f;
+    double best = 0.0;
+    for (int r = 0; r < 4; r++) {
+        const uint64_t g0 = D->gpu_ns.load(); const double t0 = now_s(); const int reps = r ? 12 : 24;     // (the first round raises the GPU clock)
+        for (int i = 0; i < reps; i++) gemm_dispatch(a, nullptr, "gemm-tune", 2);
+        if (wait_all() != E_OK) return 0.0;
+        const double gpu = (double)(D->gpu_ns.load() - g0) * 1e-9, s = gpu > 0 ? gpu : now_s() - t0;
+        if (r) best = std::max(best, 2.0 * M * N * K * reps / s / 1e12);
+    }
+    return best;
+}
+// ---- 8-bit products: scales, conversions, products (see GEMM2_SRC / MPP_SRC)
+void q8_dispatch(id<MTLComputePipelineState> pso, uint64_t X, uint64_t W, int ldx, int K, int rows, uint64_t Xq, uint64_t sc, void* stream, const char* name) {
+    Q8Args a{}; a.X = X; a.W = W; a.Xq = Xq; a.sc = sc; a.ldx = ldx; a.K = K; a.rows = rows;
+    const unsigned g[3] = { (unsigned)rows, 1, 1 }, b[3] = { 256, 1, 1 };
+    raw_launch(pso, &a, sizeof a, g, b, stream, name);
+}
+void gemm_i8_dispatch(uint64_t W8, int lda, uint64_t sw, uint64_t X8, int ldb, uint64_t sx, uint64_t C, int ldc, int m, int n, int k, int rnd, void* stream) {
+    GemmI8Args a{}; a.A = W8; a.B = X8; a.C = C; a.sa = sw; a.sb = sx; a.M = m; a.N = n; a.K = k; a.lda = lda; a.ldb = ldb; a.ldc = ldc; a.rnd = rnd ? 1 : 0;
+    const unsigned g[3] = { (unsigned)((m + D->mpp_tm - 1) / D->mpp_tm), (unsigned)((n + D->mpp_tn - 1) / D->mpp_tn), 1 }, b[3] = { (unsigned)(D->mpp_w * D->mpp_sg), 1, 1 };
+    raw_launch(D->pso_gemm_i8, &a, sizeof a, g, b, stream, "gemm_i8");
+}
+void ggemm_i8_dispatch(uint64_t W8, uint64_t sw, int e0, int e1, int64_t ws, int M, int K, uint64_t X, int ldx, uint64_t Y, uint64_t grp, int np, int KK, int xpair, int rnd,
+                       int max_groups, uint64_t xs, uint64_t sxs, void* stream) {
+    q8_dispatch(D->pso_rowscale, X, 0, ldx, K, xpair ? np : (np + KK - 1) / KK, 0, sxs, stream, "fmm_rowscale");
+    GG8Args a{}; a.W = W8; a.X = X; a.Y = Y; a.grp = grp; a.Xs = xs; a.sw = sw; a.sxs = sxs; a.ws = ws; a.M = M; a.K = K; a.ldx = ldx; a.np = np; a.KK = KK;
+    a.xpair = xpair ? 1 : 0; a.e0 = e0; a.e1 = e1; a.rnd = rnd ? 1 : 0;
+    { const unsigned g[3] = { (unsigned)max_groups, 1, 1 }, b[3] = { 256, 1, 1 }; raw_launch(D->pso_gather8, &a, sizeof a, g, b, stream, "fmm_ggather8"); }
+    const unsigned g[3] = { (unsigned)((M + D->gmpp_gm - 1) / D->gmpp_gm), (unsigned)max_groups, 1 }, b[3] = { (unsigned)(D->mpp_w * D->gmpp_sg), 1, 1 };
+    raw_launch(D->pso_ggemm_i8, &a, sizeof a, g, b, stream, "fmm_ggemm_i8");
+}
+// 8-bit products against the CPU: the conversions (weights from bf16, inputs from fp32), then the plain and the grouped products
+// must give float(sum of the integer products) * scales to a few ulps
+bool i8_selftest() {
+    uint32_t seed = 4242u;
+    auto rnd = [&seed]() { seed = seed * 1664525u + 1013904223u; return (float)((int)((seed >> 8) & 0xffffu) - 32768) / 32768.0f; };
+    const int M = 100, N = 70, K = 72, ldx = 76, E = 3, np = 2 * N, KK = 2;                  // grouped: 3 experts of [M][K], 2 experts per input row
+    id<MTLBuffer> bW = new_buffer((size_t)E * M * K * 2), bW8 = new_buffer((size_t)E * M * K), bSW = new_buffer((size_t)E * M * 4), bX = new_buffer((size_t)N * ldx * 4),
+                  bX8 = new_buffer((size_t)N * K), bSX = new_buffer((size_t)N * 4), bC = new_buffer((size_t)N * M * 4), bY = new_buffer((size_t)np * M * 4),
+                  bG = new_buffer((size_t)(16 + 4 * np) * 4), bXs = new_buffer((size_t)np * K + 64), bSS = new_buffer((size_t)np * 4);
+    if (!bW || !bW8 || !bSW || !bX || !bX8 || !bSX || !bC || !bY || !bG || !bXs || !bSS) return false;
+    id<MTLBuffer> all[11] = { bW, bW8, bSW, bX, bX8, bSX, bC, bY, bG, bXs, bSS };
+    for (id<MTLBuffer> x : all) rs_add(x);
+    std::vector<float> fw((size_t)E * M * K), fx((size_t)N * ldx);
+    for (size_t i = 0; i < fw.size(); i++) { const uint16_t h = fmm_f2bf(rnd()); ((uint16_t*)bW.contents)[i] = h; fw[i] = fmm_bf2f(h); }
+    for (size_t i = 0; i < fx.size(); i++) { fx[i] = rnd(); ((float*)bX.contents)[i] = fx[i]; }
+    std::vector<int> sel(np), tab(16 + 4 * np, 0); for (int k = 0; k < np; k++) sel[k] = (k * 5 + k / 7) % E;
+    { int ng = 0, q = 0; for (int e = 0; e < E; e++) { const int s = q; int c = 0; for (int k = 0; k < np; k++) if (sel[k] == e) { tab[16 + 3 * np + q++] = k; c++; }
+        for (int c0 = 0; c0 < c; c0 += 64) { tab[16 + 3 * ng] = e; tab[16 + 3 * ng + 1] = std::min(64, c - c0); tab[16 + 3 * ng + 2] = s + c0; ng++; } } tab[0] = ng; }
+    memcpy(bG.contents, tab.data(), tab.size() * 4);
+    bool ok = true;
+    q8_dispatch(D->pso_w8q, 0, bW.gpuAddress, 0, K, E * M, bW8.gpuAddress, bSW.gpuAddress, nullptr, "i8-test");
+    q8_dispatch(D->pso_x8q, bX.gpuAddress, 0, ldx, K, N, bX8.gpuAddress, bSX.gpuAddress, nullptr, "i8-test");
+    gemm_i8_dispatch(bW8.gpuAddress, K, bSW.gpuAddress, bX8.gpuAddress, K, bSX.gpuAddress, bC.gpuAddress, M, M, N, K, 0, nullptr);
+    float* Y = (float*)bY.contents; for (size_t i = 0; i < (size_t)np * M; i++) Y[i] = 7.0f;
+    if (wait_all() != E_OK) ok = false;
+    ggemm_i8_dispatch(bW8.gpuAddress + (uint64_t)M * K, bSW.gpuAddress + (uint64_t)M * 4, 1, E, (int64_t)M * K, M, K, bX.gpuAddress, ldx, bY.gpuAddress, bG.gpuAddress, np, KK, 0, 0, tab[0] + 2,
+                      bXs.gpuAddress, bSS.gpuAddress, nullptr);       // (W8 / sw: from expert e0 = 1)
+    if (wait_all() != E_OK) ok = false;
+    const int8_t* W8 = (const int8_t*)bW8.contents; const int8_t* X8 = (const int8_t*)bX8.contents; const float* SW = (const float*)bSW.contents; const float* SX = (const float*)bSX.contents;
+    // the conversions: scale = largest magnitude / 127, every value within one step of its integer
+    for (int r = 0; r < E * M && ok; r++) { float mx = 0; for (int k = 0; k < K; k++) mx = std::max(mx, fabsf(fw[(size_t)r * K + k]));
+        if (fabsf(SW[r] - mx / 127.0f) > 1e-6f * mx) ok = false;
+        for (int k = 0; k < K && ok; k++) if (fabsf((float)W8[(size_t)r * K + k] * SW[r] - fw[(size_t)r * K + k]) > 0.5001f * SW[r] + 1e-9f) ok = false; }
+    for (int r = 0; r < N && ok; r++) { float mx = 0; for (int k = 0; k < K; k++) mx = std::max(mx, fabsf(fx[(size_t)r * ldx + k]));
+        if (fabsf(SX[r] - mx / 127.0f) > 1e-6f * mx) ok = false;
+        for (int k = 0; k < K && ok; k++) if (fabsf((float)X8[(size_t)r * K + k] * SX[r] - fx[(size_t)r * ldx + k]) > 0.5001f * SX[r] + 1e-9f) ok = false; }
+    const float* C = (const float*)bC.contents;                                         // plain product with expert 0's weights
+    for (int n = 0; n < N && ok; n++) for (int m = 0; m < M && ok; m++) {
+        long long acc = 0; for (int k = 0; k < K; k++) acc += (long long)X8[(size_t)n * K + k] * W8[(size_t)m * K + k];
+        const double ref = (double)acc * SX[n] * SW[m]; if (!(fabs((double)C[(size_t)n * M + m] - ref) <= 1e-5 * fabs(ref) + 1e-7)) ok = false; }
+    for (int k = 0; k < np && ok; k++) {                                                // grouped: experts [1, E), inputs gathered with the scale of their row
+        const int e = sel[k], xr = k / KK;
+        for (int m = 0; m < M && ok; m++) {
+            const float got = Y[(size_t)k * M + m];
+            if (e < 1) { if (got != 7.0f) ok = false; continue; }
+            long long acc = 0; for (int j = 0; j < K; j++) acc += (long long)X8[(size_t)xr * K + j] * W8[((size_t)e * M + m) * K + j];
+            const double ref = (double)acc * SX[xr] * SW[(size_t)e * M + m]; if (!(fabs((double)got - ref) <= 1e-5 * fabs(ref) + 1e-7)) ok = false; }
+    }
+    for (id<MTLBuffer> x : all) rs_remove(x);
+    rs_commit();
+    return ok;
+}
+void i8_init(bool verbose) {
+    D->i8_state = -1;
+    if (const char* e = getenv("FORMIC_METAL_I8")) if (e[0] == '0') return;
+    if (D->mpp_state <= 0 || !D->pso_gemm_i8 || !D->pso_ggemm_i8) return;
+    @autoreleasepool {
+        NSError* err = nil;
+        id<MTLLibrary> l2 = [D->dev newLibraryWithSource:[NSString stringWithUTF8String:GEMM2_SRC] options:[MTLCompileOptions new] error:&err];
+        if (!l2) return;
+        const char* nm[4] = { "fmm_rowscale", "fmm_x8q", "fmm_w8q", "fmm_ggather8" }; id<MTLComputePipelineState> ps[4] = { nil, nil, nil, nil };
+        for (int i = 0; i < 4; i++) { id<MTLFunction> f = [l2 newFunctionWithName:[NSString stringWithUTF8String:nm[i]]];
+                                      ps[i] = f ? [D->dev newComputePipelineStateWithFunction:f error:&err] : nil; if (!ps[i] || ps[i].maxTotalThreadsPerThreadgroup < 256) return; }
+        D->pso_rowscale = ps[0]; D->pso_x8q = ps[1]; D->pso_w8q = ps[2]; D->pso_gather8 = ps[3];
+    }
+    if (!i8_selftest()) { fprintf(stderr, "[metal] 8-bit matrix products: self-test against the CPU failed (the bf16 products keep the work)\n"); return; }
+    D->i8_state = 1;
+    if (verbose) fprintf(stderr, "[metal] 8-bit matrix products (int8 x int8 on the matrix units): self-test passed\n");
+}
+void mpp_init() {
+    D->mpp_state = -1;
+    if (const char* e = getenv("FORMIC_METAL_MPP")) if (e[0] == '0') return;
+    if (@available(macOS 26.0, *)) {} else return;
+    const bool verbose = env_on("FORMIC_METAL_VERBOSE");
+    // tilings tried (outputs per threadgroup, SIMD-groups); FORMIC_METAL_MPP_TILE=tn,tm,sg forces one. The grouped products use
+    // 64 x 64 by 4 SIMD-groups (FORMIC_METAL_MPP_GTILE=gm,gsg)
+    struct Cand { int tn, tm, sg; }; std::vector<Cand> cands = { { 64, 64, 4 }, { 32, 64, 4 }, { 64, 64, 8 }, { 128, 128, 8 } };
+    if (const char* e = getenv("FORMIC_METAL_MPP_TILE")) { Cand c{ 0, 0, 0 }; if (sscanf(e, "%d,%d,%d", &c.tn, &c.tm, &c.sg) == 3 && c.tn > 0 && c.tm > 0 && c.sg > 0) cands = { c }; }
+    int gm = 64, gsg = 4;
+    if (const char* e = getenv("FORMIC_METAL_MPP_GTILE")) { int a = 0, b = 0; if (sscanf(e, "%d,%d", &a, &b) == 2 && a > 0 && b > 0) { gm = a; gsg = b; } }
+    const int M = 2048, N = 1024, K = 2048;
+    id<MTLBuffer> bA = new_buffer((size_t)M * K * 2), bB = new_buffer((size_t)N * K * 2), bC = new_buffer((size_t)N * M * 4);
+    if (!bA || !bB || !bC) return;
+    rs_add(bA); rs_add(bB); rs_add(bC);
+    { uint32_t seed = 12345u; uint16_t* pa = (uint16_t*)bA.contents; uint16_t* pb = (uint16_t*)bB.contents;
+      for (size_t i = 0; i < (size_t)M * K; i++) { seed = seed * 1664525u + 1013904223u; pa[i] = (uint16_t)(0x3c00u + ((seed >> 12) & 0x3ffu) + ((seed >> 31) << 15)); }
+      for (size_t i = 0; i < (size_t)N * K; i++) { seed = seed * 1664525u + 1013904223u; pb[i] = (uint16_t)(0x3c00u + ((seed >> 12) & 0x3ffu) + ((seed >> 31) << 15)); } }
+    id<MTLComputePipelineState> best[8] = { nil, nil, nil, nil, nil, nil, nil, nil }; Cand bc{ 0, 0, 0 }; double bt = 0.0; std::string why;
+    for (const Cand& c : cands) {
+        id<MTLComputePipelineState> ps[8];
+        if (!mpp_compile(c.tn, c.tm, c.sg, gm, gsg, ps, &why)) { if (verbose) fprintf(stderr, "[metal] Metal Performance Primitives, tiles %d x %d by %d: %s\n", c.tn, c.tm, c.sg, why.substr(0, 300).c_str()); if (&c == &cands[0]) break; continue; }
+        for (int i = 0; i < 4; i++) D->pso_mpp[i >> 1][i & 1] = ps[i];
+        D->pso_gmpp = ps[4]; D->mpp_tn = c.tn; D->mpp_tm = c.tm; D->mpp_sg = c.sg; D->gmpp_gm = gm; D->gmpp_sg = gsg; D->mpp_w = (int)ps[3].threadExecutionWidth;
+        const double t = cands.size() > 1 ? mpp_measure(bA, bB, bC, M, N, K) : 1.0;
+        if (verbose && cands.size() > 1) fprintf(stderr, "[metal] Metal Performance Primitives, tiles %d x %d by %d SIMD-groups: %.1f TFLOP/s\n", c.tn, c.tm, c.sg, t);
+        // the first tiling (64 x 64 by 4) is kept unless another one is at least 10 % faster: the measurement is short and the
+        // GPU clock is still rising when a model loads (the same machine picked three different tilings on three loads)
+        if (bt == 0.0 || t > 1.10 * bt) { bt = t; bc = c; for (int i = 0; i < 8; i++) best[i] = ps[i]; }
+    }
+    rs_remove(bA); rs_remove(bB); rs_remove(bC); rs_commit();
+    for (int i = 0; i < 4; i++) D->pso_mpp[i >> 1][i & 1] = best[i];
+    D->pso_gmpp = best[4]; D->pso_mpp_nn = best[5]; D->pso_gemm_i8 = best[6]; D->pso_ggemm_i8 = best[7];
+    if (!best[4]) { if (verbose) fprintf(stderr, "[metal] matrix products: no Metal Performance Primitives here, the simdgroup matrices\n"); return; }
+    D->mpp_tn = bc.tn; D->mpp_tm = bc.tm; D->mpp_sg = bc.sg; D->mpp_w = (int)best[3].threadExecutionWidth; D->mpp_tflops = cands.size() > 1 ? bt : 0.0;
+    if (!gemm_selftest(2, D->gather_state > 0 ? 2 : -1)) {
+        fprintf(stderr, "[metal] Metal Performance Primitives: self-test against the CPU failed: the matrix products stay on the simdgroup matrices\n");
+        for (int i = 0; i < 4; i++) D->pso_mpp[i >> 1][i & 1] = nil;
+        D->pso_gmpp = nil; D->pso_mpp_nn = nil; return;
+    }
+    {   // the NN product (values of the dense attention) against the CPU: 70 rows x 300 keys x 40 dims, the value cache strided
+        const int M = 40, N = 70, K = 300, lda = 48; uint32_t seed = 777u; bool ok = true;
+        auto rnd = [&seed]() { seed = seed * 1664525u + 1013904223u; return (float)((int)((seed >> 8) & 0xffffu) - 32768) / 32768.0f; };
+        id<MTLBuffer> bA = new_buffer((size_t)K * lda * 2), bB = new_buffer((size_t)N * K * 2), bC = new_buffer((size_t)N * M * 4);
+        if (bA && bB && bC) {
+            rs_add(bA); rs_add(bB); rs_add(bC);
+            std::vector<float> fa((size_t)K * lda), fb((size_t)N * K);
+            for (size_t i = 0; i < fa.size(); i++) { const uint16_t h = fmm_f2bf(rnd()); ((uint16_t*)bA.contents)[i] = h; fa[i] = fmm_bf2f(h); }
+            for (size_t i = 0; i < fb.size(); i++) { const uint16_t h = fmm_f2bf(rnd()); ((uint16_t*)bB.contents)[i] = h; fb[i] = fmm_bf2f(h); }
+            GemmArgs a{}; a.A = bA.gpuAddress; a.B = bB.gpuAddress; a.C = bC.gpuAddress; a.M = M; a.N = N; a.K = K; a.lda = lda; a.ldb = K; a.ldc = M; a.ta = 1; a.tb = 1; a.alpha = 1.0f;
+            const unsigned g[3] = { (unsigned)((M + D->mpp_tm - 1) / D->mpp_tm), (unsigned)((N + D->mpp_tn - 1) / D->mpp_tn), 1 }, b[3] = { (unsigned)(D->mpp_w * D->mpp_sg), 1, 1 };
+            dispatch(D->pso_mpp_nn, &a, sizeof a, g, b, 0, false, "gemm-test");
+            if (wait_all() != E_OK) ok = false;
+            const float* C = (const float*)bC.contents;
+            for (int n = 0; n < N && ok; n++) for (int m = 0; m < M && ok; m++) {
+                double ref = 0.0, mag = 0.0;
+                for (int k = 0; k < K; k++) { const double t = (double)fb[(size_t)n * K + k] * fa[(size_t)k * lda + m]; ref += t; mag += fabs(t); }
+                if (!(fabs((double)C[(size_t)n * M + m] - ref) <= 1e-5 * mag + 1e-6)) ok = false;
+            }
+            rs_remove(bA); rs_remove(bB); rs_remove(bC); rs_commit();
+        } else ok = false;
+        if (!ok) { D->pso_mpp_nn = nil; if (verbose) fprintf(stderr, "[metal] Metal Performance Primitives: the NN product failed its self-test (no dense attention)\n"); }
+    }
+    D->mpp_state = 1;
+    if (verbose) fprintf(stderr, "[metal] matrix products on the matrix units (Metal Performance Primitives, tiles %d x %d by %d SIMD-groups): self-test passed\n", bc.tn, bc.tm, bc.sg);
+    i8_init(verbose);
 }
 bool gemm_init() {
     if (D->gemm_state) return D->gemm_state > 0;
@@ -732,11 +1289,23 @@ bool gemm_init() {
         D->pso_gemm = nil; D->pso_ggemm = nil; return false;
     }
     wait_all();
-    if (!gemm_selftest()) {
+    if (!gemm_selftest(0, 0)) {
         fprintf(stderr, "[metal] matrix products: self-test against the CPU failed: the prompts are read by the engine kernels\n");
         D->pso_gemm = nil; D->pso_ggemm = nil; return false;
     }
     if (env_on("FORMIC_METAL_VERBOSE")) fprintf(stderr, "[metal] matrix products on the simdgroup matrices: self-test passed\n");
+    // grouped products on gathered rows (FORMIC_METAL_GATHER=0: the first kernel, rows gathered inside the product)
+    D->gather_state = -1;
+    { const char* e = getenv("FORMIC_METAL_GATHER");
+      if (!(e && e[0] == '0')) {
+          id<MTLLibrary> l2 = [D->dev newLibraryWithSource:[NSString stringWithUTF8String:GEMM2_SRC] options:[MTLCompileOptions new] error:&err];
+          id<MTLFunction> g1 = l2 ? [l2 newFunctionWithName:@"fmm_ggather"] : nil, g2 = l2 ? [l2 newFunctionWithName:@"fmm_ggemm2"] : nil;
+          D->pso_gather = g1 ? [D->dev newComputePipelineStateWithFunction:g1 error:&err] : nil;
+          D->pso_ggemm2 = g2 ? [D->dev newComputePipelineStateWithFunction:g2 error:&err] : nil;
+          if (D->pso_gather && D->pso_ggemm2 && D->pso_gather.maxTotalThreadsPerThreadgroup >= 256 && D->pso_ggemm2.maxTotalThreadsPerThreadgroup >= 128 && gemm_selftest(-1, 1)) D->gather_state = 1;
+          else { fprintf(stderr, "[metal] grouped products on gathered rows unavailable (%s): the first grouped kernel\n", err ? err.localizedDescription.UTF8String : "self-test"); D->pso_gather = nil; D->pso_ggemm2 = nil; }
+      } }
+    mpp_init();
     D->gemm_state = 1; return true;
 }
 
@@ -825,13 +1394,16 @@ CUresult fmm_cuMemGetInfo(size_t* fr, size_t* tot) {
 CUresult fmm_cuMemAlloc(CUdeviceptr* p, size_t n) { @autoreleasepool {
     LOCK;
     n = std::max<size_t>(n, 4);
+    // DIAGNOSTIC (FORMIC_METAL_PAD_KB): every allocation that many KB larger -- a kernel that reads or writes a little past the end
+    // of its buffer then stays inside it
+    { static const size_t pad = [] { const char* e = getenv("FORMIC_METAL_PAD_KB"); return e ? (size_t)atoi(e) << 10 : (size_t)0; }(); n += pad; }
     if (n <= SUB_MAX) {
         const int c = size_class(n);
         auto& fl = D->freelist[c];
         if (fl.empty()) {
             id<MTLBuffer> b = new_buffer(SLAB);
             if (!b) { D->err = "slab allocation failed"; return E_OOM; }
-            rs_add(b);
+            rs_add(b); alloc_in_stream();
             Region R{ b, b.gpuAddress, SLAB, (uint8_t*)b.contents, true };
             D->regions[R.gpu] = R;
             const size_t cs = class_size(c);
@@ -845,7 +1417,7 @@ CUresult fmm_cuMemAlloc(CUdeviceptr* p, size_t n) { @autoreleasepool {
     const bool priv = priv_min && n >= priv_min;
     id<MTLBuffer> b = priv ? [D->dev newBufferWithLength:n options:MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked] : new_buffer(n);
     if (!b) { D->err = "Metal buffer allocation of " + std::to_string(n) + " bytes failed"; return E_OOM; }
-    rs_add(b);
+    rs_add(b); alloc_in_stream();
     Region R{ b, b.gpuAddress, n, priv ? nullptr : (uint8_t*)b.contents, false };
     D->regions[R.gpu] = R;
     *p = R.gpu; return E_OK;
@@ -1001,27 +1573,53 @@ CUresult fmm_cuGraphDestroy(void* g) { delete (Graph*)g; return E_OK; }
 // value), GemmEx for what the engine asks: op(A) = A^T, op(B) = B, A / B in fp32 (0) or bf16 (14), C in fp32 (0), alpha /
 // beta on the host; the compute type is ignored (always fp32 accumulation). fmm_ggemm: the grouped products of the routed
 // experts (see GGemmA). Device pointers are the gpuAddress values the CudaApi hands out.
-struct FmmBlas { void* stream = nullptr; };
+// (xs: the gathered rows of the grouped products of this handle, np * K bf16; an area that became too small stays alive until
+// the handle is destroyed: recorded graphs may hold its address)
+struct FmmBlas { void* stream = nullptr; std::vector<id<MTLBuffer>> scratch; uint64_t xs = 0; size_t xs_cap = 0;
+                 // 8-bit products: the inputs of the plain products converted last (x8 [rows][K] int8, xsc [rows]) and the gathered
+                 // rows / source-row scales of the grouped ones
+                 uint64_t x8 = 0, xsc = 0, g8 = 0, gsc = 0; size_t x8_cap = 0, xsc_cap = 0, g8_cap = 0, gsc_cap = 0; int x8_rows = 0, x8_k = 0; };
+// an area of the handle grown to `need` bytes (the old one stays alive until the handle is destroyed: recorded graphs hold its address)
+static bool blas_area(FmmBlas* hb, uint64_t& addr, size_t& cap, size_t need) {
+    if (cap >= need) return true;
+    id<MTLBuffer> x = new_buffer(need + need / 4 + 64);
+    if (!x) return false;
+    rs_add(x); alloc_in_stream(); hb->scratch.push_back(x); addr = x.gpuAddress; cap = need + need / 4 + 64; return true;
+}
 int fmm_blas_create(void** h) { @autoreleasepool {
     if (!init_device()) return 1;
     LOCK;
     if (!gemm_init()) return 1;
     *h = new FmmBlas(); return 0;
 }}
-int fmm_blas_destroy(void* h) { delete (FmmBlas*)h; return 0; }
+int fmm_blas_destroy(void* h) { @autoreleasepool {
+    FmmBlas* b = (FmmBlas*)h; if (!b) return 0;
+    if (D && !b->scratch.empty()) { LOCK; if (!idle()) wait_all(); for (id<MTLBuffer> x : b->scratch) rs_remove(x); rs_commit(); }
+    delete b; return 0;
+}}
 int fmm_blas_set_stream(void* h, void* s) { if (h) ((FmmBlas*)h)->stream = s; return 0; }
 int fmm_blas_set_ws(void*, void*, size_t) { return 0; }
 int fmm_blas_gemm(void* h, int transa, int transb, int m, int n, int k, const void* alpha, const void* A, int Atype, int lda,
-                  const void* B, int Btype, int ldb, const void* beta, void* C, int Ctype, int ldc, int, int) { @autoreleasepool {
+                  const void* B, int Btype, int ldb, const void* beta, void* C, int Ctype, int ldc, int, int algo) { @autoreleasepool {
     if (!D || D->gemm_state <= 0) return 1;
+    if (transa == 0) {                                      // C [n][m] = B [n][k] A [k][m]: bf16 x bf16 on the matrix units only
+        if (D->mpp_state <= 0 || !D->pso_mpp_nn || transb != 0 || Ctype != 0 || Atype != 14 || Btype != 14 || k < 0 || lda < m || ldb < k || ldc < m) return 7;
+        if ((alpha && *(const float*)alpha != 1.0f) || (beta && *(const float*)beta != 0.0f)) return 7;
+        if (m <= 0 || n <= 0) return 0;
+        LOCK;
+        GemmArgs a{}; a.A = (uint64_t)(uintptr_t)A; a.B = (uint64_t)(uintptr_t)B; a.C = (uint64_t)(uintptr_t)C; a.M = m; a.N = n; a.K = k; a.lda = lda; a.ldb = ldb; a.ldc = ldc; a.ta = 1; a.tb = 1; a.alpha = 1.0f;
+        const unsigned g[3] = { (unsigned)((m + D->mpp_tm - 1) / D->mpp_tm), (unsigned)((n + D->mpp_tn - 1) / D->mpp_tn), 1 }, b[3] = { (unsigned)(D->mpp_w * D->mpp_sg), 1, 1 };
+        raw_launch(D->pso_mpp_nn, &a, sizeof a, g, b, h ? ((FmmBlas*)h)->stream : nullptr, "fmm_gemm_nn");
+        return 0;
+    }
     if (transa != 1 || transb != 0 || Ctype != 0 || (Atype != 0 && Atype != 14) || (Btype != 0 && Btype != 14) || k < 0 || lda < k || ldb < k || ldc < m) return 7;
     if (m <= 0 || n <= 0) return 0;
     LOCK;
     GemmArgs a{}; a.A = (uint64_t)(uintptr_t)A; a.B = (uint64_t)(uintptr_t)B; a.C = (uint64_t)(uintptr_t)C; a.M = m; a.N = n; a.K = k;
     a.lda = lda; a.ldb = ldb; a.ldc = ldc; a.ta = Atype == 14 ? 1 : 0; a.tb = Btype == 14 ? 1 : 0;
     a.alpha = alpha ? *(const float*)alpha : 1.0f; a.beta = beta ? *(const float*)beta : 0.0f; a.vec = gemm_vec(a.A, a.ta, lda, a.B, a.tb, ldb, k);
-    const unsigned g[3] = { (unsigned)((m + 63) / 64), (unsigned)((n + 31) / 32), 1 }, b[3] = { 128, 1, 1 };
-    raw_launch(D->pso_gemm, &a, sizeof a, g, b, h ? ((FmmBlas*)h)->stream : nullptr, "fmm_gemm");
+    a.pad = algo == -2 ? 1 : 0;                             // (not a cuBLAS algorithm: the engine asks for outputs rounded to bf16)
+    gemm_dispatch(a, h ? ((FmmBlas*)h)->stream : nullptr, "fmm_gemm", -1);
     return 0;
 }}
 int fmm_ggemm(void* h, unsigned long long W, int e0, int e1, long long ws, int M, int K, unsigned long long X, int ldx, unsigned long long Y,
@@ -1030,17 +1628,74 @@ int fmm_ggemm(void* h, unsigned long long W, int e0, int e1, long long ws, int M
     if (M <= 0 || K < 0 || ldx < K || KK <= 0 || ws < (long long)M * K) return 7;
     if (max_groups <= 0 || e1 <= e0 || np <= 0) return 0;
     LOCK;
-    GGemmArgs a{}; a.W = W; a.X = X; a.Y = Y; a.grp = grp; a.ws = ws; a.M = M; a.K = K; a.ldx = ldx; a.np = np; a.KK = KK; a.xpair = xpair ? 1 : 0;
-    a.e0 = e0; a.e1 = e1; a.rnd = rnd ? 1 : 0; a.vec = gemm_vec(W, 1, K, X, 0, ldx, K) & ((ws % 4 == 0) ? 3 : 2);
-    const unsigned g[3] = { (unsigned)((M + 63) / 64), (unsigned)max_groups, 1 }, b[3] = { 128, 1, 1 };
-    raw_launch(D->pso_ggemm, &a, sizeof a, g, b, h ? ((FmmBlas*)h)->stream : nullptr, "fmm_ggemm");
+    FmmBlas* hb = (FmmBlas*)h; int impl = 0;
+    if (hb && D->gather_state > 0) {                        // the rows gathered by expert first: an area of np * K bf16 for this handle
+        const size_t need = (size_t)np * (size_t)K * 2 + 64;
+        if (hb->xs_cap < need) {
+            id<MTLBuffer> x = new_buffer(need);
+            if (x) { rs_add(x); alloc_in_stream(); hb->scratch.push_back(x); hb->xs = x.gpuAddress; hb->xs_cap = need; }
+        }
+        if (hb->xs_cap >= need) impl = (D->mpp_state > 0 && D->pso_gmpp) ? 2 : 1;
+    }
+    ggemm_dispatch(impl, W, e0, e1, ws, M, K, X, ldx, Y, grp, np, KK, xpair, rnd, max_groups, hb ? hb->xs : 0, hb ? hb->stream : nullptr, "fmm_ggemm");
     return 0;
 }}
+// ---- 8-bit products for the engine (status codes as above). fmm_quant8: weights bf16 [rows][K] -> int8 [rows][K] and a scale per
+// row (once, at load). fmm_tob8: the fp32 inputs of the next plain products -> the handle's 8-bit area. fmm_gemm_i8: C [n][m]
+// (stride ldc) = (inputs converted last) x W8 [m][k]^T, scaled (rounded to bf16 when rnd). fmm_ggemm_i8: the routed experts.
+int fmm_quant8(unsigned long long Wbf, int rows, int K, unsigned long long W8, unsigned long long sw) { @autoreleasepool {
+    if (!D || D->i8_state <= 0) return 1;
+    if (rows <= 0 || K <= 0) return 0;
+    LOCK;
+    q8_dispatch(D->pso_w8q, 0, Wbf, 0, K, rows, W8, sw, nullptr, "fmm_w8q");
+    return 0;
+}}
+int fmm_tob8(void* h, unsigned long long X, int ldx, int K, int rows) { @autoreleasepool {
+    FmmBlas* hb = (FmmBlas*)h;
+    if (!D || D->i8_state <= 0 || !hb) return 1;
+    if (rows <= 0 || K <= 0 || ldx < K) return 7;
+    LOCK;
+    if (!blas_area(hb, hb->x8, hb->x8_cap, (size_t)rows * K) || !blas_area(hb, hb->xsc, hb->xsc_cap, (size_t)rows * 4)) return 3;
+    q8_dispatch(D->pso_x8q, X, 0, ldx, K, rows, hb->x8, hb->xsc, hb->stream, "fmm_x8q");
+    hb->x8_rows = rows; hb->x8_k = K; return 0;
+}}
+int fmm_gemm_i8(void* h, int m, int n, int k, unsigned long long W8, int lda, unsigned long long sw, unsigned long long C, int ldc, int rnd) { @autoreleasepool {
+    FmmBlas* hb = (FmmBlas*)h;
+    if (!D || D->i8_state <= 0 || !hb) return 1;
+    if (k != hb->x8_k || n > hb->x8_rows || lda < k || ldc < m) return 7;
+    if (m <= 0 || n <= 0) return 0;
+    LOCK;
+    gemm_i8_dispatch(W8, lda, sw, hb->x8, k, hb->xsc, C, ldc, m, n, k, rnd, hb->stream);
+    return 0;
+}}
+int fmm_ggemm_i8(void* h, unsigned long long W8, unsigned long long sw, int e0, int e1, long long ws, int M, int K, unsigned long long X, int ldx, unsigned long long Y,
+                 unsigned long long grp, int np, int KK, int xpair, int rnd, int max_groups) { @autoreleasepool {
+    FmmBlas* hb = (FmmBlas*)h;
+    if (!D || D->i8_state <= 0 || !hb) return 1;
+    if (M <= 0 || K < 0 || ldx < K || KK <= 0 || ws < (long long)M * K) return 7;
+    if (max_groups <= 0 || e1 <= e0 || np <= 0) return 0;
+    LOCK;
+    if (!blas_area(hb, hb->g8, hb->g8_cap, (size_t)np * K + 64) || !blas_area(hb, hb->gsc, hb->gsc_cap, (size_t)np * 4)) return 3;
+    ggemm_i8_dispatch(W8, sw, e0, e1, ws, M, K, X, ldx, Y, grp, np, KK, xpair, rnd, max_groups, hb->g8, hb->gsc, hb->stream);
+    return 0;
+}}
+// which kernels serve the matrix products: [0] plain products ready, [1] gathered grouped products, [2] Metal Performance
+// Primitives (1 ready, -1 unavailable), [3..5] its tiling (outputs n x m, SIMD-groups), [6] its measured TFLOP/s x 10 (bf16)
+int fmm_gemm_info(int* out, int n) {
+    int v[9] = { 0 };
+    if (D) { v[0] = D->gemm_state; v[1] = D->gather_state; v[2] = D->mpp_state; v[3] = D->mpp_tn; v[4] = D->mpp_tm; v[5] = D->mpp_sg; v[6] = (int)(D->mpp_tflops * 10.0);
+             v[7] = (D->mpp_state > 0 && D->pso_mpp_nn) ? 1 : 0;           // [7]: the NN product (dense attention)
+             v[8] = D->i8_state > 0 ? 1 : 0; }                             // [8]: the 8-bit products
+    for (int i = 0; i < n && i < 9; i++) out[i] = v[i];
+    return 9;
+}
 
 // ---- NVRTC
 int fmm_nvrtcCreateProgram(void** prog, const char* src, const char*, int, const char* const*, const char* const*) {
     Prog* p = new Prog(); p->src = src; *prog = p; return 0;
 }
+// the Metal kernel variants in force at the last compilation (FMM_X -> value): what formic tune starts from
+static std::mutex g_fmm_macro_mu; static std::map<std::string, int> g_fmm_macro;
 int fmm_nvrtcCompileProgram(void* prog, int n, const char* const* opts) {
     Prog* p = (Prog*)prog;
     if (!init_device()) { p->log = "no Metal device"; return 1; }
@@ -1049,12 +1704,14 @@ int fmm_nvrtcCompileProgram(void* prog, int n, const char* const* opts) {
     std::string src = std::string(fmm_prelude()) + "\n" + msl;
     free(msl);
     NSMutableDictionary* macros = [NSMutableDictionary dictionary];
+    std::vector<std::pair<std::string, std::string>> fmm_given;     // -DFMM_X=v from the caller: the tuned value (formic tune) wins
     for (int i = 0; i < n; i++) {
         std::string o = opts[i];
         if (o.rfind("-D", 0) == 0) {
             std::string kv = o.substr(2), k = kv, v = "1"; const size_t eq = kv.find('=');
             if (eq != std::string::npos) { k = kv.substr(0, eq); v = kv.substr(eq + 1); }
             macros[[NSString stringWithUTF8String:k.c_str()]] = [NSString stringWithUTF8String:v.c_str()];
+            if (k.rfind("FMM_", 0) == 0) fmm_given.emplace_back(k, v);
         }
     }
     // Metal-only kernel variants (cu2msl PATCHES), switched by environment variables (default: the measured choice)
@@ -1072,8 +1729,25 @@ int fmm_nvrtcCompileProgram(void* prog, int n, const char* const* opts) {
         macros[@"FMM_MSGBF"] = [NSString stringWithUTF8String:fmm_msgbf() ? "1" : "0"];   // Inkling message gates as BF16 (same switch as the host)
         const char* np = getenv("FORMIC_METAL_NOPF");                  // fw unit without the read-ahead of the next pair (same bits)
         macros[@"FMM_NOPF"] = [NSString stringWithUTF8String:(np && *np) ? np : "32"];   // units <= 32 pairs: no read-ahead (M3)
+        const char* sg = getenv("FORMIC_METAL_SEG");                   // q4_seg: read-ahead of the FX8 pairs (1 = none; 0 = two pairs, as CUDA)
+        macros[@"FMM_SEG"] = [NSString stringWithUTF8String:(sg && *sg) ? sg : "1"];
+        const char* sx = getenv("FORMIC_METAL_SEGX");                  // q4_seg: the inputs of the T tokens read before the products (same bits)
+        macros[@"FMM_SEGX"] = [NSString stringWithUTF8String:(sx && *sx) ? sx : "1"];
+        const char* xb = getenv("FORMIC_METAL_XB");                    // inputs of XB tokens requested before their products (0 = token after token)
+        macros[@"FMM_XB"] = [NSString stringWithUTF8String:(xb && *xb) ? xb : "4"];
+        const char* gs = getenv("FORMIC_METAL_GRPS");                  // q4_grp: prefix sums over the experts by shuffles (same table)
+        macros[@"FMM_GRPS"] = [NSString stringWithUTF8String:(gs && *gs) ? gs : "1"];
+        const char* vk = getenv("FORMIC_METAL_VK");                    // BF16 rounding of the decoded weights in 3 float operations (same bits)
+        macros[@"FMM_VK"] = [NSString stringWithUTF8String:(vk && *vk) ? vk : "3"];   // bit 0: F1X4 / FX6 Metal units, bit 1: the weights rounded two by two
+        const char* fg = getenv("FORMIC_METAL_FWG");                   // Metal grouped F1X4 unit (bit-identical): default on (M5 Max)
+        macros[@"FMM_FWG"] = [NSString stringWithUTF8String:(fg && *fg) ? fg : "1"];
+        const char* f6 = getenv("FORMIC_METAL_FW6");                   // Metal FX6 unit (bit-identical). Default off: slower on the M5 Max
+        macros[@"FMM_FW6"] = [NSString stringWithUTF8String:(f6 && *f6) ? f6 : "0"];   // (1 token: 18.1 against 17.4 ms per pass; 3 tokens: 29.7 against 24.7)
         const char* sy = getenv("FORMIC_METAL_SYNC");                  // experiment only: barriers without device-memory scope
         macros[@"FMM_SYNC"] = [NSString stringWithUTF8String:(sy && *sy) ? sy : "0"];
+        for (const auto& kv : fmm_given) macros[[NSString stringWithUTF8String:kv.first.c_str()]] = [NSString stringWithUTF8String:kv.second.c_str()];
+        std::lock_guard<std::mutex> lk(g_fmm_macro_mu);
+        for (NSString* k in macros) if ([k hasPrefix:@"FMM_"]) g_fmm_macro[k.UTF8String] = atoi(((NSString*)macros[k]).UTF8String);
     }
     @autoreleasepool {
         MTLCompileOptions* co = [MTLCompileOptions new];
@@ -1122,7 +1796,13 @@ int fmm_prof_get(char* buf, int cap, int reset) {
     snprintf(buf, cap, "%s", s.c_str());
     return (int)s.size();
 }
+// an engine that enqueues on one stream at a time asks for serial encoders while that holds (see Dev::serial_ok)
+void fmm_serial_hint(int on) { if (init_device()) { LOCK; D->serial_ok = on != 0; } }
 const char* fmm_device_name() { return D ? D->dev.name.UTF8String : ""; }
+// value of the Metal kernel variant `name` (FMM_X) at the last compilation, or def when none was compiled yet
+int fmm_metal_macro(const char* name, int def) {
+    std::lock_guard<std::mutex> lk(g_fmm_macro_mu); const auto it = g_fmm_macro.find(name); return it == g_fmm_macro.end() ? def : it->second;
+}
 // device facts for doctor / plan: [0] recommendedMaxWorkingSetSize, [1] currentAllocatedSize, [2] GPU cores, [3] highest Apple GPU
 // family (7 = M1, 8 = M2, 9 = M3 / M4), [4] maxThreadgroupMemoryLength, [5] maxBufferLength, [6] unified memory, [7] Metal 4 family
 int fmm_device_info(double* out, int n) {
@@ -1167,5 +1847,47 @@ double fmm_bench_read(double bytes, int groups, int reps) {
     rs_remove(b); rs_remove(o); rs_commit();
     return (double)n * reps / std::max(1e-9, std::min(wall, gpu > 0 ? gpu : wall)) / 1e9;
 }
+
+// Development lab (outils/metal_lab.py): compile an MSL source and dispatch one of its kernels `reps` times, its raw argument
+// block at buffer 0 (the layout of the backend's own pipelines); the buffers are those of fmm_cuMemAlloc. Returns the GPU
+// seconds per dispatch (the wall clock when the GPU times are missing); < 0: compilation / pipeline error, its text in log.
+// flags: bit 0 = the options of the engine kernels (safe math, precise functions); else the defaults of Metal (fast math).
+// Nothing in the engine calls it.
+double fmm_lab(const char* src, const char* fn, const void* args, int argsize, const unsigned* grid, const unsigned* tg, int reps, int flags, char* log, int cap) { @autoreleasepool {
+    // fn: one kernel, or several separated by commas: launched in turn (what a change of pipeline between launches costs)
+    if (log && cap > 0) log[0] = 0;
+    if (!init_device()) return -1;
+    LOCK;
+    static std::map<std::string, id<MTLComputePipelineState>> cache;
+    std::vector<id<MTLComputePipelineState>> psos; std::vector<unsigned> gx;       // "name@G": that kernel on a grid of G thread-groups
+    for (std::string rest = fn; !rest.empty();) {
+        const size_t c = rest.find(','); std::string one = rest.substr(0, c); rest = c == std::string::npos ? std::string() : rest.substr(c + 1);
+        const size_t at = one.find('@'); gx.push_back(at == std::string::npos ? grid[0] : (unsigned)atoi(one.c_str() + at + 1)); if (at != std::string::npos) one = one.substr(0, at);
+        const std::string key = one + "#" + std::to_string(flags) + "#" + src;
+        id<MTLComputePipelineState> pso = cache[key];
+        if (!pso) {
+            MTLCompileOptions* co = [MTLCompileOptions new];
+            if (flags & 1) { if (@available(macOS 15.0, *)) { co.mathMode = MTLMathModeSafe; co.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsPrecise; } }
+            NSError* e = nil;
+            id<MTLLibrary> lib = [D->dev newLibraryWithSource:[NSString stringWithUTF8String:src] options:co error:&e];
+            if (!lib) { if (log) snprintf(log, cap, "%s", e ? e.localizedDescription.UTF8String : "compilation failed"); return -2; }
+            id<MTLFunction> f = [lib newFunctionWithName:[NSString stringWithUTF8String:one.c_str()]];
+            if (!f) { if (log) snprintf(log, cap, "no kernel %s in the source", one.c_str()); return -3; }
+            pso = [D->dev newComputePipelineStateWithFunction:f error:&e];
+            if (!pso) { if (log) snprintf(log, cap, "%s", e ? e.localizedDescription.UTF8String : "pipeline failed"); return -4; }
+            cache[key] = pso;
+            if (log) snprintf(log, cap, "threadExecutionWidth %lu, maxTotalThreadsPerThreadgroup %lu, static threadgroup memory %lu", (unsigned long)pso.threadExecutionWidth,
+                              (unsigned long)pso.maxTotalThreadsPerThreadgroup, (unsigned long)pso.staticThreadgroupMemoryLength);
+        }
+        psos.push_back(pso);
+    }
+    if (reps <= 0 || psos.empty()) return 0;
+    if (wait_all() != E_OK) return -5;
+    const uint64_t g0 = D->gpu_ns.load(); const double t0 = now_s();
+    for (int r = 0; r < reps; r++) { const unsigned g[3] = { gx[r % psos.size()], grid[1], grid[2] }; dispatch(psos[r % psos.size()], args, (size_t)argsize, g, tg, 0, false, "lab"); }
+    if (wait_all() != E_OK) { if (log) snprintf(log, cap, "%s", D->err.c_str()); return -6; }
+    const double gpu = (double)(D->gpu_ns.load() - g0) * 1e-9, wall = now_s() - t0;
+    return (gpu > 0 ? gpu : wall) / reps;
+}}
 
 }  // extern "C"

@@ -267,6 +267,14 @@ class Q4Engine:
             if mode != "off" and self.fingerprint is not None and not (mode == "auto" and layers is not None):   # a truncated graph (tests) takes a profile only when one is named
                 self.profile = tn.load_profile(self.fingerprint, None if mode == "auto" else mode)
             for k in tn.SWITCH_ORDER: self.m.gpu_option(k, None)   # the switches are per process: nothing left of an engine loaded before
+            # Metal, no machine profile: up to 3 MTP drafts per pass while their joint probability stays above 0.5. A pass of 3 tokens
+            # costs 1.4 times a pass of one on an Apple M5 Max (sampled writing, 5 texts: 66.9 tokens/s with 1 draft, 75.9 with 2,
+            # 78.7 with this setting; same tokens). `formic tune` measures it per machine; FORMIC_Q4_DEPTH_MAC=depth[:min_prob].
+            if sys.platform == "darwin":
+                try:
+                    dm = os.environ.get("FORMIC_Q4_DEPTH_MAC", "3:0.5").split(":")
+                    self.depth_default = max(0, int(dm[0])); self.min_prob_default = float(dm[1]) if len(dm) > 1 else 0.0
+                except Exception: pass
             if self.profile:
                 done = tn.apply_switches(self.m, self.profile.get("switches")); self.depth_default = int(self.profile.get("depth", 1))
                 self.min_prob_default = float(self.profile.get("min_prob", 0.0))
@@ -330,7 +338,17 @@ class Q4Engine:
                 try: blk1024 = self.m.gpu_info()["free"] - 1.08 * self.kv_bytes() - self.side_bytes() - self.block_bytes() > 1.0e9
                 except Exception: blk1024 = False
                 if not blk1024: self._rb_plan = None
-            if blk1024: self.m.gpu_option("FORMIC_Q4_READ_BLOCK", 1024)
+            # Metal, every expert on the card and room to spare: blocks of 2 048 rows (the routed experts on the matrix units read
+            # each expert's weights once per block: measured on an Apple M5 Max, 1 283 -> 1 417 tokens/s on 8 192 tokens; 4 096
+            # rows: +3 % more on long prompts, -8 % on 2 000 tokens). FORMIC_Q4_READ_BLOCK_MAC sets the rows (1024: as elsewhere).
+            blk_rows = 1024
+            if blk1024 and sys.platform == "darwin" and xcb <= 0:
+                try:
+                    want = max(1024, min(4096, int(os.environ.get("FORMIC_Q4_READ_BLOCK_MAC", "4096")) // 1024 * 1024))
+                    if want > 1024 and self.m.read_mode().get("matrix_experts") and self.m.gpu_info()["free"] - 1.08 * self.kv_bytes() - self.side_bytes() - self.block_bytes() - 0.65e6 * (want - 1024) > 4.0e9:
+                        blk_rows = want; self._rb_plan = want
+                except Exception: pass
+            if blk1024: self.m.gpu_option("FORMIC_Q4_READ_BLOCK", blk_rows)
             self.blk1024 = blk1024
             # cuBLAS prompt reading: bf16 copies of the dense matrices kept on the card (about 3.2 GB) when it has the room for them
             # beyond the context asked for (and a margin); FORMIC_Q4_BLAS_KEEP_GB caps them (0: none, every block writes them out)
@@ -349,6 +367,19 @@ class Q4Engine:
                 if off >= 0.005: self.m.set_top_k(self.m.top_k_model)
                 log(f"experts per token: {self.m.c['top_k']} " + ("(every expert on the card: 12 instead of the model's 8)" if off < 0.005 else
                     f"(the model's {self.m.top_k_model}: {100 * off:.1f} % of the expert uses are off the card, 12 would bring more of them over the bus)"))
+            # Metal, fast reading: FORMIC_Q4_READ_EXPERTS=8 reads the prompts with the model's own experts per token while the answers
+            # are written with 12 (a third less expert work when a prompt is read; measured on an Apple M5 Max with the 8-bit
+            # products: 2 482 -> 3 124 tokens/s on 8 192 tokens, mean KL against the exact reading 0.006 -> 0.016). Default: as the
+            # writing (the user chose the 8-bit products with 12 experts, 2026-12-18). The exact reading always uses the writing's.
+            self.read_experts = 0
+            try:
+                if sys.platform == "darwin" and self.m.read_mode().get("matrix_experts"):
+                    rk = int(os.environ.get("FORMIC_Q4_READ_EXPERTS", "0"))
+                    if 0 < rk < int(self.m.c["top_k"]):
+                        self.m.gpu_option("FORMIC_Q4_READ_EXPERTS", rk); self.read_experts = rk
+                        log(f"experts per token while a prompt is read: {rk} (fast reading; {self.m.c['top_k']} when writing)")
+            except Exception as ex:
+                log(f"experts of the reading not set: {ex}")
             if pl.TIERS[5] in ex_:
                 xs = self.m.xc_stats()
                 log(f"expert cache: {ex_[pl.TIERS[5]]} experts kept in host memory ({xs['host_bytes'] / 1e9:.1f} GB), {int(xs['slots'])} slots on the card "
@@ -367,6 +398,22 @@ class Q4Engine:
                     self.side_ctx = min(32768, total // (4 + self.side_n)); total -= self.side_n * (self.side_ctx + int(0.25e9 // self.bytes_per_position()))
                 self.ctx = total
                 log(f"automatic context: {self.ctx} positions ({self.bytes_per_position() / 1024:.1f} KB of VRAM per position)")
+        if gpu:
+            # Metal (unified memory): bf16 copies of the routed experts kept for the prompt reading on the matrix units, layer by
+            # layer from the first, in the memory left once the context asked for has its room (a block then reads them in place
+            # instead of writing 256 experts out per layer: measured on an Apple M5 Max). Automatic budget: the device keeps a
+            # quarter of its working set free; FORMIC_Q4_MX_KEEP_GB sets it (0: none). The decoding never reads these copies.
+            self.mx_kept = 0.0
+            try:
+                if self.m.read_mode().get("matrix_experts") and xcb <= 0 and layers is None:
+                    env = os.environ.get("FORMIC_Q4_MX_KEEP_GB", "auto").strip().lower(); gi = self.m.gpu_info(); tot = self.m.gpu_card()[2]
+                    states = 1.08 * self.kv_bytes() + self.side_bytes() + self.block_bytes()
+                    room = gi["free"] - states - 6e9
+                    cap = min(room, 0.75 * tot - (tot - gi["free"]) - states) if env in ("", "auto") else min(room, float(env) * 1e9)
+                    if cap > 1e9: self.mx_kept = self.m.mx_keep(cap)
+                    if self.mx_kept: log(f"prompt reading: {self.mx_kept / 1e9:.1f} GB of {'8-bit' if self.m.read_mode().get('int8_products') else 'bf16'} routed experts kept on the card")
+            except Exception as ex:
+                log(f"bf16 routed experts not kept: {ex}")
         if gpu and self._df_path:
             from . import dflash
             self.drafter = dflash.Drafter.open(self.m, self._df_path); self.depth_default = dflash.BLOCK - 1; self.min_prob_default = dflash.MIN_PROB
@@ -469,12 +516,13 @@ class Q4Engine:
         profile is written for the next loads. Returns the profile (the existing one when there is one and not force)."""
         from . import tune as tn
         if not self.gpu or (self.profile and not force): return self.profile
+        d0 = (self.depth_default, self.min_prob_default)
         try:
             self.profile = tn.tune(self, quick=quick, log=log); self.depth_default = int(self.profile.get("depth", 1)); self.min_prob_default = float(self.profile.get("min_prob", 0.0))
         except Exception as ex:                                   # a tuning that fails never prevents the engine from running: back to the defaults
             log(f"automatic tuning interrupted ({type(ex).__name__}: {ex}): default settings")
             for k in tn.SWITCH_ORDER: self.m.gpu_option(k, None)
-            self.m.gpu_option(tn.COMPILED[0], None, compile=True); self.profile = None; self.depth_default = 1; self.min_prob_default = 0.0
+            self.m.gpu_option(tn.COMPILED[0], None, compile=True); self.profile = None; self.depth_default, self.min_prob_default = d0
         self.reset()
         return self.profile
 

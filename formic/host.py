@@ -28,6 +28,15 @@ def gpus():
     or a container often has the driver without nvidia-smi on its PATH (WSL keeps it in /usr/lib/wsl/lib)."""
     global _GPUS
     if _GPUS is not None: return _GPUS
+    if sys.platform == "darwin":                              # Apple Silicon: the GPU of the Metal backend, its memory = the working set Metal recommends
+        try:
+            from . import metal
+            i = metal.info()
+            _GPUS = [dict(name=f"{i['device']} (Metal)", vram_total_mib=int(i["recommended_working_set"] // (1 << 20)), vram_used_mib=int(i["allocated"] // (1 << 20)),
+                          driver="Metal 4" if i.get("metal4") else "Metal", compute_cap="metal", gpu_cores=i.get("gpu_cores"))] if i and "error" not in i else []
+        except Exception:
+            _GPUS = []
+        return _GPUS
     from .planner import gpu_info
     g = gpu_info()
     if not g:
@@ -81,8 +90,9 @@ def use_gpu(s, con, model=None):
     if getattr(s, "gpu", None) is not None: os.environ["CUDA_VISIBLE_DEVICES"] = str(s.gpu)
     c = card(s)
     if c is None:
-        con.say("No NVIDIA GPU found (the CUDA driver is missing or reports no card): running on the CPU, which is very slow.\n"
-                "  With an NVIDIA card: install its driver, then check with `formic doctor`.")
+        if sys.platform == "darwin": con.say("No Metal GPU found (the engine core was built without its Metal backend?): running on the CPU, which is very slow.")
+        else: con.say("No NVIDIA GPU found (the CUDA driver is missing or reports no card): running on the CPU, which is very slow.\n"
+                      "  With an NVIDIA card: install its driver, then check with `formic doctor`.")
         return False
     need = {"q4": 24, "f1": 16, "inkling": 12}.get(model.family if model else "q4", 24)
     if c["vram_total_mib"] < need * 1024 - 1600:
@@ -141,7 +151,9 @@ def placement_text(plan):
 def reading_text(plan):
     r = plan.get("reading") or {}
     if not r: return None
-    return "fast (Tensor Cores; not bit-identical to the reference)" if r.get("tensor_cores") else "exact"
+    if r.get("tensor_cores"): return "fast (Tensor Cores; not bit-identical to the reference)"
+    if r.get("metal_products"): return "fast (GPU matrix units; not bit-identical to the reference)"      # Apple GPUs
+    return "exact"
 
 
 def load_model(model, s, con, log):

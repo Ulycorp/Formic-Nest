@@ -427,6 +427,7 @@ def _tune_q4(a, model, con, log):
 
 BENCH_PROMPT = "Explain in about 300 words how a hash table handles collisions, with one short example."
 BENCH_TEXT = "The public library is one of the oldest shared institutions of a town: it keeps books, maps and records and lends them to anyone. "
+BENCH_WARM = "A river crosses the old town from east to west; seven bridges join its banks and a market fills the main square every Saturday. "
 
 
 def cmd_bench(a):
@@ -447,7 +448,11 @@ def cmd_bench(a):
         one(BENCH_PROMPT, 24, 1)                                                    # warm-up: kernels, caches
         runs = [one(BENCH_PROMPT, min(a.tokens, ctx // 2), 10 + r)["stats"] for r in range(a.rounds)]
         w = statistics.median(float(s.get("decode_tok_s") or 0.0) for s in runs)
-        long = one(BENCH_TEXT * max(10, min(220, ctx // 40)), 1, 1); st = long["stats"]
+        reps = max(10, min(220, ctx // 40))
+        # warm-up of the reading: the first long prompt after the load also makes the block buffers and kernels of the reading
+        # (an Apple M5 Max read 12 000 tokens at 1 800 tokens/s the first time, 3 100 the next); another text, so nothing is reused
+        one(BENCH_WARM * reps, 1, 2)
+        long = one(BENCH_TEXT * reps, 1, 1); st = long["stats"]
         n = int(st.get("prefill_tokens") or long["usage"]["prompt_tokens"]); r = n / st["prefill_s"] if st.get("prefill_s") else 0.0
         res = dict(model=ld.served_as, device=ld.summary["device"], context=ctx, writing_tok_s=round(w, 1), reading_tok_s=round(r, 1),
                    prompt_tokens=n, reading=ld.summary.get("reading") or "exact")
@@ -486,18 +491,20 @@ def cmd_doctor(a):
             v = x["vram_total_mib"] / 1024
             fits = [n for n, need in (("formic-v2-flash", 23), ("formic-v1", 15), ("formic-v1.5", 11)) if v >= need]
             text = f"{x['name']}, {v:.0f} GB, driver {x['driver']} -- " + (f"full speed for {', '.join(fits)}" if fits else "small card: every model runs, slowly")
+            if x.get("gpu_cores"): text = f"{x['name']}, {x['gpu_cores']} GPU cores, {v:.0f} GB of unified memory for the GPU, {x['driver']} -- " + (f"every expert on the GPU for {', '.join(fits)}" if fits else "part of the experts in a more compact format or off the GPU")
             line(f"GPU {i}", True if v >= 23 else None, text)
     else:
-        line("GPU", None, "no NVIDIA GPU found (no CUDA driver, or no card)", "the engine then runs on the CPU, very slowly")
+        line("GPU", None, "no Metal GPU found (engine core built without its Metal backend?)" if sys.platform == "darwin" else "no NVIDIA GPU found (no CUDA driver, or no card)",
+             "the engine then runs on the CPU, very slowly")
     drv = "nvcuda.dll" if sys.platform == "win32" else (ctypes.util.find_library("cuda") or "libcuda.so.1")
     try: ctypes.CDLL(drv); drv_ok = True
     except OSError: drv_ok = False
-    if g or drv_ok: line("CUDA driver", drv_ok, drv if drv_ok else f"{drv} cannot be loaded", "install or repair the NVIDIA driver")
+    if sys.platform != "darwin" and (g or drv_ok): line("CUDA driver", drv_ok, drv if drv_ok else f"{drv} cannot be loaded", "install or repair the NVIDIA driver")
     try:
         from . import native
         L = native.lib(); line("Engine core", True, f"{native._lib_path()} ({native.simd_name()}, {L.fm_version().decode()})")
         rtc = native.nvrtc_path(); rtc_ok = os.path.exists(rtc)
-        if g or drv_ok: line("NVRTC", rtc_ok, rtc if rtc_ok else "not found", "pip install nvidia-cuda-nvrtc-cu12")
+        if sys.platform != "darwin" and (g or drv_ok): line("NVRTC", rtc_ok, rtc if rtc_ok else "not found", "pip install nvidia-cuda-nvrtc-cu12")
     except Exception as ex:
         line("Engine core", False, str(ex), "reinstall formic-nest, or build the core from the sources (native/build.sh)")
     try:

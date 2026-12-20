@@ -158,11 +158,14 @@ class Engine:
         return self
 
     def close(self):
-        for _ in self._extra: self._q.put(None)
+        # one stop per worker, all of them read the same queue: the main worker could take the stop meant for an extra one, which
+        # then waited for ever (formic bench hung at its end on a Mac serving two conversations at once)
+        n = len(self._extra) + (1 if self._worker is not None else 0)
+        for _ in range(n): self._q.put(None)
         for t in self._extra: t.join()
         self._extra = []
         if self._worker is not None:
-            self._q.put(None); self._worker.join(); self._worker = None
+            self._worker.join(); self._worker = None
         if self.be is not None:
             if self.batcher is not None:
                 self.batcher.close(); self.batcher = None
