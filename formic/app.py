@@ -385,7 +385,8 @@ def cmd_rm(a):
 def cmd_tune(a):
     con = Console(); log = _Log(a.verbose)
     model = store.ensure(_spec(a), con, cache_dir=a.cache_dir, threads=a.threads, offline=a.offline)
-    if a.cpu or not gpus(): raise StoreError("tuning concerns the GPU engine: no NVIDIA GPU found (or --cpu given)")
+    if a.cpu or not gpus(): raise StoreError("tuning concerns the GPU engine: " + ("no Metal GPU found (engine core built without its Metal backend?)" if sys.platform == "darwin"
+                                                                                 else "no NVIDIA GPU found") + " (or --cpu given)")
     if model.family == "q4": return _tune_q4(a, model, con, log)
     try: ld = load_model(model, a, con, log)
     except Exception as ex: return _load_failed(ex, log)
@@ -412,6 +413,7 @@ def _tune_q4(a, model, con, log):
                         layers=a.test_layers, vram_gb=a.vram_gb, profile=profile, log=log)
     try: e = engine("auto")
     except Exception as ex: return _load_failed(ex, log)
+    prof = None
     try:
         if e.profile and not a.force:
             con.say(f"This machine already has a profile ({e.profile.get('date')}): MTP depth {e.profile.get('depth')}. Use --force to measure again."); return 0
@@ -419,9 +421,18 @@ def _tune_q4(a, model, con, log):
             e.close(); e = engine("off")
         con.say(f"Tuning {e.device}: every candidate setting is measured and checked to give the same tokens ({'5 to 10' if a.quick else '10 to 25'} minutes)...")
         prof = e.auto_tune(quick=a.quick, log=lambda s: print(s, flush=True), force=True)
-        if prof: con.say("Done. The profile is applied automatically from now on (`formic serve`, `chat`, `run`).")
     finally:
         e.close()
+    if prof and sys.platform == "darwin" and not getattr(a, "exact_read", False) and not a.test_layers and prof.get("space") == "metal":
+        # Mac: the paths of the fast reading, one process each (the Metal backend picks its path once per process), each checked
+        # against the exact reading; what is kept goes to the profile just written (reading_env, applied at load)
+        from .q4 import tune as qt, tune_read as tr
+        print(f"5. fast prompt reading: {'the default checked' if a.quick else 'the paths of this Mac in turn'} against the exact reading (one load each)", flush=True)
+        rd = tr.tune_reading(model.package, model.cache, log=lambda s: print(s, flush=True), quick=a.quick)
+        prof["reading_env"] = rd.get("env") or {}; prof["reading_check"] = {k: v for k, v in rd.items() if k != "env"}
+        try: qt.write_profile(prof, prof["machine"])
+        except Exception as ex: print(f"  profile not updated: {ex}", flush=True)
+    if prof: con.say("Done. The profile is applied automatically from now on (`formic serve`, `chat`, `run`).")
     return 0
 
 
@@ -481,7 +492,16 @@ def cmd_doctor(a):
     if sys.platform.startswith("linux"):                       # the model name, not the architecture platform.processor() gives
         try: c["name"] = next(l.split(":", 1)[1].strip() for l in open("/proc/cpuinfo") if l.startswith("model name"))
         except (OSError, StopIteration): pass
-    line("CPU", bool(c.get("avx2") or c.get("arm64")), f"{c.get('name') or '?'} -- {cpus} usable threads" + ("" if c.get("avx2") else " -- no AVX2"),
+    pe = ""
+    if sys.platform == "darwin":                               # Apple Silicon: performance and efficiency cores (the CPU share of a plan uses the first)
+        try:
+            import subprocess
+            sv = lambda k: subprocess.run(["sysctl", "-n", k], capture_output=True, text=True, timeout=5).stdout.strip()
+            lv = [(int(sv(f"hw.perflevel{i}.physicalcpu") or 0), sv(f"hw.perflevel{i}.name") or f"level {i}") for i in range(int(sv("hw.nperflevels") or 0))]
+            if lv: pe = " (" + " + ".join(f"{n} {nm}" for n, nm in lv) + " cores)"    # (names as macOS gives them: Super / Performance / Efficiency)
+        except Exception:
+            pass
+    line("CPU", bool(c.get("avx2") or c.get("arm64")), f"{c.get('name') or '?'} -- {cpus} usable threads{pe}" + ("" if c.get("avx2") or c.get("arm64") else " -- no AVX2"),
          "the engine needs an x86-64 CPU with AVX2 and FMA")
     line("Memory", True if tot >= 30e9 else None, f"{tot / 1e9:.0f} GB ({av / 1e9:.0f} GB available)",
          "32 GB or more is recommended: with less, part of the model is read from disk while it runs")
@@ -491,11 +511,26 @@ def cmd_doctor(a):
             v = x["vram_total_mib"] / 1024
             fits = [n for n, need in (("formic-v2-flash", 23), ("formic-v1", 15), ("formic-v1.5", 11)) if v >= need]
             text = f"{x['name']}, {v:.0f} GB, driver {x['driver']} -- " + (f"full speed for {', '.join(fits)}" if fits else "small card: every model runs, slowly")
-            if x.get("gpu_cores"): text = f"{x['name']}, {x['gpu_cores']} GPU cores, {v:.0f} GB of unified memory for the GPU, {x['driver']} -- " + (f"every expert on the GPU for {', '.join(fits)}" if fits else "part of the experts in a more compact format or off the GPU")
+            if x.get("gpu_cores"): text = f"{x['name']}, {x['gpu_cores']} GPU cores, {x['vram_total_mib'] * 2 ** 20 / 1e9:.0f} GB of unified memory for the GPU, {x['driver']} -- " + (f"every expert on the GPU for {', '.join(fits)}" if fits else "part of the experts in a more compact format or off the GPU")
             line(f"GPU {i}", True if v >= 23 else None, text)
     else:
         line("GPU", None, "no Metal GPU found (engine core built without its Metal backend?)" if sys.platform == "darwin" else "no NVIDIA GPU found (no CUDA driver, or no card)",
              "the engine then runs on the CPU, very slowly")
+    if sys.platform == "darwin" and g:                       # Apple Silicon: what the Metal backend sees, and its self-tests
+        try:
+            from . import metal
+            mc = metal.machine(); stt = metal.selftest()
+            if mc:
+                line("Metal", True, f"Apple GPU family {mc['apple_family']}{', Metal 4' if mc['metal4'] else ''}; {mc['gpu_working_set_gb']:.1f} GB of the "
+                     f"{mc['memory_gb']:.1f} GB of memory usable by the GPU (recommendedMaxWorkingSetSize); macOS {mc['macos']}")
+            if stt and "error" not in stt:
+                mm = f"Metal 4 matmul2d {stt['matmul2d']}" + (f" ({stt['matmul2d_tflops']:.0f} TFLOP/s bf16)" if stt["matmul2d"] == "passed" else "")
+                line("Matrix units", True if stt["simdgroup_matrices"] == "passed" else None,
+                     f"self-tests against the CPU: simdgroup matrices {stt['simdgroup_matrices']}; {mm}; 8-bit products {'passed' if stt['int8_products'] else 'off'}",
+                     "the prompts are then read by the engine's own kernels (slower); the writing does not use them")
+            elif stt: line("Matrix units", None, stt["error"])
+        except Exception as ex:
+            line("Metal", None, f"Metal facts unavailable ({type(ex).__name__}: {ex})")
     drv = "nvcuda.dll" if sys.platform == "win32" else (ctypes.util.find_library("cuda") or "libcuda.so.1")
     try: ctypes.CDLL(drv); drv_ok = True
     except OSError: drv_ok = False

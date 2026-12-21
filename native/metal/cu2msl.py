@@ -854,6 +854,48 @@ struct GdpP {"""),
     # layer), a fifth of the GPU time of a prompt reading. Here a column is held by 4 threads of the same SIMD-group (32 values
     # each, lane = 8 * quarter + column) and the two dot products are reduced by shuffles: 0.18 ms (outils/lab/gdr_lab.py).
     # Grid: value heads * vd / (8 * SIMD-groups per block); key dimension 128 only (the host checks).
+    # ---- A2 (Metal only, FMM_ROUTE = env FORMIC_METAL_ROUTE): q4_route, see the comment in the patched text
+    ("Q4_KERNEL_SRC", """    for (int e = tid; e < E; e += blockDim.x) {
+        const float v = pr[e]; int rank = 0;
+        for (int f = 0; f < E; f++) { const float w = pr[f]; rank += (w > v) || (w == v && f < e); }
+        if (rank < K) { idx[rank] = e; pk[rank] = v; }
+    }
+    __syncthreads();
+    // the gate logit of the shared expert, by the last warp while the first threads write the selection
+    if (warp == nw - 1) { const float d = bf16r(q4_cdot(p.sgw, x, H, lane)); if (lane == 0) p.sgv[t] = d; }""", """#if FMM_ROUTE
+    // Apple GPUs (FMM_ROUTE = env FORMIC_METAL_ROUTE): bit 1, the gate logit of the shared expert by the last warp WHILE the
+    // others rank the experts (when it has none to rank); bit 2, the rank of an expert counted by two neighbour threads, each over
+    // half of the experts, added by a shuffle (integer counts: the same ranks). Same values, same writes.
+    const bool early = (FMM_ROUTE & 1) && E <= (int)blockDim.x - 32;
+    int per = 1;                                            // threads per expert: 2, 4 or 8 when they fit in the block
+    if (FMM_ROUTE & 2) while (per < 8 && E % (2 * per) == 0 && (2 * per * E) % 32 == 0 && 2 * per * E <= (int)blockDim.x - (early ? 32 : 0)) per *= 2;
+    if (early && warp == nw - 1) { const float d = bf16r(q4_cdot(p.sgw, x, H, lane)); if (lane == 0) p.sgv[t] = d; }
+    if (per > 1) {
+        if (tid < per * E) {
+            const int e = tid / per, h = tid - e * per, len = E / per, f0 = h * len, f1 = f0 + len; const float v = pr[e]; int rk = 0;
+            for (int f = f0; f < f1; f++) { const float w = pr[f]; rk += (w > v) || (w == v && f < e); }
+            for (int o = 1; o < per; o <<= 1) rk += __shfl_xor_sync(0xffffffffu, rk, o);
+            if (h == 0 && rk < K) { idx[rk] = e; pk[rk] = v; }
+        }
+    } else {
+        for (int e = tid; e < E; e += blockDim.x) {
+            const float v = pr[e]; int rank = 0;
+            for (int f = 0; f < E; f++) { const float w = pr[f]; rank += (w > v) || (w == v && f < e); }
+            if (rank < K) { idx[rank] = e; pk[rank] = v; }
+        }
+    }
+    __syncthreads();
+    if (!early && warp == nw - 1) { const float d = bf16r(q4_cdot(p.sgw, x, H, lane)); if (lane == 0) p.sgv[t] = d; }
+#else
+    for (int e = tid; e < E; e += blockDim.x) {
+        const float v = pr[e]; int rank = 0;
+        for (int f = 0; f < E; f++) { const float w = pr[f]; rank += (w > v) || (w == v && f < e); }
+        if (rank < K) { idx[rank] = e; pk[rank] = v; }
+    }
+    __syncthreads();
+    // the gate logit of the shared expert, by the last warp while the first threads write the selection
+    if (warp == nw - 1) { const float d = bf16r(q4_cdot(p.sgw, x, H, lane)); if (lane == 0) p.sgv[t] = d; }
+#endif"""),
     ("Q4_KERNEL_SRC", "struct GdoP {", """extern "C" __global__ void __launch_bounds__(256) q4_gdrm(GdrP p) {
     const int tid = threadIdx.x, lane = tid & 31, sg = tid >> 5, nsg = blockDim.x >> 5, vd = p.vd, kd = p.kd, nv = p.nv, cpg = 8 * nsg, gph = vd / cpg;
     const int h = blockIdx.x / gph, j = (blockIdx.x - h * gph) * cpg + sg * 8 + (lane & 7), qd = lane >> 3, kh = h / (nv / p.nk), KD = p.nk * kd, NV = nv * vd;

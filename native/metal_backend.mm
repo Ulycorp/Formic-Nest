@@ -1318,6 +1318,9 @@ bool init_device() {
         D = new Dev();
         D->dev = dev; D->q = [dev newCommandQueueWithMaxCommandBufferCount:256]; D->ev = [dev newSharedEvent];
         D->cores = gpu_core_count(); D->total = dev.recommendedMaxWorkingSetSize;
+        // a smaller Mac simulated (FORMIC_METAL_SIM_GB, set by the engine for --vram-gb): every budget of the backend and of the
+        // engine's native code (free memory, dense-attention buffers, caches) follows that GPU share instead of this Mac's
+        if (const char* sim = getenv("FORMIC_METAL_SIM_GB")) { const double v = atof(sim) * 1e9; if (v > 0 && v < (double)D->total) D->total = (uint64_t)v; }
         D->sync_each = env_on("FORMIC_METAL_SYNC_EACH"); D->barrier = env_on("FORMIC_METAL_BARRIER"); D->prof = env_on("FORMIC_METAL_PROF");
         { const char* se = getenv("FORMIC_METAL_STREAMS"); D->streams = !(se && se[0] == '0'); }   // stream-aware barriers: default on (M3)
         if (const char* pm = getenv("FORMIC_METAL_PROF")) if (pm[0] == '2') {
@@ -1689,6 +1692,13 @@ int fmm_gemm_info(int* out, int n) {
     for (int i = 0; i < n && i < 9; i++) out[i] = v[i];
     return 9;
 }
+// doctor: the matrix-unit paths compiled and checked against the CPU now (simdgroup matrices, gathered grouped products, Metal 4
+// matmul2d, 8-bit products: gemm_init and its self-tests), then their states as fmm_gemm_info gives them; -1: no Metal device
+int fmm_selftest(int* out, int n) { @autoreleasepool {
+    if (!init_device()) return -1;
+    { LOCK; gemm_init(); }
+    return fmm_gemm_info(out, n);
+}}
 
 // ---- NVRTC
 int fmm_nvrtcCreateProgram(void** prog, const char* src, const char*, int, const char* const*, const char* const*) {
@@ -1737,6 +1747,8 @@ int fmm_nvrtcCompileProgram(void* prog, int n, const char* const* opts) {
         macros[@"FMM_XB"] = [NSString stringWithUTF8String:(xb && *xb) ? xb : "4"];
         const char* gs = getenv("FORMIC_METAL_GRPS");                  // q4_grp: prefix sums over the experts by shuffles (same table)
         macros[@"FMM_GRPS"] = [NSString stringWithUTF8String:(gs && *gs) ? gs : "1"];
+        const char* rt = getenv("FORMIC_METAL_ROUTE");                // q4_route on Apple GPUs (same values; see cu2msl.py)
+        macros[@"FMM_ROUTE"] = [NSString stringWithUTF8String:(rt && *rt) ? rt : "2"];   // 2: ranks by two threads (1 row 15.46 -> 15.34 ms, 4 rows 22.28 -> 22.17)
         const char* vk = getenv("FORMIC_METAL_VK");                    // BF16 rounding of the decoded weights in 3 float operations (same bits)
         macros[@"FMM_VK"] = [NSString stringWithUTF8String:(vk && *vk) ? vk : "3"];   // bit 0: F1X4 / FX6 Metal units, bit 1: the weights rounded two by two
         const char* fg = getenv("FORMIC_METAL_FWG");                   // Metal grouped F1X4 unit (bit-identical): default on (M5 Max)

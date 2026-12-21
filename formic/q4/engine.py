@@ -337,6 +337,8 @@ class Q4Engine:
         if gpu:
             from . import tune as tn
             from .. import native as qn
+            if vram_gb and vram_gb > 0 and sys.platform == "darwin":   # a smaller Mac simulated: the Metal backend's own budgets follow it too
+                os.environ.setdefault("FORMIC_METAL_SIM_GB", str(float(vram_gb)))
             name = self.m.gpu_init(device); mode = os.environ.get("FORMIC_Q4_PROFILE") or profile or "off"
             try: self.fingerprint = tn.fingerprint(self.m, name)
             except Exception: self.fingerprint = None
@@ -352,12 +354,18 @@ class Q4Engine:
                     self.depth_default = max(0, int(dm[0])); self.min_prob_default = float(dm[1]) if len(dm) > 1 else 0.0
                 except Exception: pass
             if self.profile:
+                # Mac: the path of the fast reading formic tune kept (formic.q4.tune_read; read by the Metal backend at its first
+                # product, after this): the operator's own setting of a variable wins
+                for k, v in (self.profile.get("reading_env") or {}).items(): os.environ.setdefault(str(k), str(v))
                 done = tn.apply_switches(self.m, self.profile.get("switches")); self.depth_default = int(self.profile.get("depth", 1))
                 self.min_prob_default = float(self.profile.get("min_prob", 0.0))
                 if costs is None and self.profile.get("costs"): costs = tuple(self.profile["costs"])
                 log(f"machine profile {self.profile.get('id')} ({self.profile.get('date')}): {len(done)} settings, MTP depth {tn.depth_label(self.depth_default, self.min_prob_default)}"
                     + (f", costs {list(costs)}" if self.profile.get("costs") else ""))
-            try: self._blk_auto = "FORMIC_Q4_READ_BLOCK" not in os.environ and self.m.gpu_card()[2] >= 10e9   # blocks of 1 024 rows: decided
+            # Mac, --vram-gb: a smaller Mac simulated -- the budgets of the reading (copies, blocks, context) are taken from that memory,
+            # not from the free memory of this one (unified memory: what the engine takes, the system does not have)
+            self._vram_sim = vram_gb * 1e9 if (vram_gb and vram_gb > 0 and sys.platform == "darwin") else 0.0
+            try: self._blk_auto = "FORMIC_Q4_READ_BLOCK" not in os.environ and self._gpu_total() >= 10e9   # blocks of 1 024 rows: decided
             except Exception: self._blk_auto = False                                                            # once the experts are placed
             costs = tuple(costs) if costs is not None else tn.COSTS_DEFAULT; self.costs = costs
             # ctx "fit": the largest context that keeps every expert in VRAM (F1X4, or F1XV -- 11 % smaller, read as directly --
@@ -365,6 +373,16 @@ class Q4Engine:
             # read from host memory. Computed for every load: the log tells what the context asked for costs.
             try:
                 self.ctx_fit, side_fit = self._fit_positions(vram_gb)
+                if sys.platform == "darwin" and os.environ.get("FORMIC_Q4_FIT_MAC", "1") != "0":
+                    # Mac (unified memory): the speed first. Every expert in F1X4 with the model's whole context when it fits (128 GB);
+                    # else in F1X4 with 262 144 positions, what is left going to the copies of the fast reading (48 to 64 GB); else in
+                    # F1X4 with the largest context of at least 32 768; else the rule above (F1XV, then the experts on demand). Measured
+                    # on the M5 Max with 48 GB for the GPU (a 64 GB Mac simulated): the rule above gave 934 912 positions with the
+                    # experts in F1XV and no copies -- reading 622 to 652 tokens/s, writing 66 to 70 (journal, part C).
+                    x4, side4 = self._fit_positions(vram_gb, x4=True)
+                    if x4 >= self.max_positions: self.ctx_fit, side_fit = x4, side4
+                    elif x4 >= 262144: self.ctx_fit, side_fit = 262144, min(side4, 32768)
+                    elif x4 >= 32768: self.ctx_fit, side_fit = x4, side4
                 if fit_ctx:
                     self.ctx = self.ctx_fit
                     if self.side_auto: self.side_ctx = side_fit
@@ -378,8 +396,17 @@ class Q4Engine:
             except Exception as ex:
                 if fit_ctx: raise
                 self.ctx_fit = None
-            plan_arr, summary = pl.make_plan(self.m, plan, counts=counts, vram_bytes=(vram_gb * 1e9 - self.state_bytes() if vram_gb > 0 else None), fixed_share=fixed_share,
-                                             costs=costs, reserve_bytes=self.state_bytes())
+            try:
+                plan_arr, summary = pl.make_plan(self.m, plan, counts=counts, vram_bytes=(vram_gb * 1e9 - self.state_bytes() if vram_gb > 0 else None), fixed_share=fixed_share,
+                                                 costs=costs, reserve_bytes=self.state_bytes())
+            except ValueError as ex:
+                # a very small Mac (8 GB): the buffers of the block reading (~2.4 GB) are what does not fit -- the prompts are then read
+                # pass by pass (slower) rather than the model not loading at all
+                if not (sys.platform == "darwin" and "does not fit" in str(ex) and self.block_bytes() > 0.5e9): raise
+                self._no_blocks = True; self.m.gpu_option("FORMIC_Q4_READ_BLOCK", 0)
+                log("this Mac's GPU share cannot also hold the buffers of the block reading: prompts are read pass by pass (slower)")
+                plan_arr, summary = pl.make_plan(self.m, plan, counts=counts, vram_bytes=(vram_gb * 1e9 - self.state_bytes() if vram_gb > 0 else None), fixed_share=fixed_share,
+                                                 costs=costs, reserve_bytes=self.state_bytes())
             # what the caches of experts leave free once the rest is placed: the decoding states, and with experts kept in host
             # memory (tier 5) also the buffers of the block reading and a margin for what grows with the reading (measured on an
             # RTX 3060: 0.88 GB of state with its block buffers for 16 384 positions, +0.09 GB over a prompt of 4 096 tokens; with
@@ -410,8 +437,19 @@ class Q4Engine:
             self.m.set_xcache(xcb)
             self.device = self.m.gpu_graph(device=device, plan=plan_arr); self.placement = dict(summary, rapport=self.m.placement)
             log(f"GPU: {self.device} | placement: {json.dumps(self.placement, default=float)}")
+            if sys.platform == "darwin":                       # the Mac as the Metal backend sees it, and the self-tests of its matrix units
+                try:
+                    from .. import metal as _mt
+                    mc, stt = _mt.machine(), _mt.selftest()
+                    if mc: log(f"Mac: {mc['chip']}, {mc['gpu_cores']} GPU cores, {mc['memory_gb']:.0f} GB of memory ({mc['gpu_working_set_gb']:.1f} GB usable by the GPU), "
+                               f"Apple GPU family {mc['apple_family']}{', Metal 4' if mc['metal4'] else ''}, macOS {mc['macos']}")
+                    if stt and "error" not in stt:
+                        log(f"matrix units (self-tests against the CPU): simdgroup matrices {stt['simdgroup_matrices']}, Metal 4 matmul2d {stt['matmul2d']}"
+                            + (f" ({stt['matmul2d_tflops']:.0f} TFLOP/s bf16)" if stt["matmul2d"] == "passed" else "") + f", 8-bit products {'passed' if stt['int8_products'] else 'off'}")
+                except Exception as ex:
+                    log(f"Mac facts unavailable: {ex}")
             if blk1024 and xcb <= 0 and not auto_ctx:          # every expert on the card: the room left must hold the context asked for too
-                try: blk1024 = self.m.gpu_info()["free"] - 1.08 * self.kv_bytes() - self.side_bytes() - self.block_bytes() > 1.0e9
+                try: blk1024 = self._gpu_free() - 1.08 * self.kv_bytes() - self.side_bytes() - self.block_bytes() > 1.0e9
                 except Exception: blk1024 = False
                 if not blk1024: self._rb_plan = None
             # Metal, every expert on the card and room to spare: blocks of 2 048 rows (the routed experts on the matrix units read
@@ -421,7 +459,7 @@ class Q4Engine:
             if blk1024 and sys.platform == "darwin" and xcb <= 0:
                 try:
                     want = max(1024, min(4096, int(os.environ.get("FORMIC_Q4_READ_BLOCK_MAC", "4096")) // 1024 * 1024))
-                    if want > 1024 and self.m.read_mode().get("matrix_experts") and self.m.gpu_info()["free"] - 1.08 * self.kv_bytes() - self.side_bytes() - self.block_bytes() - 0.65e6 * (want - 1024) > 4.0e9:
+                    if want > 1024 and self.m.read_mode().get("matrix_experts") and self._gpu_free() - 1.08 * self.kv_bytes() - self.side_bytes() - self.block_bytes() - 0.65e6 * (want - 1024) > 4.0e9:
                         blk_rows = want; self._rb_plan = want
                 except Exception: pass
             if blk1024: self.m.gpu_option("FORMIC_Q4_READ_BLOCK", blk_rows)
@@ -432,7 +470,7 @@ class Q4Engine:
             try:
                 if self.m.read_mode().get("cublas") and xcb <= 0:
                     cap = float(os.environ.get("FORMIC_Q4_BLAS_KEEP_GB", "8")) * 1e9
-                    room = self.m.gpu_info()["free"] - (0.0 if auto_ctx else 1.08 * self.kv_bytes() + self.side_bytes()) - self.block_bytes() - float(os.environ.get("FORMIC_Q4_BLAS_KEEP_MARGIN_GB", "1.5")) * 1e9
+                    room = self._gpu_free() - (0.0 if auto_ctx else 1.08 * self.kv_bytes() + self.side_bytes()) - self.block_bytes() - float(os.environ.get("FORMIC_Q4_BLAS_KEEP_MARGIN_GB", "1.5")) * 1e9
                     if min(cap, room) > 0.1e9: self.blas_kept = self.m.blas_keep(min(cap, room))
                     if self.blas_kept: log(f"prompt reading: {self.blas_kept / 1e9:.1f} GB of bf16 dense weights kept on the card")
             except Exception as ex:
@@ -469,7 +507,7 @@ class Q4Engine:
                 # estimated), the plan having been made for the minimum context -- no speed is traded for context. A larger
                 # context is a choice: --ctx N, and the plan then moves experts out of their fastest format to make room.
                 fixed = 0.30e9 + 0.30e9 + (0.65e6 * (1024 - 256) if blk1024 else 0.0)   # the rest of a state, its snapshot, the buffers (blocks of 1 024 rows); a margin
-                total = int(max(4096, min(self.max_positions, (self.m.gpu_info()["free"] - fixed) // self.bytes_per_position())))
+                total = int(max(4096, min(self.max_positions, (self._gpu_free() - fixed) // self.bytes_per_position())))
                 if self.side_auto and total >= 24576:     # the side state takes a fifth of the positions (at most 32 768) and its own buffers
                     self.side_ctx = min(32768, total // (4 + self.side_n)); total -= self.side_n * (self.side_ctx + int(0.25e9 // self.bytes_per_position()))
                 self.ctx = total
@@ -482,7 +520,7 @@ class Q4Engine:
             self.mx_kept = 0.0
             try:
                 if self.m.read_mode().get("matrix_experts") and xcb <= 0 and layers is None:
-                    env = os.environ.get("FORMIC_Q4_MX_KEEP_GB", "auto").strip().lower(); gi = self.m.gpu_info(); tot = self.m.gpu_card()[2]
+                    env = os.environ.get("FORMIC_Q4_MX_KEEP_GB", "auto").strip().lower(); gi = {"free": self._gpu_free()}; tot = self._gpu_total()
                     states = 1.08 * self.kv_bytes() + self.side_bytes() + self.block_bytes()
                     room = gi["free"] - states - 6e9
                     cap = min(room, 0.75 * tot - (tot - gi["free"]) - states) if env in ("", "auto") else min(room, float(env) * 1e9)
@@ -490,6 +528,16 @@ class Q4Engine:
                     if self.mx_kept: log(f"prompt reading: {self.mx_kept / 1e9:.1f} GB of {'8-bit' if self.m.read_mode().get('int8_products') else 'bf16'} routed experts kept on the card")
             except Exception as ex:
                 log(f"bf16 routed experts not kept: {ex}")
+            # Metal: the drafts' own lm_head (FORMIC_Q4_DRAFT_HEAD: q4 | first:N | top:N; see Q4Model.draft_head): MTP drafts only
+            # Default on macOS: top:65536 (4-bit codes of the 65 536 most frequent tokens, 71 MB). Apple M5 Max, sampled writing, 8
+            # texts x 4 seeds, alternated, same tokens: 93.4 -> 98.6 tokens/s (the whole vocabulary in 4 bits: +3.2 %; 32 768 tokens:
+            # +4.4 %; 131 072: as 65 536). FORMIC_Q4_DRAFT_HEAD=off: the drafts read the exact lm_head, as on other systems.
+            self.draft_head = ""
+            dh = os.environ.get("FORMIC_Q4_DRAFT_HEAD", "top:65536" if sys.platform == "darwin" else "").strip()
+            if dh.lower() in ("off", "0", "none", "exact"): dh = ""
+            if dh and sys.platform == "darwin" and self.m.mtp_on:
+                try: b = self.m.draft_head(dh); self.draft_head = dh; log(f"drafts: their own lm_head {dh} ({b / 1e6:.0f} MB; the verification reads the exact one)")
+                except Exception as ex: log(f"draft lm_head not built: {ex}")
         if gpu and self._df_path:
             from . import dflash
             self.drafter = dflash.Drafter.open(self.m, self._df_path); self.depth_default = dflash.BLOCK - 1; self.min_prob_default = dflash.MIN_PROB
@@ -560,19 +608,36 @@ class Q4Engine:
             blas = 0.25e9 + 0.016e6 * max(0, rb - 256) if blas_on else 0.0
             # + the streams of a group read layer by layer (8 192 rows, 32 KB each): on with experts in host memory, so on the
             # cards under 20 GB (the tiers are not known yet when the plan asks)
-            lay_rows = rm.get("layers", 0) or (8192 if (self.m.gpu_card()[2] < 20e9 and os.environ.get("FORMIC_Q4_READ_LAYERS", "-1") != "0") else 0)
+            lay_rows = rm.get("layers", 0) or (8192 if (self._gpu_total() < 20e9 and os.environ.get("FORMIC_Q4_READ_LAYERS", "-1") != "0") else 0)
             lay = lay_rows * (self.m.c["hc_count"] * self.m.c["hidden"] * 4 + 600)
             # the stage buffers (rows of FORMIC_Q4_READ_SUB, 256 with cuBLAS, else 64): about 0.6 MB per row; 0.28 GB above holds 64
             sub = int(os.environ.get("FORMIC_Q4_READ_SUB", "256" if blas_on else "64"))
             lay += 0.6e6 * max(0, min(sub, rb) - 64)
-            return (0.28e9 + 0.65e6 * max(0, rb - 256) + blas + lay + (0.15e9 * self.side_n if self.side_ctx else 0.0)) if (self.gpu and self.m.gpu_card()[2] >= 6e9) else 0.0
+            if getattr(self, "_no_blocks", False) or os.environ.get("FORMIC_Q4_READ_BLOCK", "").strip() == "0":   # prompts read pass by pass: no block buffers
+                return (0.15e9 * self.side_n if self.side_ctx else 0.0) if self.gpu else 0.0
+            if sys.platform == "darwin" and self.gpu and self._gpu_total() < 64e9:
+                # a Mac under 64 GB, where the budget is tight: what the first block actually allocates (Apple M5 Max simulating 16 and 24 GB
+                # Macs, blocks of 256 rows: +1.37 GB without the matrix products of the reading, +2.40 GB with them -- the estimate below
+                # said 0.92 and the GPU share was overrun by 1 GB at the first prompt)
+                return 1.40e9 + 0.65e6 * max(0, rb - 256) + (1.05e9 if blas_on else 0.0) + (0.15e9 * self.side_n if self.side_ctx else 0.0)
+            return (0.28e9 + 0.65e6 * max(0, rb - 256) + blas + lay + (0.15e9 * self.side_n if self.side_ctx else 0.0)) if (self.gpu and self._gpu_total() >= 6e9) else 0.0
         except Exception: return 0.0
 
-    def _fit_positions(self, vram_gb=0.0):
+    def _gpu_total(self):
+        """memory of the device: that of the smaller Mac simulated by --vram-gb (macOS), else the device's"""
+        return getattr(self, "_vram_sim", 0.0) or self.m.gpu_card()[2]
+
+    def _gpu_free(self):
+        """free memory of the device; with --vram-gb on macOS, what is left of the simulated memory once this engine's allocations are made"""
+        sim = getattr(self, "_vram_sim", 0.0)
+        if not sim: return self.m.gpu_info()["free"]
+        _, _, tot, free = self.m.gpu_card(); return max(0.0, sim - (tot - free))
+
+    def _fit_positions(self, vram_gb=0.0, x4=False):
         """(context, side context) of ctx "fit": what is left of the VRAM once every expert is there in its smallest direct
-        format, the other matrices, the fixed buffers; 2 % kept as a margin, rounded down to 1 024 positions."""
-        sizes, other = self.m.expert_bytes(); free = vram_gb * 1e9 if vram_gb > 0 else self.m.gpu_info()["free"]
-        ex = float(np.where(sizes[:, :, 2] > 0, sizes[:, :, 2], sizes[:, :, 0]).sum()) if sizes.shape[2] > 2 else float(sizes[:, :, 0].sum())
+        format (x4: in F1X4), the other matrices, the fixed buffers; 2 % kept as a margin, rounded down to 1 024 positions."""
+        sizes, other = self.m.expert_bytes(); free = (vram_gb * 1e9 if vram_gb > 0 else self.m.gpu_info()["free"]) if not getattr(self, "_vram_sim", 0.0) else self._gpu_free()
+        ex = float(np.where(sizes[:, :, 2] > 0, sizes[:, :, 2], sizes[:, :, 0]).sum()) if (sizes.shape[2] > 2 and not x4) else float(sizes[:, :, 0].sum())
         side_on = self.side_auto or self.side_ctx > 0
         pos = int(0.98 * (free - other - ex - 0.85e9 - (0.25e9 * self.side_n if side_on else 0.0)) / (1.08 * self.bytes_per_position()))
         self.fit_all = pos >= 8192                                # False: the card cannot hold every expert, whatever the context

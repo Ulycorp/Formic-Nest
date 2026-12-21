@@ -95,6 +95,12 @@ def use_gpu(s, con, model=None):
                       "  With an NVIDIA card: install its driver, then check with `formic doctor`.")
         return False
     need = {"q4": 24, "f1": 16, "inkling": 12}.get(model.family if model else "q4", 24)
+    if sys.platform == "darwin" and (model is None or model.family == "q4"):
+        if c["vram_total_mib"] < 22 * 1024:                    # Formic V2 Flash on a Mac whose GPU share is under ~22 GB (Macs of 16 to 24 GB)
+            con.say(f"Note: macOS gives the GPU {c['vram_total_mib'] * 2 ** 20 / 1e9:.1f} GB of this Mac's memory; Formic V2 Flash needs about 22 GB to keep every "
+                    f"expert on it. The most used experts stay on the GPU and the others are copied there when a text needs them: the answers are "
+                    f"the same, the writing slower (and slower still when macOS keeps the model's files on the SSD instead of in memory).")
+        return True
     if c["vram_total_mib"] < need * 1024 - 1600:
         con.say(f"Note: {c['name']} has {c['vram_total_mib'] / 1024:.0f} GB of memory; {model.title if model else 'this model'} is comfortable "
                 f"from {need} GB. Part of the model may stay in host memory, and answers will then be slower.")
@@ -145,6 +151,11 @@ def placement_text(plan):
         return (f"{100 * (1 - off - cached):.0f} % of expert calls served by experts kept on the GPU, {100 * cached:.0f} % by a cache on the GPU "
                 f"filled from host memory as the text needs them" + (f", {100 * off:.0f} % from host memory or disk (slower)" if off else ""))
     if not off: return "every expert on the GPU"
+    if sys.platform == "darwin" and "on demand" in (p.get("experts") or {}):     # a Mac whose GPU share cannot hold every expert (16 to 24 GB)
+        ex = p.get("experts") or {}; n_od = int(ex.get("on demand", 0)); n_gpu = sum(int(v) for k, v in ex.items() if k != "on demand")
+        return (f"{n_gpu} experts kept on the GPU serve {100 * (1 - off):.0f} % of the expert calls; the other {n_od} are copied to the GPU when the text "
+                f"selects them (from memory, or from the SSD when macOS has evicted them): {100 * off:.0f} % of the calls, slower. 8 experts per token; "
+                f"prompts are read pass by pass (no block reading with experts on demand)")
     return f"{100 * (1 - off):.0f} % of expert calls served from the GPU, {100 * off:.0f} % from host memory (slower; a 24 GB card holds them all)"
 
 

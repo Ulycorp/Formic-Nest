@@ -2806,6 +2806,7 @@ struct Q4Gpu {
     // tier 3: experts loaded on demand. FV2 blobs uploaded from the page cache into an LRU cache of VRAM slots when the
     // routing of a layer asks for them (the pass then stops at each routing: one synchronisation per layer)
     struct OdSlot { int row = -1, e = -1; uint64_t tick = 0; };
+    std::vector<int32_t> od_blk_sel;                          // Metal, block reading with experts on demand: the block's selections (q4_gblock)
     bool od = false; std::vector<OdSlot> od_slots; std::vector<int32_t> od_map; CUdeviceptr od_arena = 0; size_t od_s13 = 0, od_s2 = 0; uint64_t od_tick = 0;
     uint8_t* od_stage = nullptr; FKVHost* od_tstage = nullptr; int32_t* od_sel = nullptr; int od_stage_n = 0;
     // wall clock of the host side (fm_q4_gpu_times): [0] pass: inputs staged (embedding, PLE rows, rope) [1] of which PLE rows
@@ -2998,7 +2999,7 @@ static std::unordered_map<std::string, int> g_q4_opt;
 // of the backend (native/metal_backend.mm). Order = their place at the end of fm_q4_gpu_switches (formic/q4/tune.py SWITCH_ORDER).
 static const struct { const char* env; const char* mac; int def; } Q4_METAL_VARIANTS[] = {
     { "FORMIC_METAL_XB", "FMM_XB", 4 }, { "FORMIC_METAL_VK", "FMM_VK", 3 }, { "FORMIC_METAL_FW", "FMM_FW", 1 }, { "FORMIC_METAL_FWG", "FMM_FWG", 1 },
-    { "FORMIC_METAL_FW6", "FMM_FW6", 0 }, { "FORMIC_METAL_NOPF", "FMM_NOPF", 32 }, { "FORMIC_METAL_SEGX", "FMM_SEGX", 1 } };
+    { "FORMIC_METAL_FW6", "FMM_FW6", 0 }, { "FORMIC_METAL_NOPF", "FMM_NOPF", 32 }, { "FORMIC_METAL_SEGX", "FMM_SEGX", 1 }, { "FORMIC_METAL_ROUTE", "FMM_ROUTE", 2 } };
 static int q4_env_int(const char* name, int dflt) {
     const auto it = g_q4_opt.find(name); if (it != g_q4_opt.end()) return it->second;
     const char* e = getenv(name); return e && *e ? atoi(e) : dflt;
@@ -3084,7 +3085,9 @@ static void q4_read_switches(Q4Model& m) {
     // (then, with the grouped unit written for Apple GPUs -- FMM_FWG --, from 3 tokens: sampled writing on real text, 3 adaptive
     // drafts 76.0 -> 79.4 tokens/s, 6 adaptive drafts 65.2 -> 71.6; a third to a half of the expert decodes of such a pass are shared)
     { const int v = q4_env_int("FORMIC_Q4_DEC_GROUP", Q4_METAL ? 3 : 4); K.dec_group = v <= 0 ? 0 : std::max(2, v); }
-    { const int v = q4_env_int("FORMIC_Q4_HCU_SPLIT", 1); K.hcu_split = std::max(0, v); }
+    // Metal: the segments of `down` reduced once by q4_hcs only from 5 tokens; below, by every q4_hcu block (Apple M5 Max, alternated:
+    // pass of 1 row 15.44 -> 15.23 ms, of 4 rows 22.23 -> 22.13 ms; the same values, see q4_hcu)
+    { const int v = q4_env_int("FORMIC_Q4_HCU_SPLIT", Q4_METAL ? 5 : 1); K.hcu_split = std::max(0, v); }
     // Reading on the Tensor Cores: the default where they exist (sm_80 and later). Not bit-identical to the reference (see
     // Q4_WIDEC); FORMIC_Q4_READ_TC=0 (--read-exact) reads by the same blocks with the exact products. The decoding never uses it.
     K.read_tc = G.cc_major >= 8 && q4_env_int("FORMIC_Q4_READ_TC", 1) != 0; K.read_atc = q4_env_int("FORMIC_Q4_READ_ATC", 1) != 0;
@@ -3372,18 +3375,29 @@ static double q4_fx_est(const Q4Gpu& K, const FE8& M) { const int f = q4_fmt_fir
 static inline int q4_tier(const Q4Gpu& K, const fm_q4_config& c, int row, int e) { return K.tier.empty() ? 0 : K.tier[(size_t)row * c.n_exp + e]; }
 // FV2 "blob" of one matrix for q4_fkm: [tables 30720 B | half steps m x 4 | group offsets (m / 8 + 1) x 8 | data + padding]
 static size_t q4_blob_bytes(const FE8& M) { return 30720 + (size_t)M.m * 4 + ((size_t)M.m / 8 + 1) * 8 + (((size_t)M.fv->h.data_len + 64 + 7) & ~(size_t)7); }
+// the 7 x 4096 symbol slots of an FV2 view, rebuilt from its file (as fv_open builds them; its checks were made then): Metal releases
+// the experts' tables once their GPU formats are built (q4_slots_release) and an expert loaded on demand rebuilds them here
+static void q4_fv_slots(const FV& F, std::vector<uint32_t>& out) {
+    const uint8_t* b = F.file.data; uint64_t p = F.h.off_tabs; out.assign((size_t)7 * 4096, 0);
+    for (int t = 0; t < 7; t++) {
+        uint32_t ns; memcpy(&ns, b + p + 4, 4); p += 8; uint32_t c = 0;
+        for (uint32_t s = 0; s < ns; s++) { uint16_t f; memcpy(&f, b + p + 2 * s, 2); for (uint32_t k = 0; k < f; k++) out[(size_t)t * 4096 + c + k] = s | ((uint32_t)f << 8) | (k << 20); c += f; }
+        p += 2 * (uint64_t)ns; p = (p + 3) & ~3ull;
+    }
+}
 static void q4_blob_write(const FE8& M, uint8_t* dst, uint64_t addr, FKVHost& h) {
     const FV& F = *M.fv; const size_t ng = M.m / 8, total = q4_blob_bytes(M); uint32_t* tab = (uint32_t*)dst; memset(dst, 0, 30720);
+    thread_local std::vector<uint32_t> tl; const uint32_t* slot = F.slot.empty() ? (q4_fv_slots(F, tl), tl.data()) : F.slot.data();
     uint8_t* vsym = dst; uint32_t* vfc = tab + 2048; uint8_t* ksym = dst + 10240; uint32_t* kfc = tab + 2560 + 4096;
     for (int t = 0; t < 2; t++) for (int sl = 0; sl < 4096; sl++) {          // coordinate tables 1, 2: symbol bytes + f | cum << 16
-        const uint32_t e = F.slot[(size_t)(1 + t) * 4096 + sl], sy = e & 255; vsym[(size_t)t * 4096 + sl] = (uint8_t)sy; vfc[(size_t)t * 256 + sy] = ((e >> 8) & 4095) | ((uint32_t)(sl - (e >> 20)) << 16); }
+        const uint32_t e = slot[(size_t)(1 + t) * 4096 + sl], sy = e & 255; vsym[(size_t)t * 4096 + sl] = (uint8_t)sy; vfc[(size_t)t * 256 + sy] = ((e >> 8) & 4095) | ((uint32_t)(sl - (e >> 20)) << 16); }
     for (int t = 0; t < 4; t++) for (int sl = 0; sl < 4096; sl++) {          // last-coordinate tables 3 .. 6
-        const uint32_t e = F.slot[(size_t)(3 + t) * 4096 + sl], sy = e & 255; ksym[(size_t)t * 4096 + sl] = (uint8_t)sy; kfc[(size_t)t * 256 + sy] = ((e >> 8) & 4095) | ((uint32_t)(sl - (e >> 20)) << 16); }
+        const uint32_t e = slot[(size_t)(3 + t) * 4096 + sl], sy = e & 255; ksym[(size_t)t * 4096 + sl] = (uint8_t)sy; kfc[(size_t)t * 256 + sy] = ((e >> 8) & 4095) | ((uint32_t)(sl - (e >> 20)) << 16); }
     size_t o = 30720; const size_t o_hs = o; memcpy(dst + o, M.half_step.data(), (size_t)M.m * 4); o += (size_t)M.m * 4;
     const size_t o_go = o; memcpy(dst + o, F.grpoff, (ng + 1) * 8); o += (ng + 1) * 8;
     memcpy(dst + o, F.data, F.h.data_len); memset(dst + o + F.h.data_len, 0, total - o - F.h.data_len);
     uint32_t f3[3] = { 0, 0, 0 };
-    for (int sl = 0; sl < 4096; sl++) { const uint32_t e = F.slot[sl], sy = e & 255; if (sy < 3) f3[sy] = (e >> 8) & 4095; }
+    for (int sl = 0; sl < 4096; sl++) { const uint32_t e = slot[sl], sy = e & 255; if (sy < 3) f3[sy] = (e >> 8) & 4095; }
     h = FKVHost{}; h.tab = addr; h.hs = addr + o_hs; h.grpoff = addr + o_go; h.data = addr + o; h.base = 0;
     for (int t = 0; t < 8; t++) { h.lo[t] = F.lo[t]; h.esc[t] = F.esc[t]; }
     h.c_f0 = f3[0]; h.c_f1 = f3[1]; h.c_f2 = f3[2]; h.c_cum1 = f3[0]; h.c_cum2 = f3[0] + f3[1];
@@ -3728,39 +3742,76 @@ static bool q4_xc_wait(Q4Model& m) {
     K.xc_pf = false;
     return G.check(G.api.cuStreamWaitEvent(FM_SCOMP(G), K.xc_ev[1], 0), "event") || (set_err(G.err), false);
 }
+#if defined(__APPLE__) && defined(FORMIC_METAL)
+// Mac, a small-memory Mac simulated (FORMIC_Q4_SIM_SSD=1, never by default): every expert loaded on demand also pays a real read
+// of its bytes from the SSD past the page cache (F_NOCACHE), at a random place of a scratch file of FORMIC_Q4_SIM_SSD_GB (4 by
+// default) written once past the cache -- what a Mac pays whose memory cannot keep the package's pages. The blob itself is
+// still built from the page cache: same bits, only the time of the read is added (counted in od_build_s).
+static uint64_t g_sim_ssd_span = 0;
+static int q4_sim_ssd_fd() {
+    static int fd = -2;
+    if (fd != -2) return fd;
+    fd = -1; const char* e = getenv("FORMIC_Q4_SIM_SSD"); if (!e || e[0] != '1') return fd;
+    const char* g = getenv("FORMIC_Q4_SIM_SSD_GB"); const uint64_t size = (uint64_t)((g && *g ? atof(g) : 4.0) * 1e9) & ~(uint64_t)((64 << 20) - 1);
+    const char* td = getenv("TMPDIR"); const std::string path = std::string(td && *td ? td : "/tmp") + "/formic_sim_ssd_" + std::to_string((long)getpid()) + ".bin";
+    const int w = ::open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0600); if (w < 0) return fd;
+    fcntl(w, F_NOCACHE, 1); std::vector<uint64_t> blk((64 << 20) / 8); uint64_t x = 88172645463325252ull;
+    for (auto& v : blk) { x ^= x << 13; x ^= x >> 7; x ^= x << 17; v = x; }
+    for (uint64_t o = 0; o < size; o += 64 << 20) if (::pwrite(w, blk.data(), 64 << 20, (off_t)o) != (ssize_t)(64 << 20)) { ::close(w); ::unlink(path.c_str()); return fd; }
+    ::fsync(w); ::close(w);
+    fd = ::open(path.c_str(), O_RDONLY); ::unlink(path.c_str());      // (gone from the disk when the process ends)
+    if (fd >= 0) { fcntl(fd, F_NOCACHE, 1); g_sim_ssd_span = size - (16 << 20); }
+    fprintf(stderr, "[q4] SSD simulated: every expert loaded on demand is also read from a %.1f GB scratch file past the page cache\n", size / 1e9);
+    return fd;
+}
+#endif
 // tier 3: the experts the routing of layer `row` selected (ids in od_sel, np of them) are in VRAM before their kernels run.
 // A miss takes the least recently used slot not needed by this step; its two blobs are built from the FV2 view (page cache)
 // by the pool, then uploaded with the templates that point to the slot. Called between two segments of a pass (stream idle).
-static bool q4_od_load(Q4Model& m, int row, const Q4Layer& Ly, const Q4GLayer& D, int np) {
+static bool q4_od_load(Q4Model& m, int row, const Q4Layer& Ly, const Q4GLayer& D, int np, const int32_t* sel = nullptr) {
     Q4Gpu& K = *m.qg; GpuBackend& G = *m.gpu; CudaApi& a = G.api; const fm_q4_config& c = q4_cfg(m); const int E = c.n_exp; const size_t sb = K.od_s13 + K.od_s2;
     struct Miss { int e, slot; }; std::vector<Miss> miss; const uint64_t tick = ++K.od_tick;
     for (int k = 0; k < np; k++) {
-        const int e = K.od_sel[k];
+        const int e = (sel ? sel : K.od_sel)[k];
         if (e < 0 || e >= E) { set_err("GPU graph: bad expert id from the routing"); return false; }
         if (q4_tier(K, c, row, e) != 3) continue;
         int32_t& sl = K.od_map[(size_t)row * E + e];
         if (sl >= 0) { if (K.od_slots[sl].tick != tick) K.od_hits++; K.od_slots[sl].tick = tick; continue; }
         int best = -1; uint64_t bt = ~0ull;
         for (int q = 0; q < (int)K.od_slots.size(); q++) if (K.od_slots[q].tick != tick && K.od_slots[q].tick < bt) { bt = K.od_slots[q].tick; best = q; }
-        if (best < 0 || (int)miss.size() >= K.od_stage_n) { set_err("GPU graph: on-demand expert cache too small for one step"); return false; }
+        // (Metal: more misses than the staging holds are built and copied in turns -- its copies take the bytes at the call)
+        if (best < 0 || (!Q4_METAL && (int)miss.size() >= K.od_stage_n)) { set_err("GPU graph: on-demand expert cache too small for one step"); return false; }
         Q4Gpu::OdSlot& o = K.od_slots[best]; if (o.row >= 0) K.od_map[(size_t)o.row * E + o.e] = -1;
         o.row = row; o.e = e; o.tick = tick; sl = best; miss.push_back({ e, best }); K.od_miss++;
     }
     if (miss.empty()) return true;
+    for (size_t b0 = 0; b0 < miss.size(); b0 += (size_t)K.od_stage_n) {
+    const size_t nb = std::min(miss.size() - b0, (size_t)K.od_stage_n);
     const double tb0 = now_s();
-    m.pool->run((int)miss.size() * 2, [&](int i, int) {
-        const Miss& q = miss[i / 2]; const bool dn = (i & 1) != 0; const FE8* M = dn ? Ly.dn[q.e] : Ly.gu[q.e]; const size_t off = dn ? K.od_s13 : 0;
+#if defined(__APPLE__) && defined(FORMIC_METAL)
+    if (q4_sim_ssd_fd() >= 0) {                              // (simulation only: the SSD read of each missing expert, see q4_sim_ssd_fd)
+        const int fd = q4_sim_ssd_fd();
+        m.pool->run((int)nb * 2, [&](int i, int) {
+            const Miss& q = miss[b0 + i / 2]; const FE8* M = (i & 1) ? Ly.dn[q.e] : Ly.gu[q.e]; const size_t n = q4_blob_bytes(*M);
+            uint64_t h = (tick * 0x9E3779B97F4A7C15ull) ^ ((uint64_t)(b0 + i + 1) * 0xBF58476D1CE4E5B9ull); h ^= h >> 31; h *= 0x94D049BB133111EBull; h ^= h >> 29;
+            std::vector<uint8_t> buf(n); (void)::pread(fd, buf.data(), n, (off_t)((h % g_sim_ssd_span) & ~(uint64_t)16383));
+        });
+    }
+#endif
+    m.pool->run((int)nb * 2, [&](int i, int) {
+        const Miss& q = miss[b0 + i / 2]; const bool dn = (i & 1) != 0; const FE8* M = dn ? Ly.dn[q.e] : Ly.gu[q.e]; const size_t off = dn ? K.od_s13 : 0;
         q4_blob_write(*M, K.od_stage + (size_t)(i / 2) * sb + off, (uint64_t)K.od_arena + (uint64_t)q.slot * sb + off, K.od_tstage[i]);
     });
     const double tb1 = now_s(); K.od_t_build += tb1 - tb0;
-    for (size_t i = 0; i < miss.size(); i++) {
-        const FE8* A = Ly.gu[miss[i].e]; const FE8* B = Ly.dn[miss[i].e]; const CUdeviceptr dst = K.od_arena + (CUdeviceptr)((size_t)miss[i].slot * sb);
-        const size_t na = q4_blob_bytes(*A), nb = q4_blob_bytes(*B); K.od_up_bytes += (double)(na + nb);
-        if (!G.check(a.cuMemcpyHtoDAsync(dst, K.od_stage + i * sb, na, FM_SCOMP(G)), "expert upload") || !G.check(a.cuMemcpyHtoDAsync(dst + K.od_s13, K.od_stage + i * sb + K.od_s13, nb, FM_SCOMP(G)), "expert upload")
-            || !G.check(a.cuMemcpyHtoDAsync(D.k13 + (CUdeviceptr)((size_t)miss[i].e * sizeof(FKVHost)), &K.od_tstage[2 * i], sizeof(FKVHost), FM_SCOMP(G)), "expert template")
-            || !G.check(a.cuMemcpyHtoDAsync(D.k2 + (CUdeviceptr)((size_t)miss[i].e * sizeof(FKVHost)), &K.od_tstage[2 * i + 1], sizeof(FKVHost), FM_SCOMP(G)), "expert template")) { set_err(G.err); return false; }
+    for (size_t i = 0; i < nb; i++) {
+        const Miss& q = miss[b0 + i]; const FE8* A = Ly.gu[q.e]; const FE8* B = Ly.dn[q.e]; const CUdeviceptr dst = K.od_arena + (CUdeviceptr)((size_t)q.slot * sb);
+        const size_t na = q4_blob_bytes(*A), nbb = q4_blob_bytes(*B); K.od_up_bytes += (double)(na + nbb);
+        if (!G.check(a.cuMemcpyHtoDAsync(dst, K.od_stage + i * sb, na, FM_SCOMP(G)), "expert upload") || !G.check(a.cuMemcpyHtoDAsync(dst + K.od_s13, K.od_stage + i * sb + K.od_s13, nbb, FM_SCOMP(G)), "expert upload")
+            || !G.check(a.cuMemcpyHtoDAsync(D.k13 + (CUdeviceptr)((size_t)q.e * sizeof(FKVHost)), &K.od_tstage[2 * i], sizeof(FKVHost), FM_SCOMP(G)), "expert template")
+            || !G.check(a.cuMemcpyHtoDAsync(D.k2 + (CUdeviceptr)((size_t)q.e * sizeof(FKVHost)), &K.od_tstage[2 * i + 1], sizeof(FKVHost), FM_SCOMP(G)), "expert template")) { set_err(G.err); return false; }
     }
     K.od_t_enq += now_s() - tb1;
+    }
     return true;
 }
 // job of a matrix placed at fixed width; pad0 tells the kernels its format (0 F1X4, 1 FX8, 2 FX6, 3 F1XV)
@@ -4236,9 +4287,9 @@ static bool q4_ple_g(Q4Model& m, Q4GState& g, const Q4GLayer& D, CUdeviceptr X, 
 }
 // the K best logits of n rows of LOGITS -> TKV / TKI rows [0, n) and, after the pass, the pinned copies tkv_h / tki_h
 static bool q4_topk_ok(const Q4Model& m, int K) { return K >= 1 && K <= Q4_TOPK_MAX && m.c.vocab >= K && (m.c.vocab + 2047) / 2048 <= 128; }
-static bool q4_topk_g(Q4Model& m, Q4GState& g, int n, int Kk) {
+static bool q4_topk_g(Q4Model& m, Q4GState& g, int n, int Kk, int cols = 0) {
     GpuBackend& G = *m.gpu; Q4Gpu& K = *m.qg; Q4PScope ps(G, K, "q4_topk"); const int V = m.c.vocab, nb = 8192 / Q4_TOPK_MAX;      // 128 chunks
-    TopkPH a{ g.LOGITS, V, V, Kk, nb, g.TCV, g.TCI, g.TKV, g.TKI }; void* args[] = { &a };
+    TopkPH a{ g.LOGITS, V, cols > 0 ? cols : V, Kk, nb, g.TCV, g.TCI, g.TKV, g.TKI }; void* args[] = { &a };   // (cols: the first columns only)
     if (!G.check(G.launch(K.f_topk[0], (unsigned)n, nb, 1, 256, 1, 1, 0, FM_SCOMP(G), args), "q4_topk_a") || !G.check(G.launch(K.f_topk[1], (unsigned)n, 1, 1, 1024, 1, 1, 0, FM_SCOMP(G), args), "q4_topk_b")
         || !G.check(G.api.cuMemcpyDtoHAsync(g.tkv_h, g.TKV, (size_t)n * Kk * 4, FM_SCOMP(G)), "top-k download") || !G.check(G.api.cuMemcpyDtoHAsync(g.tki_h, g.TKI, (size_t)n * Kk * 4, FM_SCOMP(G)), "top-k download")) { set_err(G.err); return false; }
     G.n_launch += 2; return true;
@@ -4888,7 +4939,12 @@ static bool q4_gblk_alloc(Q4Model& m, Q4State& S, int chunks) {
     return true;
 }
 // the block size in force (rows; 0: reading by passes): FORMIC_Q4_READ_BLOCK, a multiple of Q4_TG up to Q4_BLK_MAX
-static int q4_read_block(const Q4Model& m) { return m.qg && !m.qg->od ? m.qg->read_block : 0; }
+// Metal: the block reading also runs with experts on demand (FORMIC_Q4_OD_BLOCK=0: by passes, as elsewhere) when the cache holds
+// the experts of a whole layer: the block stops after each routing and loads what all its rows selected (q4_gblock)
+static bool q4_od_blk(const Q4Model& m) {
+    return Q4_METAL && m.qg && m.qg->od && q4_env_int("FORMIC_Q4_OD_BLOCK", 1) != 0 && (int)m.qg->od_slots.size() >= q4_cfg(m).n_exp;
+}
+static int q4_read_block(const Q4Model& m) { return m.qg && (!m.qg->od || q4_od_blk(m)) ? m.qg->read_block : 0; }
 // rows per block for one state: the model's, or less when the state asked for it (fm_q4_state_read_block: the side slot of a
 // server reads by blocks of 64 rows, half the buffers of a block of 256)
 static int q4_read_block_of(const Q4Model& m, const Q4State& S) {
@@ -5188,11 +5244,8 @@ static int q4_gblock(Q4Model& m, Q4State& S, const int32_t* tok, int N, const in
     const Q4BlkPtr own = q4_blk_get(g); std::vector<Q4Inj> prev(B);
     g.wdec_used = 0; g.wdec_map.clear(); q4_tl_blk = &g;           // cuBLAS products: every matrix written out again for this block
     struct BlkReset { ~BlkReset() { q4_tl_blk = nullptr; } } blk_reset;
-    const bool ok = q4_graph_run(m, g, key, [&] {
-        if (!G.check(a.cuMemcpyHtoDAsync(g.bX, g.bx_h, g.bs[0] * B, FM_SCOMP(G)), "streams upload")
-            || !G.check(a.cuMemcpyHtoDAsync(g.bAUX, g.baux_h, g.bs[1] * B, FM_SCOMP(G)), "pass inputs upload")) { set_err(G.err); return false; }
-        for (auto& pv : prev) pv = Q4Inj{};
-        for (int sg = 0; sg <= L; sg++) {
+    // one segment of the block: the experts of layer sg - 1, then layer sg up to its routing (sg = L: the last injection)
+    auto seg = [&](int sg) -> bool {
             if (sg >= 1) {
                 if (grouped) { q4_blk_set(g, own); if (!q4_gmoe_blk(m, S, sg - 1, B, prev, W)) return false; }
                 else for (int ch = 0; ch < B; ch++) { q4_blk_set(g, q4_blk_chunk(g, ch)); if (!q4_gseg_b(m, S, sg, TG, prev[ch])) return false; }
@@ -5205,13 +5258,41 @@ static int q4_gblock(Q4Model& m, Q4State& S, const int32_t* tok, int N, const in
             // final hyper-connection of q4_gseg_a (norms, mixer for the head) was computed chunk by chunk for nothing
             else if (W && sg == L && grouped) { q4_blk_set(g, own); if (!q4_gblk_fold(m, S, B, W, prev)) return false; }
             else for (int ch = 0; ch < B; ch++) { q4_blk_set(g, q4_blk_chunk(g, ch)); if (!q4_gseg_a(m, S, sg, TG, false, 0, beyond, 0, prev[ch])) return false; }
-        }
+            return true; };
+    auto head = [&]() -> bool {
+        if (!G.check(a.cuMemcpyHtoDAsync(g.bX, g.bx_h, g.bs[0] * B, FM_SCOMP(G)), "streams upload")
+            || !G.check(a.cuMemcpyHtoDAsync(g.bAUX, g.baux_h, g.bs[1] * B, FM_SCOMP(G)), "pass inputs upload")) { set_err(G.err); return false; }
+        for (auto& pv : prev) pv = Q4Inj{};
+        return true; };
+    auto tail = [&]() -> bool {
         if (mtpb) {
             if (!G.check(a.cuMemcpyHtoDAsync(g.bME, g.bme_h, (size_t)N * H * 4, FM_SCOMP(G)), "MTP inputs upload")
                 || !G.check(a.cuMemcpyHtoDAsync(g.bMAUX, g.bmaux_h, g.bs[1] * B, FM_SCOMP(G)), "MTP inputs upload")) { set_err(G.err); return false; }
             q4_blk_set(g, own); if (!q4_gmtp_blk(m, S, B, W)) return false;
         }
-        return true; });
+        return true; };
+    bool ok = true;
+    if (!m.qg->od) ok = q4_graph_run(m, g, key, [&] { if (!head()) return false; for (int sg = 0; sg <= L; sg++) if (!seg(sg)) return false; return tail(); });
+    else {                                                  // Metal, experts on demand (q4_od_blk): a graph per segment, as q4_gchunk does
+        // (allocated once at its largest: a graph keeps the address its copies write to)
+        std::vector<int32_t>& bsel = m.qg->od_blk_sel; if (bsel.size() < (size_t)Q4_BLK_MAX * c.top_k) bsel.assign((size_t)Q4_BLK_MAX * std::max(c.top_k, 16), 0);
+        for (int sg = 0; sg <= L && ok; sg++) {
+            const bool load = sg < L && m.qg->L[sg].n_od;
+            ok = q4_graph_run(m, g, key | ((uint64_t)(sg + 1) << 58), [&] {
+                if (sg == 0 && !head()) return false;
+                if (!seg(sg)) return false;
+                if (sg == L && !tail()) return false;
+                if (load)                                   // the selections of each chunk (their buffers are sized for the largest top-k)
+                    for (int ch = 0; ch < B; ch++)
+                        if (!G.check(a.cuMemcpyDtoHAsync(bsel.data() + (size_t)ch * TG * c.top_k, g.bSEL + (CUdeviceptr)((size_t)ch * g.bs[3]), (size_t)TG * c.top_k * 4, FM_SCOMP(G)), "routing download")) { set_err(G.err); return false; }
+                return true; });
+            if (!ok || !load) continue;
+            G.n_sync++; const double tw0 = now_s();
+            if (!G.check(a.cuStreamSynchronize(FM_SCOMP(G)), "synchronize")) { set_err(G.err); return -1; }
+            m.qg->od_t_wait += now_s() - tw0;
+            if (!q4_od_load(m, sg, m.L[sg], m.qg->L[sg], N * c.top_k, bsel.data())) return -1;
+        }
+    }
     q4_blk_set(g, own);
     if (!ok) return -1;
     g.blk_mtp = mtpb;
@@ -5551,6 +5632,16 @@ static bool q4_gmtp_pos(Q4Model& m, Q4State& S, int i, bool kv_only, bool beyond
     if (!q4_hcx(m, g, prev, g.MX, 1, D.hcm.norm, D.hcm.inj, g.INJ[1], Ly.hcm, g.MIXED)) return false;
     if (!q4_moe_g(m, g, Ly, D, g.MIXED, 1, prev, g.INJ[1])) return false;
     if (!q4_hcn_g(m, g, prev, g.MX, 1, K.mtp_mixer.norm, 0, 0) || !q4_hc_g(m, g, m.mtp_mixer, 1, g.MIXF)) return false;
+    if (Q4_METAL && topk > 0 && m.dh && G.g_dh_gemv) {
+        // Metal, sampled drafts: the drafts' own lm_head (FORMIC_Q4_DRAFT_HEAD: 4-bit codes, one bf16 scale per 64 columns, all the
+        // vocabulary or its most frequent tokens; gpu_graph.inc draft_head_build). It only proposes the drafts: the verification
+        // pass reads the exact lm_head, so the tokens written do not change (a draft from it may be accepted less often)
+        const DraftHead& Dh = *m.dh; CUdeviceptr q = Dh.q, sc = Dh.sc, xin = g.MIXF, lo = g.LOGITS; int rows = Dh.rows, Hh = c.hidden, gs = Dh.group;
+        void* args[] = { &q, &sc, &xin, &lo, &rows, &Hh, &gs };
+        { Q4PScope ps(G, K, "q4_dhead");
+          if (!G.check(G.launch(G.g_dh_gemv, (unsigned)(((size_t)rows * 32 + 255) / 256), 1, 1, 256, 1, 1, 0, FM_SCOMP(G), args), "draft head")) { set_err(G.err); return false; } G.n_launch++; }
+        return q4_topk_g(m, g, 1, topk, rows);
+    }
     if (!q4_head_g(m, g, g.MIXF, 1)) return false;
     if (topk > 0) return q4_topk_g(m, g, 1, topk);
     if (!q4_amax_g(m, g, 1, g.ARG, g.ARG + 4)) return false;
@@ -5604,6 +5695,8 @@ static int q4_mtp_gpu2(Q4Model& m, Q4State& S, const int32_t* next_tok, int n, c
         S.mtp_n += nb;
     }
     if (out_last && topk > 0) { if (tkv) memcpy(tkv, g.tkv_h, sizeof(float) * topk); if (tki) memcpy(tki, g.tki_h, sizeof(int32_t) * topk); }
+    if (Q4_METAL && out_last && topk > 0 && tki && m.dh && !m.dh->identity)       // draft head on a subset: its rows -> token ids
+        for (int i = 0; i < topk; i++) tki[i] = tki[i] >= 0 && tki[i] < (int)m.dh->ids.size() ? m.dh->ids[tki[i]] : tki[i];
     else if (out_last) { if (arg) *arg = g.out_h[0]; if (conf) memcpy(conf, &g.out_h[1], 4); }
     return n;
 }
@@ -5625,14 +5718,37 @@ static void q4_gpu_counts(Q4Model& m) {
 // ------------------------------------------------------------------------------------------------ GPU entry points
 // CUDA init, placement of every matrix at fixed width, compilation of the Qwen4 module, small tensors. budget: VRAM bytes for
 // the weights (0: no check). Returns 0, or -1 (fm_last_error).
+#if defined(__APPLE__) && defined(FORMIC_METAL)
+// Mac: the CPU-side symbol tables of the routed experts' FV2 views (7 x 4096 entries, 114 KB per matrix: 2.4 GB for the 21 000
+// expert matrices of Formic V2 Flash) serve to build their GPU formats; once placed, the experts run from the GPU and an expert
+// loaded on demand rebuilds its tables (q4_blob_write). release = false: rebuilt in place (before a new placement).
+static void q4_slots_release(Q4Model& m, bool release) {
+    const int R = (int)m.L.size() + (m.mtp_on ? 1 : 0);
+    for (int r = 0; r < R; r++) {
+        const Q4Layer& Ly = r < (int)m.L.size() ? m.L[r] : m.mtpL;
+        for (size_t e = 0; e < Ly.gu.size() && e < Ly.dn.size(); e++)
+            for (FE8* M : { Ly.gu[e], Ly.dn[e] }) {
+                if (!M || !M->fv) continue;
+                if (release) std::vector<uint32_t>().swap(M->fv->slot);
+                else if (M->fv->slot.empty()) q4_fv_slots(*M->fv, M->fv->slot);
+            }
+    }
+}
+#endif
 FM_API int fm_q4_gpu_setup(void* p, const char* nvrtc, int device, double budget) {
     Q4Model& m = Q4(p);
     for (auto& Mp : m.mats) if (Mp.get() != m.embed && (!Mp->fv || !Mp->fv->virt)) { set_err("GPU graph: attach the FV2 cache and fix the segmentation first (open_cache)"); return -1; }
     if (!m.gpu && fm_gpu_init(p, nvrtc, device) != 0) return -1;
     m.graph_enabled = false; m.gpu_enabled = false;                 // the CPU graph of this model never borrows the GPU products
     q4_gpu_free(m); m.qg = new Q4Gpu();
+#if defined(__APPLE__) && defined(FORMIC_METAL)
+    q4_slots_release(m, false);                                // (a new placement builds GPU formats again: the tables back first)
+#endif
     if (!q4_gpu_compile(m) || !q4_gpu_place(m, budget) || !q4_gpu_upload(m)) { const std::string e = g_err; q4_gpu_free(m); set_err(e); return -1; }
     m.use_gpu = true;
+#if defined(__APPLE__) && defined(FORMIC_METAL)
+    if (q4_env_int("FORMIC_Q4_FREE_SLOTS", 1)) q4_slots_release(m, true);
+#endif
     return 0;
 }
 // the same with a placement plan of the experts: tier [(n_layers (+ 1 with the MTP block)) x n_exp], see q4_gpu_place.
@@ -5645,10 +5761,16 @@ FM_API int fm_q4_gpu_setup2(void* p, const char* nvrtc, int device, double budge
     if (!m.gpu && fm_gpu_init(p, nvrtc, device) != 0) return -1;
     m.graph_enabled = false; m.gpu_enabled = false;
     q4_gpu_free(m); m.qg = new Q4Gpu();
+#if defined(__APPLE__) && defined(FORMIC_METAL)
+    q4_slots_release(m, false);                                // (a new placement builds GPU formats again: the tables back first)
+#endif
     if (tier) { m.qg->tier.assign(tier, tier + need); for (auto t : m.qg->tier) if (t > 5) { q4_gpu_free(m); set_err("GPU graph: bad tier in the placement plan"); return -1; } }
     m.qg->od_bytes_req = m.od_bytes; m.qg->xc_bytes_req = m.xc_bytes;
     if (!q4_gpu_compile(m) || !q4_gpu_place(m, budget) || !q4_gpu_upload(m) || !q4_xc_setup(m, budget) || !q4_od_setup(m, budget)) { const std::string e = g_err; q4_gpu_free(m); set_err(e); return -1; }
     m.use_gpu = true;
+#if defined(__APPLE__) && defined(FORMIC_METAL)
+    if (q4_env_int("FORMIC_Q4_FREE_SLOTS", 1)) q4_slots_release(m, true);
+#endif
     if (report) {
         size_t fr = 0, tot = 0; m.gpu->api.cuMemGetInfo(&fr, &tot); const Q4Gpu& K = *m.qg;
         report[0] = K.n_t0; report[1] = K.n_t1; report[2] = K.n_t2; report[3] = K.fx_exp_bytes; report[4] = K.fv_res_bytes; report[5] = K.fv_str_bytes; report[6] = (double)fr;

@@ -294,6 +294,25 @@ class Q4Model(qn.Model):
         if lib().fm_q4_gpu_option(self.h, name.encode(), 0 if value is None else int(value), 1 if compile else 0, 1 if value is None else 0) != 0:
             raise RuntimeError(qn._err())
 
+    def draft_head(self, spec):
+        """The drafts' own lm_head on the GPU (Metal; MTP drafts only, the verification keeps the exact one): spec "" / None = none,
+        "q4" = the whole vocabulary in 4-bit codes, "first:N" = the N first token ids (the vocabulary is roughly ordered by frequency),
+        "top:N" = the N most frequent tokens of formic/draft_vocab.json. Returns the bytes it takes."""
+        L = qn.lib(); L.fm_draft_head_free(self.h)
+        if spec:
+            ids = None
+            if spec.startswith("first:"): ids = np.arange(min(int(spec[6:]), self.vocab), dtype=np.int32)
+            elif spec.startswith("top:"):
+                import json, os
+                r = json.load(open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "draft_vocab.json")))["ranked_ids"]
+                ids = np.array(sorted(x for x in r[:int(spec[4:])] if 0 <= x < self.vocab), dtype=np.int32)
+            elif spec != "q4": raise ValueError("draft head: '', 'q4', 'first:N' or 'top:N'")
+            nb = L.fm_draft_head_build(self.h, None if ids is None else ids.ctypes.data_as(ctypes.c_void_p), 0 if ids is None else len(ids))
+            if nb < 0: raise RuntimeError(qn._err())
+        else: nb = 0
+        self.gpu_option("FORMIC_Q4_DRAFT_HEAD_EPOCH", None)      # (the graphs recorded with the other head are not launched again)
+        return float(nb)
+
     def gpu_switches(self):
         """The switches in force, by environment-variable name (formic.q4.tune)."""
         from .tune import SWITCH_ORDER

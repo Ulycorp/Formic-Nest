@@ -5480,6 +5480,31 @@ struct q4_route_A { RouteP p; };
     __syncthreads();
     for (int e = tid; e < E; e += blockDim.x) pr[e] = __fdiv_rn(pr[e], ssum);
     __syncthreads();
+#if FMM_ROUTE
+    // Apple GPUs (FMM_ROUTE = env FORMIC_METAL_ROUTE): bit 1, the gate logit of the shared expert by the last warp WHILE the
+    // others rank the experts (when it has none to rank); bit 2, the rank of an expert counted by two neighbour threads, each over
+    // half of the experts, added by a shuffle (integer counts: the same ranks). Same values, same writes.
+    const bool early = (FMM_ROUTE & 1) && E <= (int)blockDim.x - 32;
+    int per = 1;                                            // threads per expert: 2, 4 or 8 when they fit in the block
+    if (FMM_ROUTE & 2) while (per < 8 && E % (2 * per) == 0 && (2 * per * E) % 32 == 0 && 2 * per * E <= (int)blockDim.x - (early ? 32 : 0)) per *= 2;
+    if (early && warp == nw - 1) { const float d = bf16r(q4_cdot(p.sgw, x, H, lane)); if (lane == 0) p.sgv[t] = d; }
+    if (per > 1) {
+        if (tid < per * E) {
+            const int e = tid / per, h = tid - e * per, len = E / per, f0 = h * len, f1 = f0 + len; const float v = pr[e]; int rk = 0;
+            for (int f = f0; f < f1; f++) { const float w = pr[f]; rk += (w > v) || (w == v && f < e); }
+            for (int o = 1; o < per; o <<= 1) rk += __shfl_xor_sync(0xffffffffu, rk, o);
+            if (h == 0 && rk < K) { idx[rk] = e; pk[rk] = v; }
+        }
+    } else {
+        for (int e = tid; e < E; e += blockDim.x) {
+            const float v = pr[e]; int rank = 0;
+            for (int f = 0; f < E; f++) { const float w = pr[f]; rank += (w > v) || (w == v && f < e); }
+            if (rank < K) { idx[rank] = e; pk[rank] = v; }
+        }
+    }
+    __syncthreads();
+    if (!early && warp == nw - 1) { const float d = bf16r(q4_cdot(p.sgw, x, H, lane)); if (lane == 0) p.sgv[t] = d; }
+#else
     for (int e = tid; e < E; e += blockDim.x) {
         const float v = pr[e]; int rank = 0;
         for (int f = 0; f < E; f++) { const float w = pr[f]; rank += (w > v) || (w == v && f < e); }
@@ -5488,6 +5513,7 @@ struct q4_route_A { RouteP p; };
     __syncthreads();
     // the gate logit of the shared expert, by the last warp while the first threads write the selection
     if (warp == nw - 1) { const float d = bf16r(q4_cdot(p.sgw, x, H, lane)); if (lane == 0) p.sgv[t] = d; }
+#endif
     if (tid < K) {                                          // slot k = tid: one thread per selected expert (the counters are not awaited one after the other)
         int nkeep = K;                                      // dynamic routing: ranks [0, nkeep) kept
         if (p.rp > 0.f) {                                   // share rp of the probability of the KK examined experts (the router is flat:
@@ -5505,7 +5531,8 @@ struct q4_route_A { RouteP p; };
     }
 }
 // ---- FX6: the E8 codes at 6 bits. The dense families of Qwen4 (4.8 to 5.4 bits per weight: Gated DeltaNet, QSA, shared
-// expert, lm_head, MTP experts) have a range of v inside a 32-column half <= 63 for 97 to 99.9 % of the halves (measured on
+)MSL"
+R"MSL(// expert, lm_head, MTP experts) have a range of v inside a 32-column half <= 63 for 97 to 99.9 % of the halves (measured on
 // the package): 6.5 bits per weight against 9 in FX8. Per (tile of 32 rows, pair of 64 columns) 13 words x 32 lanes: words
 // 6 h .. 6 h + 5 = the 32 codes v - vmin of half h (value i of the half at bits 6 i .. 6 i + 5 of the 192-bit string, so
 // block q holds bits 48 q .. 48 q + 47); word 12 = coset bit of block w at bit w, escape flag of half h at bit 8 + h, vmin of
@@ -5524,8 +5551,7 @@ struct q4_route_A { RouteP p; };
             wv[5] = FMM_WB(mb_ + (((f0_ >> 29) & 6u) | ((f1_ & 15u) << 3))); wv[6] = FMM_WB(mb_ + ((f1_ >> 3) & 126u)); wv[7] = FMM_WB(mb_ + ((f1_ >> 9) & 126u)); \
         } else { \
             auto e_ = _pcast<const short>((jexc + (size_t)rec * 16)) + q_ * 8; \
-)MSL"
-R"MSL(            _Pragma("unroll") for (int i = 0; i < 8; i++) wv[i] = FMM_W(2 * (int)e_[i] + c_); \
+            _Pragma("unroll") for (int i = 0; i < 8; i++) wv[i] = FMM_W(2 * (int)e_[i] + c_); \
         } \
         FMM_FW_FMA8(T) }
 #define FMM_FW6_ONE(J_) { \
@@ -5714,7 +5740,8 @@ kernel void q4_fwm(constant q4_fwm_A& _A [[buffer(0)]], uint3 threadIdx [[thread
         if (p.kind && p.kind[p.sel[k]]) continue;           // FV2 expert (q4_fkm) or F1XV expert (q4_fvm)
         if (k != kc) { J = mk_job(&(p), k); kc = k; }
         if (p.pad && J.pad0 == 0) continue;                 // block reading: the F1X4 pairs are computed grouped by expert (q4_fwg)
-        if (J.pad0 == 2) fw6_unit<1>(&(J), u, lane); else if (J.pad0) fw8_unit<1>(&(J), u, lane); else fw_unit<1, false>(&(J), u, lane, warp);
+)MSL"
+R"MSL(        if (J.pad0 == 2) fw6_unit<1>(&(J), u, lane); else if (J.pad0) fw8_unit<1>(&(J), u, lane); else fw_unit<1, false>(&(J), u, lane, warp);
     }
 }
 // ---- F1XV experts: the E8 codes at 3 or 4 bits per value, read directly (no entropy decoding). Layout of fxv.inc: per
@@ -5738,8 +5765,7 @@ inline __attribute__((always_inline)) void fwv_unit(_P0 J, const int u, const in
     const float hs = active ? (*J).hs[row] : 0.f;
     u32 wi = 0u, ei = 0u;
     if (active) {
-)MSL"
-R"MSL(        const u32 pf = (_pcast<const unsigned short>(((*J).excb + 2 * (size_t)(*J).m)))[(size_t)row * nseg + seg];
+        const u32 pf = (_pcast<const unsigned short>(((*J).excb + 2 * (size_t)(*J).m)))[(size_t)row * nseg + seg];
         wi = (*J).excb[2 * (size_t)row] + (pf & 255u); ei = (*J).excb[2 * (size_t)row + 1] + (pf >> 8);
     }
     const int p0 = seg * spp, np = min(npairs, p0 + spp) - p0;
@@ -5861,7 +5887,8 @@ Q4_WIDEC(16) Q4_WIDEC(32) Q4_WIDEC(64)
 // advanced as the narrow kernels do
 template <int FMT, typename _P0, typename _P1, typename _P4, typename _P5>
 
-inline __attribute__((always_inline)) void wx_half(_P0 cw, _P1 J, const float hs, const int h, _P4 ei, _P5 out) {
+)MSL"
+R"MSL(inline __attribute__((always_inline)) void wx_half(_P0 cw, _P1 J, const float hs, const int h, _P4 ei, _P5 out) {
     if constexpr (FMT == 0) {                                      // F1X4: fw_unit
         const u32 meta = cw[8];
         const bool esc = (meta >> (24 + h)) & 1u; const int rec = (*ei); if (esc) (*ei)++;
@@ -5896,8 +5923,7 @@ inline __attribute__((always_inline)) void wx_half(_P0 cw, _P1 J, const float hs
                     uf[4 + i] = __fmul_rn(__int2float_rn(2 * (vmin + (int)((c1 >> (8 * i)) & 255u)) + c), hs);
                 }
             } else {
-)MSL"
-R"MSL(                auto e = _pcast<const short>(((*J).exc + (size_t)rec * 16)) + q * 8;
+                auto e = _pcast<const short>(((*J).exc + (size_t)rec * 16)) + q * 8;
 #pragma unroll
                 for (int i = 0; i < 8; i++) uf[i] = __fmul_rn(__int2float_rn(2 * (int)e[i] + c), hs);
             }
@@ -6037,7 +6063,8 @@ struct Q4GrpP { device const int* sel; device const int* kind; device const FXJo
 // expert (increasing pair index inside an expert). A group holds at most GS tokens of one expert: 8 for the products without
 // Tensor Cores (8 tokens = 16 accumulators), 64 with them (8 groups of 8 tokens per decode).
 struct q4_grp_A { Q4GrpP p; };
-kernel void q4_grp(constant q4_grp_A& _A [[buffer(0)]], uint3 threadIdx [[thread_position_in_threadgroup]], uint3 blockIdx [[threadgroup_position_in_grid]], uint3 blockDim [[threads_per_threadgroup]], uint3 gridDim [[threadgroups_per_grid]]) { constant Q4GrpP& p = _A.p; 
+)MSL"
+R"MSL(kernel void q4_grp(constant q4_grp_A& _A [[buffer(0)]], uint3 threadIdx [[thread_position_in_threadgroup]], uint3 blockIdx [[threadgroup_position_in_grid]], uint3 blockDim [[threads_per_threadgroup]], uint3 gridDim [[threadgroups_per_grid]]) { constant Q4GrpP& p = _A.p; 
     threadgroup int cnt [ 1024 ]; threadgroup int gb [ 1024 ]; threadgroup int pb [ 1024 ]; threadgroup unsigned char okx [ 1024 ];
     threadgroup int wc [ 8 ] [ 256 ];
     const int tid = threadIdx.x, GS = p.GS, lane = tid & 31, warp = tid >> 5;
@@ -6059,8 +6086,7 @@ kernel void q4_grp(constant q4_grp_A& _A [[buffer(0)]], uint3 threadIdx [[thread
         if (tid == (int)blockDim.x - 1) p.grp[0] = g0 + gs;
     } else if (tid == 0) { int g = 0, q = 0; for (int e = 0; e < p.E; e++) { gb[e] = g; pb[e] = q; g += (cnt[e] + GS - 1) / GS; q += cnt[e]; } p.grp[0] = g; }
     __syncthreads();
-)MSL"
-R"MSL(    auto G = _pcast<Q4GrpE>((p.grp + 16)); auto pairs = p.grp + 16 + 3 * p.np;
+    auto G = _pcast<Q4GrpE>((p.grp + 16)); auto pairs = p.grp + 16 + 3 * p.np;
     for (int e = tid; e < p.E; e += blockDim.x) {
         const int c = cnt[e];
         for (int gi = 0; gi * GS < c; gi++) { G[gb[e] + gi].e = e; G[gb[e] + gi].c = min(GS, c - GS * gi); G[gb[e] + gi].s = pb[e] + GS * gi; }
@@ -6225,7 +6251,8 @@ inline __attribute__((always_inline)) void fvg_unit(_P0 J, _P1 p, _P2 ge, _P3 pa
 #pragma unroll
                 for (int i = 0; i < 8; i += 2) bf16x2(uf[i], uf[i + 1], &(wv[i]), &(wv[i + 1]));
                 grp_prod<T, TC>((*p).X, wv, lane, warp, (*ge).c, xo, a0, a1, dacc);
-            }
+)MSL"
+R"MSL(            }
         }
     }
     }
@@ -6251,8 +6278,7 @@ template <int T, bool TC, typename _P0, typename _P1, typename _P2, typename _P3
 inline __attribute__((always_inline)) void fwg_unit(_P0 J, _P1 p, _P2 ge, _P3 pairs, const int u, const int lane, const int warp) {
 #if FMM_FWG
     const int nb = (*J).n / 8, nseg = (*J).nseg, sbk = (*J).sbk;
-)MSL"
-R"MSL(    const int tile = u / nseg, seg = u - tile * nseg;        // (the merged units belong to the Tensor Cores)
+    const int tile = u / nseg, seg = u - tile * nseg;        // (the merged units belong to the Tensor Cores)
     const int row = 32 * tile + lane; const bool active = row < (*J).m;
     const float hs = active ? (*J).hs[row] : 0.f;
     const float fmm_chs = __fmul_rn(-12582912.0f, hs);       // exact: FMM_W
@@ -6439,7 +6465,8 @@ inline __attribute__((always_inline)) void grp_body(uint3 threadIdx, uint3 block
         grp_unit<WANT, TC>(&(J), &((*a).p), &(ge), pairs, u, lane, warp);
     }
 }
-struct q4_fvg_A { MkG a; };
+)MSL"
+R"MSL(struct q4_fvg_A { MkG a; };
 kernel void q4_fvg(constant q4_fvg_A& _A [[buffer(0)]], uint3 threadIdx [[thread_position_in_threadgroup]], uint3 blockIdx [[threadgroup_position_in_grid]], uint3 blockDim [[threads_per_threadgroup]], uint3 gridDim [[threadgroups_per_grid]]) { constant MkG& a = _A.a;  grp_body<2, false>(threadIdx, blockIdx, blockDim, gridDim, &(a)); }
 struct q4_fwg_A { MkG a; };
 kernel void q4_fwg(constant q4_fwg_A& _A [[buffer(0)]], uint3 threadIdx [[thread_position_in_threadgroup]], uint3 blockIdx [[threadgroup_position_in_grid]], uint3 blockDim [[threads_per_threadgroup]], uint3 gridDim [[threadgroups_per_grid]]) { constant MkG& a = _A.a;  grp_body<0, false>(threadIdx, blockIdx, blockDim, gridDim, &(a)); }
@@ -6452,8 +6479,7 @@ kernel void q4_fwc(constant q4_fwc_A& _A [[buffer(0)]], uint3 threadIdx [[thread
 #endif
 // ---- Grouped experts by tiles on the Tensor Cores (block reading, merged units; FORMIC_Q4_READ_XGT=0: the units above).
 // One block of 4 warps per (group, tile of 64 rows). Per pair of 64 columns: the 64 rows' weights decoded into shared memory
-)MSL"
-R"MSL(// (warp w: rows 32 (w >> 1) .. + 31, columns of half w & 1 of the pair; decode, exceptions and order of fwg_unit / fvg_unit),
+// (warp w: rows 32 (w >> 1) .. + 31, columns of half w & 1 of the pair; decode, exceptions and order of fwg_unit / fvg_unit),
 // the group's inputs (up to 64 tokens) staged as bf16 by all the threads; then warp w multiplies rows 16 w .. 16 w + 15 by the
 // tokens with m16n8k16 (ldmatrix x4 / x2). Not bit-identical (order of the fp32 sums), like the units. Before: one warp per
 // (group, 32 rows), each 8 columns staged then one m16n8k8 per 8 tokens, the inputs read from device memory every 8 columns.
@@ -6600,7 +6626,8 @@ kernel void q4_xgt(constant q4_xgt_A& _A [[buffer(0)]], uint3 threadIdx [[thread
 // a resume index: the accumulators restart at each segment boundary and the partial of the segment is written -- the same
 // values in the same order as fw_unit on the F1X4 view of the same matrix. The matrix (tables | half steps | group offsets |
 // data) lives in VRAM or in page-locked host memory read over the bus (unified addressing).
-struct FKV { device const u32* tab; device const u8* data; device const u64* grpoff; device const float* hs; u64 base;
+)MSL"
+R"MSL(struct FKV { device const u32* tab; device const u8* data; device const u64* grpoff; device const float* hs; u64 base;
              int lo[8]; u32 esc[8]; u32 c_cum1, c_cum2, c_f0, c_f1, c_f2; int n, m, nseg, sbk, pad; };
 #define _SHDECL_s_kt threadgroup u32 s_kt [ 4096 + 1024 ]
 #define _SHPARAM_s_kt threadgroup u32 (&s_kt) [ 4096 + 1024 ]
@@ -6620,8 +6647,7 @@ struct q4_fkm_A { MkK p; };
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, sub = lane & 7, gq = lane >> 3, gbase = lane & ~7;
     const u32 gm = 0xffu << gbase, lt = ((1u << lane) - 1u) & gm;
     const int tile = tb * 32 + warp, ng = (*J).m / 8, nb = (*J).n / 8, nseg = (*J).nseg, sbk = (*J).sbk;
-)MSL"
-R"MSL(    if (tile * 4 >= ng) return;                             // warp-uniform
+    if (tile * 4 >= ng) return;                             // warp-uniform
     const int gl = tile * 4 + gq; const bool active = gl < ng; const int g = active ? gl : 0;
     auto pg = (*J).data + ((*J).grpoff[g] - (*J).base);
     u32 nr = 0, roff = 0, tot = 0;
@@ -6754,7 +6780,8 @@ kernel void q4_mtp_in(constant q4_mtp_in_A& _A [[buffer(0)]], uint3 threadIdx [[
     __syncthreads();
     for (int j = tid; j < H; j += blockDim.x) y[j] = bf16r(__fmul_rn(__fmul_rn(x[j], rs), __fadd_rn(1.0f, w[j])));
 }
-// X[t][s][j] = bf16(fc_hidden(stream s)[j] + fc_embedding[j]); hp rows are (position, stream)
+)MSL"
+R"MSL(// X[t][s][j] = bf16(fc_hidden(stream s)[j] + fc_embedding[j]); hp rows are (position, stream)
 struct MtpAddP { QRed hp, e; device float* X; int H, hc, n; };
 struct q4_mtp_add_A { MtpAddP p; };
 kernel void q4_mtp_add(constant q4_mtp_add_A& _A [[buffer(0)]], uint3 threadIdx [[thread_position_in_threadgroup]], uint3 blockIdx [[threadgroup_position_in_grid]], uint3 blockDim [[threads_per_threadgroup]], uint3 gridDim [[threadgroups_per_grid]]) { constant MtpAddP& p = _A.p; 
@@ -6773,8 +6800,7 @@ kernel void q4_mtp_add(constant q4_mtp_add_A& _A [[buffer(0)]], uint3 threadIdx 
 // q4_amax_d: their sum in a fixed tree -> pmax[row] = 1 / sum (a confidence for the drafts, not a quantity of the contract).
 struct AmaxP { device const float* x; int ld, n; device float* cv; device int* ci; device int* out; device float* mx; device float* pmax; };
 template <typename _P0, typename _P1>
-)MSL"
-R"MSL(inline __attribute__((always_inline)) void q4_best(_P0 bv, _P1 bi, const float v, const int i) { if (i >= 0 && ((*bi) < 0 || v > (*bv) || (v == (*bv) && i < (*bi)))) { (*bv) = v; (*bi) = i; } }
+inline __attribute__((always_inline)) void q4_best(_P0 bv, _P1 bi, const float v, const int i) { if (i >= 0 && ((*bi) < 0 || v > (*bv) || (v == (*bv) && i < (*bi)))) { (*bv) = v; (*bi) = i; } }
 struct q4_amax_a_A { AmaxP p; };
 kernel void q4_amax_a(constant q4_amax_a_A& _A [[buffer(0)]], uint3 threadIdx [[thread_position_in_threadgroup]], uint3 blockIdx [[threadgroup_position_in_grid]], uint3 blockDim [[threads_per_threadgroup]], uint3 gridDim [[threadgroups_per_grid]]) { constant AmaxP& p = _A.p; 
     const int row = blockIdx.x, nb = gridDim.y, b = blockIdx.y, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, nw = blockDim.x >> 5;
@@ -6901,7 +6927,8 @@ struct q4_topk_b_A { TopkP p; };
 // CUDA only: the cache moves blobs between host and device addresses held as integers, which a unified-memory machine has no
 // use for (the planner never gives tier 5 there) and Metal cannot express; the host treats the two kernels as optional.
 #if __CUDA_ARCH__ > 0
-struct XcP {
+)MSL"
+R"MSL(struct XcP {
     device const int* sel; int np, row, E, nslots; device int* cmap; device int* owner; device unsigned* stamp; device unsigned char* ref; device unsigned* ctl;
     device ulong* cnt; device const ulong* src; device const unsigned* len; device const FXJob* rel13; device const FXJob* rel2;
     device FXJob* t13; device FXJob* t2; ulong slots, sbytes; device ulong* cq;
@@ -6927,8 +6954,7 @@ kernel void q4_xcm(constant q4_xcm_A& _A [[buffer(0)]], uint3 threadIdx [[thread
     __syncthreads();
     if (tid >= 32) return;
     const int lane = tid, n = p.nslots, nm = nmiss;
-)MSL"
-R"MSL(    unsigned hand = p.ctl[1]; int done = 0;
+    unsigned hand = p.ctl[1]; int done = 0;
     const int max_steps = 2 * (n / 32 + 2) + 2;                 // two sweeps clear every second chance
     for (int step = 0; done < nm && step < max_steps; step++) {
         const bool valid = lane < n;                            // a pool of fewer than 32 slots (tests): no slot twice in a step
@@ -7221,4 +7247,4 @@ static const MslFragment g_msl_fragments[] = {
     { &Q4_KERNEL_SRC, MSL_Q4_KERNEL_SRC, "Q4_KERNEL_SRC" },
     { &Q4DF_KERNEL_SRC, MSL_Q4DF_KERNEL_SRC, "Q4DF_KERNEL_SRC" },
 };
-static const char* MSL_GEN_HASH = "d126b3b819b58da0";
+static const char* MSL_GEN_HASH = "fff37ebee6ee0bdc";

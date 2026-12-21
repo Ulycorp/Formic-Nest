@@ -33,7 +33,7 @@ SWITCH_ORDER = ["FORMIC_Q4_LIN_WARPS", "FORMIC_Q4_EXP_WARPS", "FORMIC_Q4_PF_LIN_
                 "FORMIC_Q4_HCU_SPLIT", "FORMIC_Q4_READ_WX", "FORMIC_Q4_READ_ROWS",
                 # Metal only (fm_q4_gpu_switches gives them on Apple GPUs): the decoding switches written for them, then the kernel variants
                 "FORMIC_Q4_DEC_GROUP", "FORMIC_Q4_GDN_DEC_SPLIT", "FORMIC_Q4_T2AS3",
-                "FORMIC_METAL_XB", "FORMIC_METAL_VK", "FORMIC_METAL_FW", "FORMIC_METAL_FWG", "FORMIC_METAL_FW6", "FORMIC_METAL_NOPF", "FORMIC_METAL_SEGX"]
+                "FORMIC_METAL_XB", "FORMIC_METAL_VK", "FORMIC_METAL_FW", "FORMIC_METAL_FWG", "FORMIC_METAL_FW6", "FORMIC_METAL_NOPF", "FORMIC_METAL_SEGX", "FORMIC_METAL_ROUTE"]
 COMPILED = ("FORMIC_Q4_GDN_BATCH", "FORMIC_Q4_FWV_RA")             # macros of the kernel source
 
 
@@ -88,7 +88,8 @@ SPACE_METAL = [
     ("FORMIC_METAL_FW6", (0, 1), "decode"),                           # the FX6 unit written for Apple GPUs
     ("FORMIC_METAL_NOPF", (0, 32), "decode"),                         # F1X4 units of at most this many pairs read without read-ahead
     ("FORMIC_METAL_SEGX", (0, 1), "decode"),                          # the FX8 product of the hyper-connections: inputs first
-    ("FORMIC_Q4_HCU_SPLIT", (0, 1, 2), "decode"),
+    ("FORMIC_METAL_ROUTE", (0, 2), "decode"),                         # the routing: expert ranks counted by two threads
+    ("FORMIC_Q4_HCU_SPLIT", (0, 1, 5), "decode"),                     # passes of at least this many rows: q4_hcs reduces `down` once
     ("FORMIC_Q4_FUSE_HCU", (0, 1), "decode"),
     ("FORMIC_Q4_LIN_WARPS", (1, 2, 4, 8), "decode"),
     ("FORMIC_Q4_EXP_WARPS", (1, 2, 4, 8), "decode"),
@@ -138,14 +139,25 @@ def profile_dir():
 
 def fingerprint(m, device_name):
     """What a profile is valid for: the card (name, multiprocessors, compute capability, memory), the processor and the memory
-    of the host (they weigh on the placement), the operating system."""
+    of the host (they weigh on the placement), the operating system. On a Mac also what tells two Macs apart beyond the chip
+    name: GPU cores, Apple GPU family, Metal 4, the GPU's share of the memory, the macOS major version (a new Metal compiler can
+    change which kernel variant is the fastest) -- an M3 MacBook Air of 16 GB and an M5 Max of 128 GB never share a profile."""
     sms, cc, tot, _ = m.gpu_card()
     try:
         from .. import planner
         c = planner.cpu_info(); ram = planner.memory()[0]
     except Exception:
         c = {}; ram = 0
-    return dict(os=platform.system(), gpu=str(device_name), sms=int(sms), cc=int(cc), vram_gb=round(tot / 2 ** 30), cpu=c.get("name"), logical=c.get("logical"), ram_gb=round(ram / 1e9))
+    fp = dict(os=platform.system(), gpu=str(device_name), sms=int(sms), cc=int(cc), vram_gb=round(tot / 2 ** 30), cpu=c.get("name"), logical=c.get("logical"), ram_gb=round(ram / 1e9))
+    if sys.platform == "darwin":
+        try:
+            from .. import metal
+            mc = metal.machine()
+            if mc: fp.update(gpu_cores=mc["gpu_cores"], apple_family=mc["apple_family"], metal4=mc["metal4"], gpu_working_set_gb=round(mc["gpu_working_set_gb"]),
+                             macos=(mc["macos"] or "?").split(".")[0])
+        except Exception:
+            pass
+    return fp
 
 
 def fp_id(fp):
@@ -218,13 +230,46 @@ def _med(xs):
 
 
 class _Guard:
-    """stops the run cleanly when the machine runs out of memory (the operator's other programs come first)"""
-    def __init__(self):
-        self.floor = float(os.environ.get("FORMIC_TUNE_MIN_RAM_GB", "1.0"))
+    """stops the run cleanly when the machine runs out of memory (the operator's other programs come first). On a Mac it also
+    watches the heat: an Apple GPU that stays busy slows down by 15 to 20 % (M5 Max, measured) and recovers after 2 to 3 minutes
+    of rest; a series measured in that state would favour whatever ran first. Its FMA gauge (GPU clock) is read at the start and
+    before each series: more than 5 % below the start, the tuning waits (up to FORMIC_TUNE_HEAT_WAIT seconds, 180 by default) and
+    says so; a series that still runs hot is flagged, and its runs are not counted (hot_skip)."""
+    def __init__(self, log=None):
+        self.floor = float(os.environ.get("FORMIC_TUNE_MIN_RAM_GB", "1.0")); self.log = log
+        self.gauge0 = None; self.waited = 0.0; self.hot_series = 0
+        self.max_wait = float(os.environ.get("FORMIC_TUNE_HEAT_WAIT", "180"))
     def check(self):
         from ..api.tune import _avail_gb
         av = _avail_gb()
         if av is not None and av < self.floor: raise RuntimeError(f"tune: {av:.1f} GB of memory available < {self.floor:g} GB (FORMIC_TUNE_MIN_RAM_GB): stopped")
+    @staticmethod
+    def gauge():
+        """TFLOP/s of independent FMA chains on the Apple GPU (falls with its clock), None elsewhere"""
+        if sys.platform != "darwin": return None
+        try:
+            import ctypes
+            from .. import native
+            f = native.lib().fm_metal_bench_alu; f.restype = ctypes.c_double; f.argtypes = [ctypes.c_int]
+            f(10); return sorted(f(100) for _ in range(3))[1] / 1e3
+        except Exception:
+            return None
+    def start(self):
+        self.gauge0 = self.gauge()
+        if self.gauge0 and self.log: self.log(f"  heat guard: FMA gauge {self.gauge0:.2f} TFLOP/s at the start")
+    def cool(self):
+        """before a series: True when the GPU runs within 5 % of its starting clock (after waiting if needed)"""
+        if not self.gauge0: return True
+        g = self.gauge(); t = 0.0
+        while g and g < 0.95 * self.gauge0 and t < self.max_wait:
+            if t == 0.0 and self.log: self.log(f"  heat guard: FMA gauge {g:.2f} TFLOP/s, {100 * (1 - g / self.gauge0):.0f} % below the start: waiting for the GPU to cool")
+            time.sleep(15); t += 15; g = self.gauge()
+        self.waited += t
+        if g and g < 0.95 * self.gauge0:
+            self.hot_series += 1
+            if self.log: self.log(f"  heat guard: still {100 * (1 - g / self.gauge0):.0f} % below the start after {t:.0f} s: this series is measured hot (not counted)")
+            return False
+        return True
 
 
 # ------------------------------------------------------------------------------------------------ the search
@@ -272,28 +317,31 @@ def tune_switches(e, n_tokens=48, prefill_tokens=192, rounds=3, min_gain=0.02, d
         blocked = name in COMPILED                                         # a compiled switch: one compilation per candidate, not per run
         # (the Metal variants compile in about 2 s and free the old module: their candidates take turns as the others do)
         plan = [[c] * rounds for c in cands] if blocked else [(cands if r % 2 == 0 else cands[::-1]) for r in range(rounds)]
+        hot = 0
         for seq in plan:
-            last = None
+            last = None; cool = guard.cool()                               # (Mac: a series measured hot is not counted)
+            if not cool: hot += 1
             for c in seq:
                 if c in bad: continue
                 if c != last:
                     setv(name, c); warm[w](); last = c
                 sc, sg, _ = work[w]()
                 if sg != ref[w]: bad.add(c); rejected.append(dict(switch=name, value=c, workload=w)); log(f"  !! {name}={c}: result differs from the reference, value rejected"); continue
-                runs[c].append(sc)
+                if cool: runs[c].append(sc)
         med = {c: statistics.median(runs[c]) for c in cands if runs[c] and c not in bad}
         best = max(med, key=med.get) if med else cur[name]; keep = cur[name]; confirmed = None
         if cur[name] not in med and med: keep = best                       # the current value itself was rejected
         elif best != cur[name] and med[best] >= med[cur[name]] * (1 + min_gain):
             # confirmation: the candidate against the current value, in turn, before anything changes
             for r in range(confirm):
+                cool = guard.cool()
                 for c in ((cur[name], best) if r % 2 == 0 else (best, cur[name])):
                     setv(name, c); warm[w]()
                     sc, sg, _ = work[w]()
-                    if sg == ref[w]: runs[c].append(sc)
+                    if sg == ref[w] and cool: runs[c].append(sc)
             med[best] = statistics.median(runs[best]); med[cur[name]] = statistics.median(runs[cur[name]])
             confirmed = _beats(runs[best], runs[cur[name]], min_gain); keep = best if confirmed else cur[name]
-        trace.append(dict(switch=name, workload=w, tok_s={str(c): round(med[c], 3) for c in med}, kept=keep, was=cur[name], confirmed=confirmed))
+        trace.append(dict(switch=name, workload=w, tok_s={str(c): round(med[c], 3) for c in med}, kept=keep, was=cur[name], confirmed=confirmed, hot_rounds=hot))
         log(f"  {name:<24} {w:<8} " + "  ".join(f"{c}:{med[c]:.2f}" for c in med) + f"   -> {keep}"
             + ("" if keep == cur[name] else f"  (was {cur[name]}, confirmed)") + ("  (difference not confirmed: within the noise)" if confirmed is False else ""))
         cur[name] = keep; setv(name, keep)
@@ -309,11 +357,12 @@ def race(e, configs, workloads, rounds=4, log=print, guard=None):
         for k, v in configs[l].items():
             if cur.get(k) != v: m.gpu_option(k, v, compile=k in comp); cur[k] = v
     for r in range(rounds):
-        guard.check()
+        guard.check(); cool = guard.cool()
         for l in (labels if r % 2 == 0 else labels[::-1]):
             use(l)
             for w, (fn, wfn) in workloads.items():
-                wfn(); runs[l][w].append(fn()[0])
+                wfn(); v = fn()[0]
+                if cool or not runs[l][w]: runs[l][w].append(v)
     return {l: {w: _med(runs[l][w]) for w in workloads} for l in labels}
 
 
@@ -342,7 +391,7 @@ def tune_depth(e, n_tokens=64, rounds=2, configs=DEPTH_CONFIGS, min_gain=0.02, l
         guard.check(); e.reset(); e.generate(ids, max_new=n_tokens, seed=4321, depth=min(2, max(d for d, _ in configs)), reuse=False, stop=(), **_sampling(e))
         for d, mp in configs: e.reset(); e.generate(ids, max_new=6, seed=4321, depth=d, min_prob=mp, reuse=False, stop=(), **_sampling(e))      # graphs of every pass width
         for r in range(rounds):
-            k = r % len(configs)
+            k = r % len(configs); guard.cool()                             # (Mac: waits for the GPU to cool; the configurations of a round run in turn)
             for d, mp in tuple(configs[k:]) + tuple(configs[:k]):
                 if (depth_label(d, mp), lab, r) in have: continue
                 guard.check()
@@ -375,11 +424,12 @@ def tune(e, quick=False, log=print, rounds=None, n_tokens=None, write=True, only
     from ..api.tune import _gpu_util, _avail_gb
     from .. import native as qn
     if not e.gpu: raise ValueError("tune: the engine must run on the GPU")
-    m = e.m; t0 = time.time(); guard = _Guard(); guard.check()
+    m = e.m; t0 = time.time(); guard = _Guard(log=log); guard.check()
     rounds = rounds or (2 if quick else 3); n_tokens = n_tokens or (32 if quick else 48)
     fp = fingerprint(m, e.device); util = _gpu_util()
     log(f"automatic tuning: {fp['gpu']} ({fp['sms']} SMs, {fp['vram_gb']} GB), memory available {_avail_gb() and round(_avail_gb(), 1)} GB, GPU busy {util} %")
     defaults = dict(m.gpu_switches()); metal = on_metal(e); d0 = (e.depth_default, e.min_prob_default)
+    if metal: guard.start()
     log("1. GPU kernels (each value is checked bit for bit)")
     if metal:                                                          # Apple GPU: SPACE_METAL, judged on the writing and reading of the user
         rm = m.read_mode(); chunk = max(256, int(rm.get("block") or 0)); n_tokens = n_tokens if n_tokens > 48 or quick else 64
@@ -440,7 +490,7 @@ def tune(e, quick=False, log=print, rounds=None, n_tokens=None, write=True, only
                 switches={k: v for k, v in tuned.items() if k not in MODES}, changed=changed, depth=d["depth"], min_prob=d.get("min_prob", 0.0), costs=None, verdict=verdict, gain=gain, depth_table=d.get("table"),
                 trace=r["trace"], rejected=r["rejected"], exact=(not r["rejected"]) and d.get("same_output", True), space="metal" if metal else "cuda", measured=measured,
                 reading=m.read_mode(), context=dict(ctx=e.ctx, placement=(e.placement or {}).get("plan"), experts=(e.placement or {}).get("experts"), mtp=bool(m.mtp_on), quick=bool(quick)),
-                seconds=round(time.time() - t0, 1))
+                seconds=round(time.time() - t0, 1), heat=dict(gauge_start_tflops=guard.gauge0, waited_s=guard.waited, hot_series=guard.hot_series) if guard.gauge0 else None)
     if extra: prof.update(extra)
     # a truncated graph (tests) never writes the profile of the machine, unless the profiles go to a directory of their own
     write = write and (getattr(e, "layers", None) is None or bool(os.environ.get("FORMIC_PROFILES")))

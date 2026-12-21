@@ -38,26 +38,31 @@ def save_counts(path, counts):
 TIERS = ("F1X4 in VRAM", "FV2 in VRAM", "FV2 in host memory", "on demand", "F1XV in VRAM", "F1XV cached in VRAM")
 
 
-def plan_tiers(sizes, uses, vram_bytes, costs=(1.0, 4.0, 7.0, 1.0), unified=False, cached_rows=0):
+def plan_tiers(sizes, uses, vram_bytes, costs=(1.0, 4.0, 7.0, 1.0), unified=False, cached_rows=0, demand_rows=0):
     """sizes [R, E, 2 or 3]: bytes of each expert in F1X4 / as FV2 / in F1XV (0 = not offered; R = layers, + 1 row for the MTP
     block when loaded); uses [R or R - 1, E]: selection counts (a missing MTP row gets the mean of the layers); vram_bytes:
     VRAM left for the experts. costs: relative cost of one use of an expert in F1X4, in FV2 in VRAM, in FV2 on the host, and
     (4th value, optional) in F1XV, (5th, optional) cached in VRAM -- machine dependent, measured by `bench`. cached_rows: the
-    first rows that may take tier 5 (0: none; the MTP row never does). Returns (tier [R, E] uint8 with the values of
-    native/q4_gpu.inc: 0 F1X4, 1 FV2 in VRAM, 2 FV2 on the host, 4 F1XV, 5 cached; summary)."""
+    first rows that may take tier 5 (0: none; the MTP row never does). demand_rows: the first rows that may take tier 3 (loaded on
+    demand, no VRAM of its own: the cache it is loaded into is set aside by the caller; the MTP row never does: its drafts load
+    nothing), at the cost costs[5] when given, else COST_DEMAND. Returns (tier [R, E] uint8 with the values of
+    native/q4_gpu.inc: 0 F1X4, 1 FV2 in VRAM, 2 FV2 on the host, 3 on demand, 4 F1XV, 5 cached; summary)."""
     sizes = np.asarray(sizes, np.float64); R, E, nf = sizes.shape; u = np.asarray(uses, np.float64)
     if u.shape[0] == R - 1: u = np.concatenate([u, np.full((1, E), u.mean())])
     if u.shape != (R, E): raise ValueError("uses: bad shape")
     u = u / max(u.sum(), 1e-30) * R                               # uses per token and per layer, comparable to a size in bytes
     cxv = float(costs[3]) if len(costs) > 3 else 1.0
-    xc = bool(cached_rows) and nf > 2 and not unified
-    ids = [0, 1, 2] + ([4] if nf > 2 else []) + ([5] if xc else [])     # tier value of each option
-    s = np.stack([sizes[:, :, 0], sizes[:, :, 1], np.zeros((R, E))] + ([sizes[:, :, 2]] if nf > 2 else []) + ([np.zeros((R, E))] if xc else []), -1)   # VRAM bytes of each option
-    c = np.array([costs[0], costs[1], costs[2]] + ([cxv] if nf > 2 else []) + ([float(costs[4]) if len(costs) > 4 else COST_CACHED] if xc else []), np.float64)
+    xc = bool(cached_rows) and nf > 2 and not unified; od = bool(demand_rows)
+    ids = [0, 1, 2] + ([4] if nf > 2 else []) + ([5] if xc else []) + ([3] if od else [])     # tier value of each option
+    s = np.stack([sizes[:, :, 0], sizes[:, :, 1], np.zeros((R, E))] + ([sizes[:, :, 2]] if nf > 2 else []) + ([np.zeros((R, E))] if xc else [])
+                 + ([np.zeros((R, E))] if od else []), -1)   # VRAM bytes of each option
+    c = np.array([costs[0], costs[1], costs[2]] + ([cxv] if nf > 2 else []) + ([float(costs[4]) if len(costs) > 4 else COST_CACHED] if xc else [])
+                 + ([float(costs[5]) if len(costs) > 5 else COST_DEMAND] if od else []), np.float64)
     bad = np.zeros(s.shape, bool)
     if unified: bad[:, :, 2] = True                                 # one memory: no host tier
     if nf > 2: bad[:, :, 3] = sizes[:, :, 2] <= 0                   # F1XV not offered for this expert
     if xc: bad[:, :, 4] = sizes[:, :, 2] <= 0; bad[int(cached_rows):, :, 4] = True
+    if od: bad[int(demand_rows):, :, -1] = True                    # the MTP block: never on demand
 
     def choose(lam):
         obj = u[:, :, None] * c[None, None, :] + lam * s; obj[bad] = np.inf
@@ -113,6 +118,8 @@ def default_counts(cache=None):
     return None
 
 
+COST_DEMAND = 8.0      # relative cost of a use of an expert loaded on demand (tier 3) on a Mac: found in its cache most of the time, else
+                       # copied from the package (memory, or the SSD) at a stop of the pass (estimate; formic tune --placement measures it)
 COST_CACHED = 2.0      # relative cost of a use of a cached expert (tier 5): mostly found in VRAM, sometimes copied over the bus (estimate, to measure)
 XC_SHARE = 0.5         # share of the VRAM left for the experts given to the cache of tier 5 (the rest: the most used experts, placed once).
                        # Measured on the full model (RTX 3090 limited to 11.3 GB, sampled + MTP, 5 texts, 2026-12-12): 0.2 -> 85 tokens/s,
@@ -200,8 +207,16 @@ def make_plan(M, kind, counts=None, vram_bytes=None, reserve_bytes=0.7e9, costs=
             # experts the calibration counts say, and the cache follows the text
             r = plan_cached(sizes, uses, left, M.n_layers, costs, host_allowance(free_ram(), host_share), xc_share)
             if r is not None: r[1].update(other_matrices_bytes=other); return r
+        if unified:
+            try: t, summ = plan_tiers(sizes, uses, left, costs=costs, unified=True)
+            except ValueError:
+                # a Mac whose GPU share cannot hold every expert even compressed (16 to 24 GB): the most used ones stay on the GPU in
+                # the formats that fit, the others are loaded on demand -- from the package (memory, or the SSD when macOS evicted
+                # its pages) into a cache on the GPU, at a stop of the pass after each routing. Never the MTP block's.
+                return plan_unified_demand(M, sizes, uses, left, other, costs)
+            summ.update(plan="tiers", other_matrices_bytes=other, vram_for_experts=left, host_pinned_bytes=0.0); return t, summ
         t, summ = plan_tiers(sizes, uses, left, costs=costs, unified=unified); host = float(sizes[:, :, 1][t == 2].sum()); allow = host_allowance(free_ram(), host_share)
-        if unified or host <= allow:
+        if host <= allow:
             summ.update(plan="tiers", other_matrices_bytes=other, vram_for_experts=left, host_pinned_bytes=host); return t, summ
         # the host cannot keep page-locked everything left out of VRAM: the most used of those experts stay in host memory, the
         # coldest ones are loaded on demand in a small cache taken on the VRAM of the experts
@@ -221,12 +236,34 @@ def make_plan(M, kind, counts=None, vram_bytes=None, reserve_bytes=0.7e9, costs=
         kind = "auto-demand"
     if kind == "tiers":
         t, summ = plan_tiers(sizes, uses, left, costs=costs, unified=unified); summ.update(plan="tiers", other_matrices_bytes=other, vram_for_experts=left); return t, summ
+    if kind == "unified-demand":
+        return plan_unified_demand(M, sizes, uses, left, other, costs)
     if kind == "auto-demand":
         u = uses if uses.shape[0] == rows else np.concatenate([uses, np.full((1, E), uses.mean())])
         t = np.full((rows, E), 3, np.uint8); budget = max(0.0, left) * fixed_share; order = np.argsort(-u, axis=None); used = 0.0; n0 = 0
+        if rows > M.n_layers:                                         # the MTP block first, at fixed width: its drafts never load anything
+            t[M.n_layers:] = 0; used = float(sizes[M.n_layers:, :, 0].sum()); n0 = int(E * (rows - M.n_layers))
         for k in order:
             r, e = divmod(int(k), E)
+            if r >= M.n_layers: continue
             if used + sizes[r, e, 0] > budget: break
             t[r, e] = 0; used += sizes[r, e, 0]; n0 += 1
         return t, dict(plan="on demand", fixed_experts=n0, vram_fixed=used, vram_cache=left - used, other_matrices_bytes=other)
     raise ValueError("unknown plan " + str(kind))
+
+
+def plan_unified_demand(M, sizes, uses, left, other, costs, cache_share=None):
+    """Mac (unified memory) whose GPU share cannot hold every expert: a cache for the experts loaded on demand is set aside
+    (FORMIC_Q4_OD_SHARE of the memory left for the experts, 12 % by default, at least 96 experts), then the tiers planner places
+    the experts over F1X4 / F1XV / FV2 on the GPU and 'on demand' in the rest (the MTP block always on the GPU)."""
+    import os
+    E = M.c["n_exp"]; slot = float(sizes[:M.n_layers, :, 1].max()) * 1.05
+    share = float(os.environ.get("FORMIC_Q4_OD_SHARE", "0.12")) if cache_share is None else cache_share
+    cache = max(96 * slot, share * max(left, 0.0)); budget = left - cache
+    mtp = float(sizes[M.n_layers:, :, 1].sum()) if sizes.shape[0] > M.n_layers else 0.0
+    if budget < mtp + slot:
+        raise ValueError("the model does not fit: %.2f GB of GPU memory for the weights, at least %.2f GB needed (the matrices %.2f GB, a cache of "
+                         "experts %.2f GB, the MTP block %.2f GB)" % ((left + other) / 1e9, (other + 96 * slot + mtp + slot) / 1e9, other / 1e9, 96 * slot / 1e9, mtp / 1e9))
+    t, summ = plan_tiers(sizes, uses, budget, costs=costs, unified=True, demand_rows=M.n_layers)
+    summ.update(plan="tiers + on demand", od_bytes=cache, other_matrices_bytes=other, vram_for_experts=left)
+    return t, summ

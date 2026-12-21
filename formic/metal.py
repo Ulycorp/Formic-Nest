@@ -50,6 +50,41 @@ def _info():
                 msl_hash=(hs() or b"").decode(), variants=VARIANTS, env_overrides=env)
 
 
+def selftest():
+    """The matrix-unit paths of the reading compiled and checked against the CPU now (a few seconds): simdgroup matrices, grouped
+    products on gathered rows, Metal 4 matmul2d (with its measured bf16 TFLOP/s), 8-bit products. {} off macOS."""
+    if not available():
+        return {}
+    from . import native
+    L = native.lib()
+    try:
+        f = L.fm_metal_selftest
+    except AttributeError:
+        return dict(error="engine core without fm_metal_selftest")
+    f.argtypes = [ctypes.c_void_p, ctypes.c_int]; f.restype = ctypes.c_int
+    b = (ctypes.c_int * 9)()
+    if f(b, 9) < 0:
+        return dict(error="no Metal device")
+    st = lambda v: "passed" if v > 0 else ("failed or switched off" if v < 0 else "not tried")
+    return dict(simdgroup_matrices=st(b[0]), grouped=st(b[1]), matmul2d="passed" if b[2] > 0 else "unavailable (needs macOS 26 and an Apple GPU that has it)",
+                matmul2d_tflops=b[6] / 10.0, int8_products=bool(b[8]), dense_attention=bool(b[7]))
+
+
+def machine():
+    """What tells one Mac from another for formic tune and the load log: chip, GPU cores, memory, the GPU's share of it
+    (recommendedMaxWorkingSetSize), Apple GPU family, Metal 4, macOS version. {} off macOS."""
+    i = info()
+    if not i or "error" in i:
+        return {}
+    import platform, subprocess
+    try:
+        mem = int(subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True, timeout=5).stdout.strip() or 0)
+    except Exception:
+        mem = 0
+    return dict(chip=i["device"], gpu_cores=i["gpu_cores"], memory_gb=round(mem / 1e9, 1), gpu_working_set_gb=round(i["recommended_working_set"] / 1e9, 1),
+                apple_family=i["apple_family"], metal4=i["metal4"], macos=platform.mac_ver()[0])
+
+
 def describe(i=None):
     i = info() if i is None else i
     if not i:
