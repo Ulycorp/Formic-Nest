@@ -67,8 +67,9 @@ and the tokenizer files. Plan for the full 24.6 GB, plus the cache built on your
 No CUDA toolkit is needed: the GPU kernels are compiled for your card when a model loads, with the NVRTC library that
 `pip` installs. Without an NVIDIA card the engine can run on the processor, which works but is very slow.
 
-**macOS: coming very soon.** Formic Nest is in beta and runs on NVIDIA GPUs only for now (Windows and Linux). The Mac
-version is in the sources and is being validated on Apple Silicon; until then the engine stops on macOS with a message.
+**macOS (Apple Silicon).** The engine also runs on Mac: it uses the GPU of the Apple chip (Metal), with the same commands.
+You need an Apple Silicon Mac (M1 or later), macOS, Python 3.11 or later and the Xcode command-line tools (to build the
+engine core). Intel Macs are not supported.
 
 ## Installation
 
@@ -86,6 +87,24 @@ pip install -e .          # installs the `formic` command and its dependencies
 
 formic doctor             # checks your card, driver, memory and disk
 ```
+
+On a Mac (Apple Silicon):
+
+```bash
+xcode-select --install                            # the compiler, once (if you do not have it)
+brew install python@3.12 git                      # Python 3.11 or later (Homebrew: https://brew.sh)
+
+git clone https://github.com/Ulycorp/Formic-Nest.git
+cd Formic-Nest
+python3.12 -m venv .venv && source .venv/bin/activate
+
+sh native/build_mac.sh    # compiles the engine core with its Metal backend
+pip install -e .          # installs the `formic` command and its dependencies
+
+formic doctor             # checks the chip, its GPU, memory and disk
+```
+
+After a `git pull`, run `sh native/build_mac.sh` again.
 
 `formic doctor` tells you whether everything is in place and what to expect from your machine.
 
@@ -251,7 +270,7 @@ Problems and their fixes: [`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md).
 - Formic V1 and V1.5 are not published yet (see [Models](#models)).
 - Formic V2 Flash does not yet serve `logprobs`, repetition / presence / frequency penalties, `logit_bias`, JSON-constrained
   output, video or audio. Such a request is refused with a clear message.
-- macOS is not available yet (the Mac version is coming very soon). Windows is supported through WSL 2.
+- Windows is supported through WSL 2. On macOS, Apple Silicon only.
 
 ## Licence
 

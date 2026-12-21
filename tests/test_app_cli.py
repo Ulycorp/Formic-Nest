@@ -90,20 +90,3 @@ def test_memory_respects_a_cgroup_limit(monkeypatch):
     if sys.platform != "linux": pytest.skip("cgroups: Linux only")
     tot, av = planner.memory(); monkeypatch.setattr(planner, "cgroup_memory", lambda: (4 * 10 ** 9, 3 * 10 ** 9))
     t2, a2 = planner.memory(); assert t2 == min(tot, 4 * 10 ** 9) and a2 == min(av, 3 * 10 ** 9)
-
-
-def test_macos_is_not_available_yet(monkeypatch, capsys):
-    """beta: on macOS the command line and the native library stop with the message, unless FORMIC_ALLOW_MACOS=1"""
-    import formic
-    from formic import native
-    monkeypatch.setattr(sys, "platform", "darwin"); monkeypatch.delenv("FORMIC_ALLOW_MACOS", raising=False)
-    assert formic.macos_blocked()
-    assert app.main(["list"]) == 1
-    err = capsys.readouterr().err
-    assert "The Mac version is coming very soon" in err and "NVIDIA GPUs only" in err
-    with pytest.raises(RuntimeError, match="coming very soon"):
-        native.lib()
-    monkeypatch.setenv("FORMIC_ALLOW_MACOS", "1")
-    assert not formic.macos_blocked()
-    monkeypatch.setattr(sys, "platform", "linux"); monkeypatch.delenv("FORMIC_ALLOW_MACOS", raising=False)
-    assert not formic.macos_blocked()
