@@ -76,13 +76,33 @@ def test_gpu_list_without_nvidia_smi(monkeypatch):
     for x in g: assert x["name"] and x["vram_total_mib"] > 0
 
 
-def test_host_memory_allowance():
+def test_host_memory_allowance(monkeypatch):
     """experts kept in host memory never crowd out the engine itself on a small machine"""
-    from formic.q4.placement import host_allowance
-    G = 1e9
-    assert host_allowance(12 * G) == pytest.approx(4.5 * G) and host_allowance(28 * G) == pytest.approx(16.5 * G) and host_allowance(64 * G) == pytest.approx(38.4 * G)
+    from formic.q4 import placement as pl
+    G = 1e9; monkeypatch.setattr(pl, "_windows_ram", lambda: 0.0); host_allowance = pl.host_allowance
+    assert host_allowance(12 * G) == pytest.approx(4.5 * G) and host_allowance(26 * G) == pytest.approx(16 * G) and host_allowance(64 * G) == pytest.approx(38.4 * G)
     assert host_allowance(6 * G) == 0.0 and host_allowance(0) == 0.0
-    for f in (8, 12, 16, 24, 32, 128): assert host_allowance(f * G) + 4.5 * G <= 0.75 * f * G + 1
+    # what stays free: a quarter of the memory and the engine, or HOST_KEEP
+    for f in (8, 12, 16, 24, 26, 28, 32, 128): assert host_allowance(f * G) <= max(0.75 * f * G - pl.HOST_BASE, f * G - pl.HOST_KEEP) + 1
+    # Windows: the driver page-locks at most half of the machine's memory
+    monkeypatch.setattr(pl, "_windows_ram", lambda: 34 * G); assert host_allowance(28 * G) == pytest.approx(17 * G - pl.HOST_LOCK_MARGIN) and host_allowance(12 * G) == pytest.approx(4.5 * G)
+    # what the driver was measured to lock comes first, never more than the memory allows
+    assert host_allowance(28 * G, limit=16.2 * G) == pytest.approx(16.2 * G - pl.HOST_LOCK_KEEP) and host_allowance(12 * G, limit=16.2 * G) == pytest.approx(4.5 * G)
+
+
+def test_cached_plan_keeps_the_fast_reading():
+    """a large context: the pool first holds the buffers of the prompt reading; a host a little short gives fixed experts, not experts on demand"""
+    import numpy as np
+    from formic.q4 import placement as pl
+    from formic.q4.engine import Q4Engine
+    n, E = 40, 256; sizes = np.empty((n, E, 3)); sizes[:, :, 0] = 2.2e6; sizes[:, :, 1] = 1.2e6; sizes[:, :, 2] = 1.6e6
+    uses = np.random.default_rng(0).pareto(1.2, (n, E)) + 1e-3; costs = (1.0, 4.0, 7.0, 1.0); fast = Q4Engine._reads_fast
+    room = lambda left, allow: pl.plan_cached(sizes, uses, left, n, costs, allow)
+    for left in (2.0e9, 2.6e9, 3.4e9, 6e9):
+        t, s = room(left, 17e9); assert fast(s) and s["xc_slots"] >= pl.XC_READ_MIN and not (t == 3).any()
+    t, s = room(2.6e9, 15.7e9); assert fast(s) and s["host_pinned_bytes"] <= 15.7e9 and not (t == 3).any()
+    assert not fast(room(1.4e9, 17e9)[1]) and not fast(room(2.6e9, 8e9)[1])                    # no room on the card; no room in the host
+    assert fast(dict(plan="fx")) and not fast(dict(experts={pl.TIERS[5]: 9000}, xc_slots=500))
 
 
 def test_memory_respects_a_cgroup_limit(monkeypatch):
@@ -90,3 +110,46 @@ def test_memory_respects_a_cgroup_limit(monkeypatch):
     if sys.platform != "linux": pytest.skip("cgroups: Linux only")
     tot, av = planner.memory(); monkeypatch.setattr(planner, "cgroup_memory", lambda: (4 * 10 ** 9, 3 * 10 ** 9))
     t2, a2 = planner.memory(); assert t2 == min(tot, 4 * 10 ** 9) and a2 == min(av, 3 * 10 ** 9)
+
+
+def test_bench_reports_every_subject_and_the_levels(monkeypatch, capsys, tmp_path):
+    import json, types
+    from formic import app
+    asked = []
+
+    class Api:
+        def reset(self, name): asked.append("reset")
+        def generate(self, req):
+            n = len(req.messages[0]["content"]) // 3; asked.append((n, req.max_tokens))
+            return types.SimpleNamespace(data=dict(stats=dict(prompt_tokens=n, prefill_tokens=n, prefill_s=n / 800.0, decode_tok_s=40.0 + len(asked) % 5)))
+    ld = types.SimpleNamespace(api=Api(), served_as="m", summary=dict(device="GPU 0", ctx=65536, reading=None), close=lambda: None)
+    monkeypatch.setattr(app, "_load", lambda *a: ld); out = tmp_path / "b.json"
+    a = app.build_parser().parse_args(["bench", "--long", "--json", str(out)]); assert app.cmd_bench(a) == 0
+    r = json.load(open(out)); assert set(r["writing_by_subject"]) == {n for n, _ in app.BENCH_SUBJECTS} and r["answers"] == 10
+    assert r["writing_min"] <= r["writing_tok_s"] <= r["writing_max"] and 7000 < r["prompt_tokens"] < 9500 and r["reading_tok_s"] == pytest.approx(800, abs=1)
+    assert [x["tokens"] for x in r["fill"]] == sorted(x["tokens"] for x in r["fill"]) and 60000 < r["fill"][-1]["tokens"] < 65536 and len(r["fill"][0]["writing_tok_s"]) == 2
+    assert "tokens in the context" in capsys.readouterr().out
+
+
+def test_profile_of_another_version_is_said():
+    import formic
+    from formic.q4 import tune
+    assert tune.profile_note(None) is None and tune.profile_note(dict(engine=formic.__version__)) is None
+    assert "older version" in tune.profile_note(dict(depth=1)) and "0.1.2" in tune.profile_note(dict(engine="0.1.2")) and "formic tune --force" in tune.profile_note(dict(depth=1))
+
+
+def test_tune_explores_the_writing_on_varied_texts():
+    """the search on a machine simulated: a text per round, the same for every candidate, a slower or inexact value never kept"""
+    import types
+    from formic.q4 import tune
+    speed = {1: 50.0, 2: 52.0, 4: 55.0, 8: 60.0}; cur = {"FORMIC_Q4_FW_MULT": 1, "FORMIC_Q4_GDN_BATCH": 16}; seen = []
+    m = types.SimpleNamespace(mtp_on=True, gpu_graph_info=lambda: {}, gpu_switches=lambda: dict(cur), read_mode=lambda: dict(tensor_cores=True),
+                              gpu_option=lambda k, v, compile=False: cur.__setitem__(k, v))
+    e = types.SimpleNamespace(m=m, gpu=True)
+
+    def fake(e_, ids, n, depth, seed=0, min_prob=0.0):
+        seen.append(tuple(ids)); return speed[cur["FORMIC_Q4_FW_MULT"]] + 9 * ids[0], f"{ids[0]}" + ("x" if cur["FORMIC_Q4_FW_MULT"] == 8 else ""), {}
+    old = tune.measure_decode; tune.measure_decode = fake
+    try: r = tune.tune_switches(e, texts=[[1], [2], [3]], long_ids=[0], rounds=3, log=lambda s: None, space=[("FORMIC_Q4_FW_MULT", (1, 2, 4, 8), "decode")])
+    finally: tune.measure_decode = old
+    assert r["switches"]["FORMIC_Q4_FW_MULT"] == 4 and [x["value"] for x in r["rejected"]] == [8] and set(seen) == {(1,), (2,), (3,)}

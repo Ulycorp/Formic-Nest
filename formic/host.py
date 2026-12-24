@@ -186,7 +186,7 @@ def load_model(model, s, con, log):
 def _load_q4(model, s, gpu, ctx, floor, log):
     from .api.engine import Engine
     from .api.backend_q4 import Q4Backend
-    os.environ.setdefault("FORMIC_FX_CACHE", "1")
+    os.environ.setdefault("FORMIC_FX_CACHE", "0" if sys.platform == "win32" else "1")     # (Windows: 21 000 small files, 284 s instead of 67 to place the experts)
     # prompts read on the Tensor Cores unless --exact-read (bit-identical to the reference, slower); the writing is exact either way
     os.environ["FORMIC_Q4_READ_TC"] = "0" if getattr(s, "exact_read", False) else "1"
     side = str(getattr(s, "side_ctx", "auto") or "auto")
@@ -206,9 +206,10 @@ def _load_q4(model, s, gpu, ctx, floor, log):
         api = Engine.from_backend(be, log=log, options=dict(profile="off"))
     except Exception as ex:
         raise RuntimeError(be.load_error or ex) from None
+    from .q4.tune import profile_note
     pl = be.plan()
-    return api, dict(device=pl["device"], ctx=pl["ctx"], load_seconds=pl["load_seconds"], experts=placement_text(pl), reading=reading_text(pl),
-                     tuned=be.eng.profile is not None if gpu else True, mtp=bool(pl.get("mtp")))
+    return api, dict(device=pl["device"], ctx=pl["ctx"], load_seconds=pl["load_seconds"], experts=placement_text(pl), reading=reading_text(pl), note=pl.get("note"),
+                     tuned=be.eng.profile is not None if gpu else True, profile_note=profile_note(be.eng.profile) if gpu else None, mtp=bool(pl.get("mtp")))
 
 
 def _has_mtp(pkg):
@@ -253,6 +254,7 @@ def summary_lines(ld):
     if s.get("experts"): lines.append(f"  experts   {s['experts']}")
     if s.get("weights"): lines.append(f"  weights   {s['weights']}")
     if s.get("reading"): lines.append(f"  reading   {s['reading']}")
+    if s.get("note"): lines.append(f"  note      {s['note']}")
     return lines
 
 

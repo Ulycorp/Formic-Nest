@@ -398,7 +398,7 @@ inline __attribute__((always_inline)) void renorm(_P0 L, u32 nx, bool active, in
 #ifndef FK_V2LOOP
 #define FK_V2LOOP 0        // 1: previous loop body (kept for measurements)
 #endif
-// R0 v3 nÂ°2: Tensor-Core variant of the fk kernel (entries fk_ct* / fk_ce*, chosen per matrix by the host, sm_80+):
+// R0 v3 n°2: Tensor-Core variant of the fk kernel (entries fk_ct* / fk_ce*, chosen per matrix by the host, sm_80+):
 // products bf16 x bf16 -> fp32 by mma.sync m16n8k8, any T <= 8 for the price of one. The packing pk2 TRUNCATES to bf16,
 // which is exact here: weights are bf16-rounded by bf16x2 and every projection input of the graph is bf16-valued
 // (outputs of bf16r in the norm / SwiGLU / GDN / attention kernels). Per matrix, T = 1 and T <= 8 give the same bits.
@@ -6922,17 +6922,21 @@ struct q4_topk_b_A { TopkP p; };
 // q4_fvg read the experts from VRAM like any F1XV expert: the bits of every other placement. When the pool cannot take every
 // miss of a launch (a pool smaller than the experts of one layer), the experts left over are read from host memory where
 // they are, by the same kernels: slower, the same bits. No host step: the pass stays one graph.
-// ctl: [0] epoch (one per launch) [1] clock hand [2] blobs queued by the last launch; cnt: [0] selections found resident
+// ctl: [0] epoch (one per launch) [1] clock hand [2] blobs queued by the last launch [3] slots in use [4] launch
+// whose copies are under way on another stream (0: none): its slots are not taken; cnt: [0] selections found resident
 // [1] blobs copied [2] experts read from host memory (pool full) [3] bytes copied.
 // CUDA only: the cache moves blobs between host and device addresses held as integers, which a unified-memory machine has no
-// use for (the planner never gives tier 5 there) and Metal cannot express; the host treats the two kernels as optional.
-#if __CUDA_ARCH__ > 0
 )MSL"
-R"MSL(struct XcP {
+R"MSL(// use for (the planner never gives tier 5 there) and Metal cannot express; the host treats the two kernels as optional.
+#if __CUDA_ARCH__ > 0
+struct XcP {
     device const int* sel; int np, row, E, nslots; device int* cmap; device int* owner; device unsigned* stamp; device unsigned char* ref; device unsigned* ctl;
     device ulong* cnt; device const ulong* src; device const unsigned* len; device const FXJob* rel13; device const FXJob* rel2;
     device FXJob* t13; device FXJob* t2; ulong slots, sbytes; device ulong* cq;
+    int prot, pad; device unsigned* nq;                                // prot 1: the slots of the launch before are not taken either; 2: ctl[4] = this launch; nq: [2] = blobs queued, too
+    device const ulong* addr;                             // address of each slot (the pool, then the room lent by the context); nslots 0: ctl[3] slots
 };
+#define XC_HELD 0xffffffffu                                     // stamp of a slot that must not be taken (its room is used by the prompt reading)
 inline __attribute__((always_inline)) FXJob xc_at(FXJob J, ulong b) {   // offsets of a blob -> addresses
     J.data = _pcast<const u32>((b + (ulong)J.data)); J.exc = _pcast<const u32>((b + (ulong)J.exc));
     J.excb = _pcast<const u32>((b + (ulong)J.excb)); J.hs = _pcast<const float>((b + (ulong)J.hs));
@@ -6953,14 +6957,14 @@ kernel void q4_xcm(constant q4_xcm_A& _A [[buffer(0)]], uint3 threadIdx [[thread
     }
     __syncthreads();
     if (tid >= 32) return;
-    const int lane = tid, n = p.nslots, nm = nmiss;
-    unsigned hand = p.ctl[1]; int done = 0;
+    const int lane = tid, n = p.nslots > 0 ? p.nslots : (int)p.ctl[3], nm = nmiss;
+    unsigned hand = p.ctl[1]; int done = 0; const unsigned fly = p.ctl[4];
     const int max_steps = 2 * (n / 32 + 2) + 2;                 // two sweeps clear every second chance
     for (int step = 0; done < nm && step < max_steps; step++) {
         const bool valid = lane < n;                            // a pool of fewer than 32 slots (tests): no slot twice in a step
         const int s = valid ? (int)((hand + (unsigned)lane) % (unsigned)n) : 0;
         const unsigned st = valid ? p.stamp[s] : ep; const unsigned char rf = valid ? p.ref[s] : (unsigned char)0;
-        const bool fr = st != ep, cand = fr && !rf;
+        const bool fr = st != ep && st != XC_HELD && !(fly && st == fly) && !((p.prot & 1) && st + 1u == ep), cand = fr && !rf;
         const unsigned b = __ballot_sync(0xffffffffu, cand);
         const int need = nm - done; int took = __popc(b), endl = n < 32 ? n : 32;
         if (took > need) { unsigned bb = b; for (int i = 1; i < need; i++) bb &= bb - 1u; endl = __ffs(bb); took = need; }
@@ -6970,7 +6974,7 @@ kernel void q4_xcm(constant q4_xcm_A& _A [[buffer(0)]], uint3 threadIdx [[thread
             const int q = done + rank, e = miss[q], key = base + e, old = p.owner[s];
             if (old >= 0) p.cmap[old] = -1;
             p.owner[s] = key; p.stamp[s] = ep; p.ref[s] = 0;
-            const ulong sb = p.slots + (ulong)s * p.sbytes;
+            const ulong sb = p.addr[s];
             p.t13[e] = xc_at(p.rel13[key], sb); p.t2[e] = xc_at(p.rel2[key], sb);
             p.cq[3 * q] = p.src[key]; p.cq[3 * q + 1] = sb; p.cq[3 * q + 2] = p.len[key];
             __threadfence_block();
@@ -6986,20 +6990,50 @@ kernel void q4_xcm(constant q4_xcm_A& _A [[buffer(0)]], uint3 threadIdx [[thread
     if (lane == 0) {
         ulong bytes = 0ull;
         for (int q = 0; q < done; q++) bytes += p.cq[3 * q + 2];
-        p.ctl[1] = hand; p.ctl[2] = (unsigned)done;
+        if (p.prot & 2) p.ctl[4] = ep;
+        p.ctl[1] = hand; p.ctl[2] = (unsigned)done; if (p.nq) p.nq[2] = (unsigned)done;
         p.cnt[0] += nhit; p.cnt[1] += (ulong)done; p.cnt[2] += (ulong)(nm - done); p.cnt[3] += bytes;
     }
 }
+// The experts the next layer will probably select, for T tokens. lp [T][E] (q4_dense): the logits of that layer estimated from
+// the input of the experts of the current one (Q4Gpu::xca_w), to which the mean gap seen so far between such an estimate and
+// the logits the layer then had is added (bias; bias0 / la0 / lp0: the same of the current layer, whose logits are known now).
+// Kept: per token, at most K experts, those above the KK-th estimate (KK: experts per token) by th at least -- an estimate close
+// to the limit is wrong half of the time, and a copy made for nothing costs the bus and a slot. Only what is copied ahead of
+// time depends on it, never a result.
+struct XcaP { device const float* lp; device float* bias; device const float* la0; device const float* lp0; device float* bias0; int T, E, K, KK; device int* sel; float th; int pad; };
+struct q4_xca_A { XcaP p; };
+kernel void q4_xca(constant q4_xca_A& _A [[buffer(0)]], uint3 threadIdx [[thread_position_in_threadgroup]], uint3 blockIdx [[threadgroup_position_in_grid]], uint3 blockDim [[threads_per_threadgroup]], uint3 gridDim [[threadgroups_per_grid]]) { constant XcaP& p = _A.p; 
+    threadgroup float v [ 512 ]; threadgroup float lim; threadgroup int best; threadgroup int kept [ 64 ];
+    const int t = blockIdx.x, E = p.E < 512 ? p.E : 512, tid = threadIdx.x;
+    if (t == 0 && p.la0) for (int e = tid; e < E; e += blockDim.x) {
+        float d = 0.f; for (int r = 0; r < p.T; r++) d += p.la0[(size_t)r * p.E + e] - p.lp0[(size_t)r * p.E + e];
+        p.bias0[e] += 0.05f * (d / (float)p.T - p.bias0[e]);
+    }
+    for (int e = tid; e < E; e += blockDim.x) v[e] = p.lp[(size_t)t * p.E + e] + p.bias[e];
+    __syncthreads();
+    for (int e = tid; e < E; e += blockDim.x) {
+        const float x = v[e]; int rank = 0;
+        for (int j = 0; j < E; j++) rank += (v[j] > x || (v[j] == x && j < e)) ? 1 : 0;
+        if (rank == p.KK - 1) lim = x;
+        if (rank == 0) best = e;
+        if (rank < p.K) kept[rank] = e;
+    }
+    __syncthreads();
+    if (tid < p.K) { const int e = kept[tid]; p.sel[t * p.K + tid] = v[e] >= lim + p.th ? e : best; }
+}
 // slots [s0, n) given up by the cache: their experts are no longer there (the prompt reading of the carving state holds its
 // buffers in them, q4_xc_carve)
-struct XciP { device int* cmap; device int* owner; device unsigned* stamp; device unsigned char* ref; int s0, n; };
+struct XciP { device int* cmap; device int* owner; device unsigned* stamp; device unsigned char* ref; int s0, n; unsigned st; int live; device unsigned* ctl; };   // st: their stamp (0, or XC_HELD); live > 0: slots in use from now on, < 0: no copies under way any more
 struct q4_xci_A { XciP p; };
 kernel void q4_xci(constant q4_xci_A& _A [[buffer(0)]], uint3 threadIdx [[thread_position_in_threadgroup]], uint3 blockIdx [[threadgroup_position_in_grid]], uint3 blockDim [[threads_per_threadgroup]], uint3 gridDim [[threadgroups_per_grid]]) { constant XciP& p = _A.p; 
     for (int s = p.s0 + blockIdx.x * blockDim.x + threadIdx.x; s < p.n; s += gridDim.x * blockDim.x) {
         const int o = p.owner[s];
         if (o >= 0) p.cmap[o] = -1;
-        p.owner[s] = -1; p.stamp[s] = 0u; p.ref[s] = 0;
+        p.owner[s] = -1; p.stamp[s] = p.st; p.ref[s] = 0;
     }
+    if (p.live > 0 && blockIdx.x == 0 && threadIdx.x == 0) p.ctl[3] = (unsigned)p.live;
+    if (p.live < 0 && blockIdx.x == 0 && threadIdx.x == 0) p.ctl[4] = 0u;
 }
 // the blobs q4_xcm queued, host -> VRAM: 16-byte loads over the bus, four in flight per thread
 struct XccP { device const unsigned* ctl; device const ulong* cq; };
@@ -7247,4 +7281,4 @@ static const MslFragment g_msl_fragments[] = {
     { &Q4_KERNEL_SRC, MSL_Q4_KERNEL_SRC, "Q4_KERNEL_SRC" },
     { &Q4DF_KERNEL_SRC, MSL_Q4DF_KERNEL_SRC, "Q4DF_KERNEL_SRC" },
 };
-static const char* MSL_GEN_HASH = "fff37ebee6ee0bdc";
+static const char* MSL_GEN_HASH = "69a48e22b06357ef";

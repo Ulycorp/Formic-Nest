@@ -172,9 +172,9 @@ class Q4Backend:
                                 mtp=o.get("mtp", True), layers=o.get("layers"), vram_gb=float(o.get("vram_gb", 0.0)), od_gb=float(o.get("od_gb", 0.0)),
                                 log=self.log, vision=o.get("vision", True), image_max_pixels=o.get("image_max_pixels"), profile=o.get("profile", "auto"),
                                 side_ctx=self._side_ctx_opt(), min_ctx=int(o.get("min_ctx") or 0), drafter=o.get("drafter"), experts=o.get("experts"),
-                                side_n=max(1, (self.slots_max or 2) - 1))
+                                side_n=max(1, (self.slots_max or 2) - 1), side_keep=(self.slots_max or 0) > 1)
         except Exception as ex:
-            self.load_error = f"{type(ex).__name__}: {ex}"
+            self.load_error = str(ex) if isinstance(ex, RuntimeError) and str(ex) else f"{type(ex).__name__}: {ex}"
             raise
         self.tok = self.eng.tok; self.eos = set(self.tok.stop_ids); self.m = self.eng.m; self.side_ctx = self.eng.side_ctx
         from ..q4.native import Q4State
@@ -233,7 +233,7 @@ class Q4Backend:
             return dict(model="Formic V2 Flash (Qwen4-35B-A3B)", loaded=False, error=self.load_error)
         e = self.eng
         return dict(model="Formic V2 Flash (Qwen4-35B-A3B)", loaded=True, device=getattr(e, "device", "cpu"), placement=e.placement, ctx=e.ctx,
-                    max_positions=e.max_positions, ctx_fit=getattr(e, "ctx_fit", None), fit_all=getattr(e, "fit_all", True), reading=(self.m.read_mode() if e.gpu else None), side_ctx=e.side_ctx, vram_per_position_bytes=e.bytes_per_position(), mtp=bool(self.m.mtp_on), depth=self.depth,
+                    max_positions=e.max_positions, ctx_fit=getattr(e, "ctx_fit", None), note=getattr(e, "note", None), fit_all=getattr(e, "fit_all", True), reading=(self.m.read_mode() if e.gpu else None), side_ctx=e.side_ctx, vram_per_position_bytes=e.bytes_per_position(), mtp=bool(self.m.mtp_on), depth=self.depth,
                     vision=e.mm is not None, image_max_pixels=e.mm.proc.max_pixels if e.mm else None,
                     load_seconds=round(e.load_s, 1))
 
@@ -400,6 +400,16 @@ class Q4Backend:
         if side: sl = min(side, key=lambda x: x.used); self._take(sess, sl); return sl
         if main_ok and ok(main): self._take(sess, main); return main
         return None
+
+    def _far_slice(self, block):
+        """Experts cached from host memory: tokens given to the core at once while a long prompt is read (0: a block at a time).
+        The core reads such a slice layer by layer, so an expert crosses the bus once per slice instead of once per block.
+        Measured on an RTX 3060 (PCIe 3.0, context of 131 072, 16 384 tokens of code, 2026-12-24): slices of 1 024 tokens 476
+        tokens/s, 2 048 822, 4 096 884, 8 192 902."""
+        try:
+            if not self.eng.gpu or not self.m.xc_stats().get("slots"): return 0
+            return max(block, min(4096, int(self.m.read_mode().get("layers") or 0)))
+        except Exception: return 0
 
     def _checkpoint(self, slot):
         """checkpoint of a slot at its current position (kept sorted; the same position is not taken twice)"""
@@ -617,6 +627,23 @@ class Q4Backend:
                 except RuntimeError: pass
             with self._mu:
                 slot.busy = False; self.currents.pop(id(slot), None); self._mu.notify_all()
+            self._give_back_pages()
+
+    PAGES_FREE_MIN = 8e9
+
+    def _give_back_pages(self):
+        """Windows: the pages of the PLE table a request read (20 GB of file) count as memory in use of this process: 10.5 GB free
+        after the load, 2.7 after seven conversations (RTX 3060 PC, 2026-12-24). Under PAGES_FREE_MIN they are handed back once the
+        request is answered, beside the next one (2 s for 20 GB; they stay in the standby list, no disk read to use them again)."""
+        if sys.platform != "win32" or getattr(self, "_giving", False): return
+        from ..q4 import placement as pl
+        if pl.free_ram() >= self.PAGES_FREE_MIN: return
+        self._giving = True
+
+        def run():
+            try: n = pl.release_file_pages(); self.log(f"[host memory: {n / 1e9:.1f} GB of file pages handed back to the system]")
+            finally: self._giving = False
+        threading.Thread(target=run, daemon=True, name="formic-pages").start()
 
     def _serve_slot(self, req, sess, slot, how, common, pr, ids, keys, n, images, S, ctx, reused, t0, on_events, cancelled):
         from ..q4.engine import run_generation
@@ -650,9 +677,13 @@ class Q4Backend:
             end = n - 1; step = self.ck_step; mtp = self.m.mtp_on
             try: sl = max(512, int(self.m.read_mode().get("block") or 0))       # slices of whole reading blocks
             except Exception: sl = 512
+            far = self._far_slice(sl) if not pr.multimodal else 0
+            if far: sl = max(sl, min(far, step))
             if end - reused > 256: progress(True)
             while len(slot.fed) < end and not cancelled():
                 p0 = len(slot.fed); p1 = min(end, p0 + sl, (p0 // step + 1) * step)
+                if far > step and end - p0 > 2 * far: p1 = (p0 // step + far // step) * step     # far from the end: longer slices, fewer checkpoints
+                if p1 < end and hasattr(S, "ple_prefetch"): S.ple_prefetch(ids[p0:min(end, p1 + p1 - p0)], p1 - p0)     # the next slice's rows come from the disk meanwhile
                 S.feed(ids[p0:p1], ids[p1] if mtp else -1); slot.fed += keys[p0:p1]
                 if p1 % step == 0 and p1 < end and not any(a < p1 < b for a, b in images): self._checkpoint(slot)
                 progress()

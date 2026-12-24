@@ -50,8 +50,8 @@ def lib():
             "fm_q4_streams": ([vp, vp, i32, i32, vp], i32), "fm_q4_set_chunk": ([vp, i32], None),
             "fm_q4_forward_ids": ([vp, vp, vp, i32, vp, vp, i32, i32], i32),
             "fm_q4_embed_cache": ([vp, ctypes.c_char_p, i32], i32),
-            "fm_q4_ple_warm": ([vp, i32], i32), "fm_q4_set_spec": ([vp, f32, i32], None), "fm_q4_set_ondemand": ([vp, ctypes.c_double, ctypes.c_double], None),
-            "fm_q4_set_top_k": ([vp, i32], i32), "fm_q4_blas_keep": ([vp, ctypes.c_double], ctypes.c_double), "fm_q4_mx_keep": ([vp, ctypes.c_double], ctypes.c_double), "fm_q4_set_xcache": ([vp, ctypes.c_double], None), "fm_q4_xc_stats": ([vp, ctypes.POINTER(ctypes.c_double), i32, i32], i32),
+            "fm_q4_ple_warm": ([vp, i32], i32), "fm_q4_ple_prefetch": ([vp, vp, vp, i32, i32], None), "fm_q4_set_spec": ([vp, f32, i32], None), "fm_q4_set_ondemand": ([vp, ctypes.c_double, ctypes.c_double], None),
+            "fm_q4_set_top_k": ([vp, i32], i32), "fm_q4_blas_keep": ([vp, ctypes.c_double], ctypes.c_double), "fm_q4_mx_keep": ([vp, ctypes.c_double], ctypes.c_double), "fm_q4_set_xcache": ([vp, ctypes.c_double], None), "fm_q4_set_ahead": ([vp, vp, vp, i32, i32], i32), "fm_q4_host_lockable": ([vp, ctypes.c_double], ctypes.c_double), "fm_q4_xc_stats": ([vp, ctypes.POINTER(ctypes.c_double), i32, i32], i32),
             "fm_q4_spec_prefill": ([vp, vp, vp, i32, i32, vp, vp], i32), "fm_q4_spec_step": ([vp, vp, vp, i32, i32, vp, vp, vp], i32),
             "fm_q4_spec_prefill_logits": ([vp, vp, vp, i32, vp], i32),
             "fm_q4_feed": ([vp, vp, vp, i32, i32], i32), "fm_q4_state_read_info": ([vp, vp], i32), "fm_q4_vision_open": ([vp, ctypes.c_char_p, i32], i32), "fm_q4_has_vision": ([vp], i32),
@@ -214,13 +214,28 @@ class Q4Model(qn.Model):
         them, by the card itself); 0 = what is free once the rest is placed, minus the reserve of a state."""
         lib().fm_q4_set_xcache(self.h, float(vram_bytes))
 
+    def host_lockable(self, want):
+        """Bytes of host memory the driver accepts to page-lock now, up to `want` (taken, then given back: about 2 s for 16 GB)."""
+        return float(lib().fm_q4_host_lockable(self.h, float(want)))
+
+    def set_ahead(self, path):
+        """The fitted correction of the estimate of the next layer's experts (expert_ahead_F14.npz: int8 rows and their scales),
+        given to the core before gpu_graph. It only decides what is copied ahead of time to the card, never a result. False when
+        the file is missing or of another model (the estimate is then the router of the next layer alone)."""
+        try:
+            z = np.load(path); AB = (z["ab"].astype(np.float32) * z["scale"][:, :, None]).astype(np.float32); c = np.ascontiguousarray(z["c"], np.float32)
+            L, E = int(self.c["n_layers"]), int(self.c["n_exp"])
+            if AB.shape != (L - 1, E, 2 * E) or c.shape != (L - 1, E): return False
+            AB = np.ascontiguousarray(AB); return lib().fm_q4_set_ahead(self.h, _p(AB), _p(c), L, E) == 0
+        except (OSError, KeyError, ValueError): return False
+
     def xc_stats(self, reset=False):
         """Expert cache (tier 5): slots, slot_bytes, experts, host_bytes, then since the last reset: resident (selections that
         found their expert in VRAM), copied (experts brought over the bus), from_host (experts read in host memory because
-        the pool was full), bytes_copied."""
-        a = (ctypes.c_double * 8)()
-        if lib().fm_q4_xc_stats(self.h, a, 8, 1 if reset else 0) < 0: raise RuntimeError(qn._err())
-        return dict(zip(["slots", "slot_bytes", "experts", "host_bytes", "resident", "copied", "from_host", "bytes_copied"], list(a)))
+        the pool was full), bytes_copied, ahead (experts copied before the layer selected them, not counted in copied), bytes_ahead."""
+        a = (ctypes.c_double * 10)()
+        if lib().fm_q4_xc_stats(self.h, a, 10, 1 if reset else 0) < 0: raise RuntimeError(qn._err())
+        return dict(zip(["slots", "slot_bytes", "experts", "host_bytes", "resident", "copied", "from_host", "bytes_copied", "ahead", "bytes_ahead"], list(a)))
 
     def gpu_graph(self, device=0, budget_bytes=0, plan=None):
         """Place the model in VRAM and switch the forward to the GPU graph (bit-identical to the CPU graph). plan: tier of each
@@ -475,7 +490,14 @@ class Q4State:
         try:
             if lib().fm_q4_state_read_info(self.h, a) != 0: return {}
         except AttributeError: return {}
-        return dict(stages=bool(a[0]), cublas=bool(a[1]), block_rows=int(a[2]), mb=int(a[3]), group_rows=int(a[4]), block_fail=bool(a[5]), group_fail=bool(a[6]))
+        return dict(stages=bool(a[0]), cublas=bool(a[1]), block_rows=int(a[2]), mb=int(a[3]), group_rows=int(a[4]), block_fail=bool(a[5]), group_fail=bool(a[6]), pool_slots=int(a[7]))
+
+    def ple_prefetch(self, toks, start=0):
+        """The tokens toks will follow what the state was fed: the PLE rows of toks[start:] are asked from the disk now, in the
+        background (Windows; no effect elsewhere unless FORMIC_Q4_PLE_AHEAD=1). Changes no result."""
+        f = getattr(lib(), "fm_q4_ple_prefetch", None)
+        if f is None or not len(toks): return
+        t = np.ascontiguousarray(toks, np.int32); f(self.m.h, self.h, _p(t), len(t), int(start))
 
     def feed(self, toks, next_tok=-1):
         """Feed tokens with nothing computed after the last layer; with the MTP block, its cache entries for these positions

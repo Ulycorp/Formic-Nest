@@ -138,6 +138,7 @@ def cmd_serve(a):
                   + "-d '{\"model\": \"" + cur.served_as + "\", \"messages\": [{\"role\": \"user\", \"content\": \"Hello!\"}]}'", ""]
         if not cur.summary.get("tuned", True) and a.test_layers is None:
             lines.append("Tip: `formic tune` measures the fastest settings for this machine once (5 to 20 minutes, a few percent faster).")
+        elif cur.summary.get("profile_note"): lines.append("Tip: " + cur.summary["profile_note"] + ".")
         lines.append("Press Ctrl+C to stop.")
         con.say("\n".join(lines))
     srv = argparse.Namespace(host=a.host, port=a.port, api_key=key, stats_file=a.stats_file, keepalive=a.keepalive, lang="en",
@@ -404,21 +405,21 @@ def cmd_tune(a):
 
 def _tune_q4(a, model, con, log):
     from .q4.engine import Q4Engine
-    check_cpu(); use_gpu(a, con, model); os.environ.setdefault("FORMIC_FX_CACHE", "1"); os.environ["FORMIC_Q4_READ_TC"] = "0" if getattr(a, "exact_read", False) else "1"
+    check_cpu(); use_gpu(a, con, model); os.environ.setdefault("FORMIC_FX_CACHE", "0" if sys.platform == "win32" else "1"); os.environ["FORMIC_Q4_READ_TC"] = "0" if getattr(a, "exact_read", False) else "1"
     ctx, floor = ctx_for(a, model, True)
 
     def engine(profile):
         con.say(f"Loading {model.name} on the GPU (about a minute)...")
         return Q4Engine(model.package, model.cache, gpu=True, plan=a.plan, threads=a.threads, ctx=ctx, min_ctx=floor, mtp=not a.no_mtp,
                         layers=a.test_layers, vram_gb=a.vram_gb, profile=profile, log=log)
-    try: e = engine("auto")
+    try: e = engine("off" if a.force else "auto")              # measured from the defaults, never from an older profile
     except Exception as ex: return _load_failed(ex, log)
     prof = None
     try:
-        if e.profile and not a.force:
-            con.say(f"This machine already has a profile ({e.profile.get('date')}): MTP depth {e.profile.get('depth')}. Use --force to measure again."); return 0
-        if e.profile:                                          # measured from the defaults, never from an older profile
-            e.close(); e = engine("off")
+        if e.profile:
+            from .q4.tune import profile_note
+            note = profile_note(e.profile)
+            con.say(f"This machine already has a profile ({e.profile.get('date')}): MTP depth {e.profile.get('depth')}. " + (note[0].upper() + note[1:] + "." if note else "Use --force to measure again.")); return 0
         con.say(f"Tuning {e.device}: every candidate setting is measured and checked to give the same tokens ({'5 to 10' if a.quick else '10 to 25'} minutes)...")
         prof = e.auto_tune(quick=a.quick, log=lambda s: print(s, flush=True), force=True)
     finally:
@@ -436,12 +437,35 @@ def _tune_q4(a, model, con, log):
     return 0
 
 
-BENCH_PROMPT = "Explain in about 300 words how a hash table handles collisions, with one short example."
-BENCH_TEXT = "The public library is one of the oldest shared institutions of a town: it keeps books, maps and records and lends them to anyone. "
-BENCH_WARM = "A river crosses the old town from east to west; seven bridges join its banks and a market fills the main square every Saturday. "
+# what `formic bench` writes: five subjects, because the speed depends on the text (the drafts of the MTP block are accepted more
+# often in code than in a story, and experts cached from host memory follow the subject)
+BENCH_SUBJECTS = (("explanation", "Explain in about 300 words how a hash table handles collisions, with one short example."),
+                  ("code", "Write a Python function `dijkstra(graph, source)` with a binary heap, then a unit test."),
+                  ("reasoning", "A train leaves at 8:15 at 96 km/h; a second one leaves the same place at 9:05 at 132 km/h. When does the second one catch up with the first? Show the calculation."),
+                  ("story", "Write a short story (about 200 words) about an abandoned lighthouse on the Atlantic coast."),
+                  ("table", "List the 20 largest cities of France with their region, as a Markdown table."))
+BENCH_QUESTIONS = ("Say in about 200 words what the text above is for.", "Choose one function of the text above and explain step by step what it does.")
+BENCH_LEVELS = (8192, 32768, 65536, 98304, 131072, 196608, 262144)
+
+
+def _bench_text(chars, skip=0):
+    """`chars` characters of real, varied text: the Python sources of this package, from the character `skip`"""
+    root = os.path.dirname(os.path.abspath(__file__)); parts = []; n = 0
+    for dp, dn, fn in os.walk(root):
+        dn.sort()
+        for f in sorted(fn):
+            if not f.endswith(".py"): continue
+            try: t = open(os.path.join(dp, f), encoding="utf-8").read()
+            except (OSError, UnicodeDecodeError): continue
+            parts.append(t); n += len(t)
+    s = "\n".join(parts) or "text "; k = skip % len(s)
+    while len(s) - k < chars: s += s
+    return s[k:k + chars]
 
 
 def cmd_bench(a):
+    """Speeds as `formic serve` gives them, through the same API engine: answers on five subjects, a long prompt of real text, and
+    with --long the speeds as one conversation fills the context."""
     import statistics
     from .api import Request, Sampling
     con = Console(); log = _Log(a.verbose)
@@ -449,26 +473,42 @@ def cmd_bench(a):
     except StoreError: raise
     except Exception as ex: return _load_failed(ex, log)
     try:
-        ctx = ld.summary["ctx"]; api = ld.api
+        ctx = ld.summary["ctx"]; api = ld.api; cpu = str(ld.summary["device"]).lower() == "cpu"
+        tokens = min(a.tokens or (96 if cpu else 256), ctx // 2); rounds = a.rounds or (1 if cpu else 2)
 
-        def one(text, max_tokens, seed):
-            api.reset("default")
-            fin = api.generate(Request(messages=[{"role": "user", "content": text}], max_tokens=max_tokens, sampling=Sampling(seed=seed)))
-            return fin.data
+        def ask(text, max_tokens, seed, fresh=True):
+            if fresh: api.reset("default")
+            return api.generate(Request(messages=[{"role": "user", "content": text}], max_tokens=max_tokens, sampling=Sampling(seed=seed))).data["stats"]
+        speed = lambda st: float(st.get("decode_tok_s") or 0.0)
+        reading = lambda st: st["prefill_tokens"] / st["prefill_s"] if st.get("prefill_s") else 0.0
         con.say(f"Measuring {ld.served_as} on {ld.summary['device']} (context {ctx:,} tokens)...")
-        one(BENCH_PROMPT, 24, 1)                                                    # warm-up: kernels, caches
-        runs = [one(BENCH_PROMPT, min(a.tokens, ctx // 2), 10 + r)["stats"] for r in range(a.rounds)]
-        w = statistics.median(float(s.get("decode_tok_s") or 0.0) for s in runs)
-        reps = max(10, min(220, ctx // 40))
-        # warm-up of the reading: the first long prompt after the load also makes the block buffers and kernels of the reading
-        # (an Apple M5 Max read 12 000 tokens at 1 800 tokens/s the first time, 3 100 the next); another text, so nothing is reused
-        one(BENCH_WARM * reps, 1, 2)
-        long = one(BENCH_TEXT * reps, 1, 1); st = long["stats"]
-        n = int(st.get("prefill_tokens") or long["usage"]["prompt_tokens"]); r = n / st["prefill_s"] if st.get("prefill_s") else 0.0
-        res = dict(model=ld.served_as, device=ld.summary["device"], context=ctx, writing_tok_s=round(w, 1), reading_tok_s=round(r, 1),
-                   prompt_tokens=n, reading=ld.summary.get("reading") or "exact")
-        print(f"\n  writing   {res['writing_tok_s']:.1f} tokens/s   (sampled decoding, up to {a.tokens} tokens, median of {a.rounds} runs)")
-        print(f"  reading   {res['reading_tok_s']:.1f} tokens/s   (prompt of {n:,} tokens)")
+        ask(BENCH_SUBJECTS[0][1], 24, 1)                                            # warm-up: kernels, caches
+        by = {name: [] for name, _ in BENCH_SUBJECTS}
+        for r in range(rounds):
+            for name, q in BENCH_SUBJECTS: by[name].append(speed(ask(q, tokens, 10 + r)))
+        runs = [v for vs in by.values() for v in vs]; w = statistics.median(runs)
+        # the reading: about 8 000 tokens of code (1 000 on a CPU). The first long prompt after the load also makes the buffers and
+        # kernels of the reading (an Apple M5 Max read 12 000 tokens at 1 800 tokens/s the first time, 3 100 the next): a first
+        # one with another text, so nothing is reused
+        want = min(1000 if cpu else 8192, ctx // 2); per_tok = 3.0
+        st = ask(_bench_text(int((want if not cpu else 200) * per_tok), skip=400000), 1, 2); per_tok *= (want if not cpu else 200) / max(1, st["prompt_tokens"])
+        st = ask(_bench_text(int(want * per_tok)), 1, 1); n = int(st["prefill_tokens"]); rd = reading(st)
+        res = dict(model=ld.served_as, engine=__version__, device=ld.summary["device"], context=ctx, writing_tok_s=round(w, 1), writing_min=round(min(runs), 1), writing_max=round(max(runs), 1),
+                   writing_by_subject={k: round(statistics.median(v), 1) for k, v in by.items()}, answers=len(runs), answer_tokens=tokens,
+                   reading_tok_s=round(rd, 1), prompt_tokens=n, reading=ld.summary.get("reading") or "exact")
+        print(f"\n  writing   {res['writing_tok_s']:.1f} tokens/s   (median of {len(runs)} answers of up to {tokens} tokens, from {res['writing_min']:.1f} to {res['writing_max']:.1f})")
+        print("            " + ", ".join(f"{k} {v:.1f}" for k, v in res["writing_by_subject"].items()))
+        print(f"  reading   {res['reading_tok_s']:.1f} tokens/s   (prompt of {n:,} tokens of code)", flush=True)
+        if a.long:                                                                  # one conversation that grows: each level reads what it adds, then answers twice
+            top = int(0.95 * ctx) - tokens - 128; levels = [v for v in BENCH_LEVELS if v < 0.9 * top] + [top]; res["fill"] = []
+            per_tok *= want / max(1, n); api.reset("default")
+            print("\n  tokens in the context   reading   writing   (tokens/s)")
+            for v in levels:
+                doc = _bench_text(int(v * per_tok)); sts = [ask(doc + "\n\n" + q, tokens, 20 + i, fresh=False) for i, q in enumerate(BENCH_QUESTIONS)]
+                row = dict(tokens=int(sts[0]["prompt_tokens"]), read=int(sts[0]["prefill_tokens"]), reading_tok_s=round(reading(sts[0]), 1), writing_tok_s=[round(speed(x), 1) for x in sts]); res["fill"].append(row)
+                per_tok *= v / max(1, row["tokens"])
+                print(f"  {row['tokens']:>21,}   {row['reading_tok_s']:>7.0f}   {' and '.join(f'{x:.1f}' for x in row['writing_tok_s'])}", flush=True)
+        elif not cpu: print("  (`formic bench --long` gives the speeds as the context fills up)")
         if a.json: json.dump(res, open(a.json, "w", encoding="utf-8"), indent=1); print(f"  written to {a.json}")
     finally:
         ld.close()
@@ -595,7 +635,9 @@ def build_parser():
     p = sub.add_parser("tune", help="measure the fastest settings for this machine"); _model_args(p, True); _engine_args(p)
     p.add_argument("--quick", action="store_true", help="fewer rounds (about half the time)"); p.add_argument("--force", action="store_true", help="measure again"); p.set_defaults(fn=cmd_tune)
     p = sub.add_parser("bench", help="writing and reading speed on this machine"); _model_args(p, True); _engine_args(p)
-    p.add_argument("--tokens", type=int, default=256); p.add_argument("--rounds", type=int, default=3); p.add_argument("--json", default=None, help="write the result to this file")
+    p.add_argument("--tokens", type=int, default=0, help="longest answer (default: 256, 96 on a CPU)")
+    p.add_argument("--rounds", type=int, default=0, help="answers per subject (default: 2, 1 on a CPU)")
+    p.add_argument("--long", action="store_true", help="also measure as the context fills up (a few minutes with a large --ctx)"); p.add_argument("--json", default=None, help="write the result to this file")
     p.set_defaults(fn=cmd_bench)
     p = sub.add_parser("doctor", help="check the machine"); p.set_defaults(fn=cmd_doctor)
     return ap

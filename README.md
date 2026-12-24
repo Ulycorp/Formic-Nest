@@ -129,7 +129,9 @@ formic tune                     # 5 to 20 minutes, once
 ```
 
 `tune` measures on your own hardware the settings that are the fastest, checks that they give the same answers, and saves
-them. `serve`, `chat` and `run` then apply them automatically. Use `formic tune --force` to measure again.
+them. `serve`, `chat` and `run` then apply them automatically. It writes and reads varied texts, as the server does; give it
+the `--ctx` you serve with. After an update of the engine, `formic serve` tells you when the settings come from an older
+version: `formic tune --force` measures them again.
 
 ### 3. Use it
 
@@ -138,6 +140,7 @@ formic serve                    # OpenAI-compatible API on http://127.0.0.1:8000
 formic chat                     # chat in the terminal
 formic run "Explain RAID 5."    # one answer, then exit
 formic bench                    # writing and reading speed on your machine
+formic bench --long             # the same, then the speeds as the context fills up
 ```
 
 ### Choosing and switching models
@@ -224,22 +227,31 @@ long answers:
 **RTX 5090 (32 GB): up to 290 tokens/s.**
 
 On 12 and 16 GB cards the engine keeps part of the experts in system memory. With an RTX 3090 **limited** to that much
-memory, writing reached 92 to 106 tokens/s at 12 GB and 106 to 122 at 16 GB. A real **RTX 3060 (12 GB)**, on a PCIe 3.0
-machine, writes 42 to 45 tokens/s (greedy, draft tokens on, 8,400 of the 10,240 experts in system memory). Run
-`formic bench` to get the figures of your own machine.
+memory, writing reached 92 to 106 tokens/s at 12 GB and 106 to 122 at 16 GB.
 
-**Reading prompts** (version 0.5.0, RTX 3060 12 GB, default settings, a fresh prompt each time):
+**RTX 3060 (12 GB), a Windows PC with 32 GB of RAM and PCIe 3.0**, `formic serve --ctx 131072` (version 0.5.7, after
+`formic tune`), measured from a client with varied questions and documents:
 
-| Prompt | Reading | Version 0.4.0 |
+| Tokens in the conversation | Reading a new document | Writing |
 |---|---|---|
-| 2,000 tokens | 760 tokens/s | about 150 tokens/s |
-| 8,000 tokens | 810 tokens/s | about 150 tokens/s |
-| 32,000 tokens | 950 tokens/s | |
-| 100,000 tokens (context of 131,072) | 850 tokens/s | about 155 tokens/s |
-| 1,000 tokens added to a 16,000-token conversation (an agent's tool result) | 500 tokens/s | 130 tokens/s |
+| A short question, just after the start | under a second | 39 to 55 tokens/s (median 43) |
+| A short question, later (`--ctx 163840`) | under a second | 49 to 70 tokens/s (median 53) |
+| 1,500 | 480 tokens/s | 51 to 57 tokens/s |
+| 10,000 | 720 tokens/s | 50 to 52 tokens/s |
+| 34,000 | 870 tokens/s | 47 to 51 tokens/s |
+| 67,000 | 890 tokens/s | 44 to 50 tokens/s |
+| 103,000 | 880 tokens/s | 39 to 42 tokens/s |
+| 120,000 | 860 tokens/s | 35 to 41 tokens/s |
 
-Prompts are read by blocks of 1,024 tokens on the Tensor Cores (NVIDIA cuBLAS for the dense products); when experts live in
-system memory the blocks go through the model layer by layer, so that each of these experts crosses the bus once per 8,192
+A follow-up question only reads what is new: its answer starts after 1 to 3 seconds. The first answers after a start are the
+slowest: part of the model is a 20 GB table read from the disk (here a SATA SSD), then kept in the free memory. With
+`--ctx 163840` the same PC read a document of 140,000 tokens at 650 tokens/s and wrote 33 to 35 tokens/s. Beyond, prompts are
+read much more slowly, and the engine says so when it starts. Run `formic bench --long` to get the figures of your own
+machine.
+
+Prompts are read by blocks of 1,024 tokens (fewer when a large context leaves little room on the card) on the Tensor Cores
+(NVIDIA cuBLAS for the dense products); when experts live in
+system memory the blocks go through the model layer by layer, so that each of these experts crosses the bus once per 4,096
 tokens instead of once per block. The reading is very close to the exact one, not bit-identical: over 64 positions after
 prompts of 2,000 and 8,000 tokens, the next-token distributions differ from the exact reading by a KL divergence of 0.005 on
 average and agree on the most likely token 97 to 98 % of the time, as with the Tensor-Core reading of 0.4.0. `--exact-read`

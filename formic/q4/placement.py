@@ -109,6 +109,35 @@ def free_ram():
     except Exception: return 8e9
 
 
+def release_file_pages():
+    """Windows: hand the pages of the mapped files (package, views of the cache, PLE table) back to the system and return the
+    bytes that left the working set. Opening a model reads and checks ~15 GB of files; Windows keeps those pages in the working
+    set of the process, where they count as memory in use (Linux counts them as available), so a 32 GB PC with 26 GB free was
+    planned as if it had 11: 6 368 experts loaded on demand, prompts read 8 tokens at a time (RTX 3060, 2026-12-24: reading 50
+    tokens/s, 632 with the experts in host memory). The pages stay in memory (standby list) and come back without a disk read
+    as long as nothing else needs the room. VirtualUnlock on pages that are not locked takes them out of the working set
+    (documented); private memory is not touched. Elsewhere: nothing to do, returns 0."""
+    import sys
+    if sys.platform != "win32": return 0
+    try:
+        import ctypes
+        from ctypes import wintypes as w
+        class MBI(ctypes.Structure):
+            _fields_ = [("base", ctypes.c_void_p), ("abase", ctypes.c_void_p), ("aprot", w.DWORD), ("part", w.DWORD), ("size", ctypes.c_size_t),
+                        ("state", w.DWORD), ("prot", w.DWORD), ("type", w.DWORD), ("pad", w.DWORD)]
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.VirtualQuery.argtypes = [ctypes.c_void_p, ctypes.POINTER(MBI), ctypes.c_size_t]; k.VirtualQuery.restype = ctypes.c_size_t
+        k.VirtualUnlock.argtypes = [ctypes.c_void_p, ctypes.c_size_t]; k.VirtualUnlock.restype = w.BOOL
+        before = free_ram(); a = 0; b = MBI(); top = 1 << 47
+        while a < top and k.VirtualQuery(a, ctypes.byref(b), ctypes.sizeof(b)):
+            size = int(b.size)
+            if not size: break
+            if b.state == 0x1000 and b.type == 0x40000 and b.prot == 0x02: k.VirtualUnlock(a, size)      # committed, MEM_MAPPED, PAGE_READONLY
+            a = int(b.base or 0) + size
+        return max(0.0, free_ram() - before)
+    except Exception: return 0
+
+
 def default_counts(cache=None):
     """Selection counts used when none is given: a file of the cache (expert_counts.json, measured on this machine's usage),
     else the counts of the LUMEN pass shipped with the engine for the package F14."""
@@ -124,17 +153,48 @@ COST_CACHED = 2.0      # relative cost of a use of a cached expert (tier 5): mos
 XC_SHARE = 0.5         # share of the VRAM left for the experts given to the cache of tier 5 (the rest: the most used experts, placed once).
                        # Measured on the full model (RTX 3090 limited to 11.3 GB, sampled + MTP, 5 texts, 2026-12-12): 0.2 -> 85 tokens/s,
                        # 0.35 -> 91.5, 0.5 -> 95, 0.7 -> 91, 0.9 -> 86; limited to 15.5 GB: 0.35 -> 108.5, 0.5 -> 109.4
+FV2_HOST_MAX = 0.12    # share of the uses the least used experts kept in FV2 in host memory may take before 'on demand' is preferred (estimate)
 XC_MIN_SLOTS = 320     # slots the cache tries to have at least: one layer of a prompt-reading block selects up to 256 experts
+# The buffers of the prompt reading are taken out of the cache while a prompt is read (q4_xc_carve), which keeps 288 slots:
+# slots for blocks of 512 rows by groups of 4 096 (977), and for the smallest fast reading, blocks of 256 by groups of 1 024
+# (801). Below, no cuBLAS products, then no reading by blocks. Measured on an RTX 3060, 16 384 tokens, 2026-12-24: 879 and 593
+# tokens/s; 78 with 680 slots before the sizes followed the room (q4_read_fit)
+XC_READ_SLOTS = 990
+XC_READ_MIN = 810
+XC_SHORT = 0.22e9      # what the estimate of the room left for the experts is too high by with a cache (0.25 GB on an RTX 3060, 131 072 and 163 840 positions)
+XC_EXTRA = 0.5e9       # what the cache may take beyond its share when the card has it left once the rest is placed (the core checks it)
 
 FX_MARGIN = 0.8e9      # VRAM left over before every expert goes on the card in F1X4 (plan 'auto', see make_plan)
 HOST_BASE = 4.5e9      # host memory of a loaded engine before any expert is kept there (measured: 3.8 GB on the full model, 2026-12-11)
 
+HOST_KEEP = 10e9       # host memory left to the engine, the PLE table and the system on a machine of about 32 GB (host_allowance)
+HOST_LOCK_MARGIN = 1.3e9
+HOST_LOCK_KEEP = 0.25e9
 
-def host_allowance(free, host_share=0.6):
+
+def host_allowance(free, host_share=0.6, limit=None):
     """Host memory the experts left out of VRAM may take, page-locked: host_share of the free memory, and never more than
     three quarters of it minus what the engine itself needs. On a 16 GB machine the first rule alone (7 GB of 12 free) left
-    nothing for the engine and the system: the load ended in swap (2026-12-11). 12 GB free -> 4.5 GB; 28 -> 16.5; 64 -> 38."""
-    return max(0.0, min(host_share * free, 0.75 * free - HOST_BASE))
+    nothing for the engine and the system: the load ended in swap (2026-12-11). 12 GB free -> 4.5 GB; 28 -> 16.5; 64 -> 38.
+    Machines of 32 GB: everything but HOST_KEEP when that is more (measured on Windows, RTX 3060, 2026-12-24: 26 GB free, 14.1 GB
+    kept, 10.7 GB still available once loaded, and 719 experts sent on demand for want of 1.3 GB). limit: what the driver was
+    measured to page-lock (Q4Model.host_lockable), HOST_LOCK_KEEP of it left to the engine's other buffers; 2 GB less are then kept
+    free (for want of 0.2 GB at 163 840 positions, 1 110 experts went to FV2 and the reading from 705 to 287 tokens/s). Not measured, on
+    Windows: half of the machine's memory, HOST_LOCK_MARGIN below that."""
+    a = max(0.0, min(host_share * free, 0.75 * free - HOST_BASE), min(free - HOST_KEEP, 18e9))
+    if limit: return max(0.0, min(max(a, min(free - HOST_KEEP + 2e9, 18e9)), limit - HOST_LOCK_KEEP))
+    total = _windows_ram()
+    return min(a, 0.5 * total - HOST_LOCK_MARGIN) if total else a
+
+
+def _windows_ram():
+    """Physical memory of a Windows machine (bytes); 0 elsewhere."""
+    import sys
+    if sys.platform != "win32": return 0.0
+    try:
+        from ..planner import memory
+        return float(memory()[0])
+    except Exception: return 0.0
 
 
 def plan_cached(sizes, uses, left, n_layers, costs, allow, xc_share=XC_SHARE):
@@ -145,11 +205,25 @@ def plan_cached(sizes, uses, left, n_layers, costs, allow, xc_share=XC_SHARE):
     the card cannot take a pool of 64 slots."""
     R, E = sizes.shape[0], sizes.shape[1]
     slot = float(sizes[:n_layers, :, 2].max()) * 1.02 + 256
+    left -= XC_SHORT if n_layers and left > 1.5e9 else 0.0
     if left < 64 * slot * 1.5: return None
     cache = max(xc_share * left, min(XC_MIN_SLOTS * slot, 0.6 * left))
-    t, summ = plan_tiers(sizes, uses, left - cache, costs=costs, cached_rows=n_layers)
+    if xc_share > 0: cache = max(cache, min(XC_READ_SLOTS * slot, 0.9 * left))      # a large context: the fast reading before the fixed experts
     u = uses if uses.shape[0] == R else np.concatenate([uses, np.full((1, E), uses.mean())])
-    host = float(sizes[:, :, 2][t == 5].sum() + sizes[:, :, 1][t == 2].sum()); od = 0.0
+    kept = lambda t: float(sizes[:, :, 2][t == 5].sum() + sizes[:, :, 1][t == 2].sum())
+    t, summ = plan_tiers(sizes, uses, left - cache, costs=costs, cached_rows=n_layers); host = kept(t); od = 0.0
+    if host > allow and cache - 1.03 * (host - allow) >= XC_READ_MIN * slot:
+        # the host is a little short: experts placed for good on the card instead (each one there is one less in host memory)
+        cache -= 1.03 * (host - allow); t, summ = plan_tiers(sizes, uses, left - cache, costs=costs, cached_rows=n_layers); host = kept(t)
+    if host > allow:
+        # still short: the least used experts are kept there in FV2 (a quarter smaller, read over the bus at each
+        # use) rather than on demand -- a single expert on demand turns off the reading by blocks (15 times slower prompts)
+        i5 = np.argwhere(t == 5); order = np.argsort(u[t == 5]); gain = sizes[:, :, 2] - sizes[:, :, 1]; tt = t.copy(); h = host; moved = 0.0
+        for k in order:
+            if h <= allow: break
+            r, e = i5[k]
+            if gain[r, e] > 0: tt[r, e] = 2; h -= gain[r, e]; moved += u[r, e]
+        if h <= allow and moved <= FV2_HOST_MAX * u.sum(): t = tt; host = h
     if host > allow:                                                # the host cannot keep them all: the least used go on demand
         i5 = np.argwhere(t == 5); order = np.argsort(u[t == 5])
         for k in order:
@@ -160,11 +234,11 @@ def plan_cached(sizes, uses, left, n_layers, costs, allow, xc_share=XC_SHARE):
     share = {TIERS[k]: float(u[t == k].sum() / u.sum()) for k in range(6) if (t == k).any()}
     n5 = int((t == 5).sum())
     return t, dict(plan="tiers + cache" + (" + on demand" if od else ""), experts={TIERS[k]: int((t == k).sum()) for k in range(6) if (t == k).any()},
-                   share_of_uses=share, host_pinned_bytes=host, xc_bytes=float(min(cache, (n5 + 8) * slot)), od_bytes=od,
+                   share_of_uses=share, host_pinned_bytes=host, xc_bytes=float(min(cache + (0.0 if od else XC_EXTRA), (n5 + 8) * slot)), od_bytes=od,
                    xc_slots=int(min(cache, (n5 + 8) * slot) // slot), vram_for_experts=left)
 
 
-def make_plan(M, kind, counts=None, vram_bytes=None, reserve_bytes=0.7e9, costs=(1.0, 4.0, 7.0, 1.0), unified=None, fixed_share=0.0, host_share=0.6, xc_share=None):
+def make_plan(M, kind, counts=None, vram_bytes=None, reserve_bytes=0.7e9, costs=(1.0, 4.0, 7.0, 1.0), unified=None, fixed_share=0.0, host_share=0.6, xc_share=None, host_limit=None):
     """Plan for an open Q4Model (cache attached). kind:
       'fx' (None: every expert in F1X4), 'fv2', 'host', 'demand', 'xv', 'cache' (every expert in that tier; xv = F1XV, cache =
       F1XV cached in VRAM, tier 5);
@@ -175,7 +249,8 @@ def make_plan(M, kind, counts=None, vram_bytes=None, reserve_bytes=0.7e9, costs=
               are cached in VRAM from page-locked host memory, at most host_share of its free memory, the least used past
               that loaded on demand); 'auto-demand' when the card cannot even take the cache.
     vram_bytes: VRAM for the weights (default: free memory of the device minus reserve_bytes). xc_share: share of the VRAM left
-    for the experts given to the cache (default XC_SHARE, or FORMIC_Q4_XC_SHARE). Returns (plan or None, summary)."""
+    for the experts given to the cache (default XC_SHARE, or FORMIC_Q4_XC_SHARE). host_limit: bytes the driver can page-lock, when
+    it was measured. Returns (plan or None, summary)."""
     import os, sys
     rows = M.n_layers + (1 if M.mtp_on else 0); E = M.c["n_exp"]
     if unified is None: unified = sys.platform == "darwin"
@@ -191,7 +266,7 @@ def make_plan(M, kind, counts=None, vram_bytes=None, reserve_bytes=0.7e9, costs=
     left = vram_bytes - other; counts = counts or default_counts(getattr(M, "cache", None))
     uses = load_counts(counts, M.c["n_layers"], E)[:M.n_layers] if counts else np.ones((M.n_layers, E))
     if kind == "cached":
-        r = plan_cached(sizes, uses, left, M.n_layers, costs, host_allowance(free_ram(), host_share), xc_share)
+        r = plan_cached(sizes, uses, left, M.n_layers, costs, host_allowance(free_ram(), host_share, host_limit), xc_share)
         if r is None: raise ValueError("the card cannot take a cache of 64 experts")
         r[1].update(other_matrices_bytes=other); return r
     if kind == "auto":
@@ -205,7 +280,7 @@ def make_plan(M, kind, counts=None, vram_bytes=None, reserve_bytes=0.7e9, costs=
             # 'fit' (117 760 positions), the plan without a cache left 207 experts (0.09 % of the uses of the calibration counts)
             # in host memory and wrote code at 112-113 tokens/s; the cache (28 % of the uses) at 124-128: a text does not use the
             # experts the calibration counts say, and the cache follows the text
-            r = plan_cached(sizes, uses, left, M.n_layers, costs, host_allowance(free_ram(), host_share), xc_share)
+            r = plan_cached(sizes, uses, left, M.n_layers, costs, host_allowance(free_ram(), host_share, host_limit), xc_share)
             if r is not None: r[1].update(other_matrices_bytes=other); return r
         if unified:
             try: t, summ = plan_tiers(sizes, uses, left, costs=costs, unified=True)
@@ -215,7 +290,7 @@ def make_plan(M, kind, counts=None, vram_bytes=None, reserve_bytes=0.7e9, costs=
                 # its pages) into a cache on the GPU, at a stop of the pass after each routing. Never the MTP block's.
                 return plan_unified_demand(M, sizes, uses, left, other, costs)
             summ.update(plan="tiers", other_matrices_bytes=other, vram_for_experts=left, host_pinned_bytes=0.0); return t, summ
-        t, summ = plan_tiers(sizes, uses, left, costs=costs, unified=unified); host = float(sizes[:, :, 1][t == 2].sum()); allow = host_allowance(free_ram(), host_share)
+        t, summ = plan_tiers(sizes, uses, left, costs=costs, unified=unified); host = float(sizes[:, :, 1][t == 2].sum()); allow = host_allowance(free_ram(), host_share, host_limit)
         if host <= allow:
             summ.update(plan="tiers", other_matrices_bytes=other, vram_for_experts=left, host_pinned_bytes=host); return t, summ
         # the host cannot keep page-locked everything left out of VRAM: the most used of those experts stay in host memory, the

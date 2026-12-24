@@ -2592,7 +2592,8 @@ extern "C" __global__ void __launch_bounds__(1024) q4_topk_b(TopkP p) {
 // q4_fvg read the experts from VRAM like any F1XV expert: the bits of every other placement. When the pool cannot take every
 // miss of a launch (a pool smaller than the experts of one layer), the experts left over are read from host memory where
 // they are, by the same kernels: slower, the same bits. No host step: the pass stays one graph.
-// ctl: [0] epoch (one per launch) [1] clock hand [2] blobs queued by the last launch; cnt: [0] selections found resident
+// ctl: [0] epoch (one per launch) [1] clock hand [2] blobs queued by the last launch [3] slots in use [4] launch
+// whose copies are under way on another stream (0: none): its slots are not taken; cnt: [0] selections found resident
 // [1] blobs copied [2] experts read from host memory (pool full) [3] bytes copied.
 // CUDA only: the cache moves blobs between host and device addresses held as integers, which a unified-memory machine has no
 // use for (the planner never gives tier 5 there) and Metal cannot express; the host treats the two kernels as optional.
@@ -2601,7 +2602,10 @@ struct XcP {
     const int* sel; int np, row, E, nslots; int* cmap; int* owner; unsigned* stamp; unsigned char* ref; unsigned* ctl;
     unsigned long long* cnt; const unsigned long long* src; const unsigned* len; const FXJob* rel13; const FXJob* rel2;
     FXJob* t13; FXJob* t2; unsigned long long slots, sbytes; unsigned long long* cq;
+    int prot, pad; unsigned* nq;                                // prot 1: the slots of the launch before are not taken either; 2: ctl[4] = this launch; nq: [2] = blobs queued, too
+    const unsigned long long* addr;                             // address of each slot (the pool, then the room lent by the context); nslots 0: ctl[3] slots
 };
+#define XC_HELD 0xffffffffu                                     // stamp of a slot that must not be taken (its room is used by the prompt reading)
 __device__ __forceinline__ FXJob xc_at(FXJob J, unsigned long long b) {   // offsets of a blob -> addresses
     J.data = (const u32*)(b + (unsigned long long)J.data); J.exc = (const u32*)(b + (unsigned long long)J.exc);
     J.excb = (const u32*)(b + (unsigned long long)J.excb); J.hs = (const float*)(b + (unsigned long long)J.hs);
@@ -2621,14 +2625,14 @@ extern "C" __global__ void __launch_bounds__(256) q4_xcm(XcP p) {
     }
     __syncthreads();
     if (tid >= 32) return;
-    const int lane = tid, n = p.nslots, nm = nmiss;
-    unsigned hand = p.ctl[1]; int done = 0;
+    const int lane = tid, n = p.nslots > 0 ? p.nslots : (int)p.ctl[3], nm = nmiss;
+    unsigned hand = p.ctl[1]; int done = 0; const unsigned fly = p.ctl[4];
     const int max_steps = 2 * (n / 32 + 2) + 2;                 // two sweeps clear every second chance
     for (int step = 0; done < nm && step < max_steps; step++) {
         const bool valid = lane < n;                            // a pool of fewer than 32 slots (tests): no slot twice in a step
         const int s = valid ? (int)((hand + (unsigned)lane) % (unsigned)n) : 0;
         const unsigned st = valid ? p.stamp[s] : ep; const unsigned char rf = valid ? p.ref[s] : (unsigned char)0;
-        const bool fr = st != ep, cand = fr && !rf;
+        const bool fr = st != ep && st != XC_HELD && !(fly && st == fly) && !((p.prot & 1) && st + 1u == ep), cand = fr && !rf;
         const unsigned b = __ballot_sync(0xffffffffu, cand);
         const int need = nm - done; int took = __popc(b), endl = n < 32 ? n : 32;
         if (took > need) { unsigned bb = b; for (int i = 1; i < need; i++) bb &= bb - 1u; endl = __ffs(bb); took = need; }
@@ -2638,7 +2642,7 @@ extern "C" __global__ void __launch_bounds__(256) q4_xcm(XcP p) {
             const int q = done + rank, e = miss[q], key = base + e, old = p.owner[s];
             if (old >= 0) p.cmap[old] = -1;
             p.owner[s] = key; p.stamp[s] = ep; p.ref[s] = 0;
-            const unsigned long long sb = p.slots + (unsigned long long)s * p.sbytes;
+            const unsigned long long sb = p.addr[s];
             p.t13[e] = xc_at(p.rel13[key], sb); p.t2[e] = xc_at(p.rel2[key], sb);
             p.cq[3 * q] = p.src[key]; p.cq[3 * q + 1] = sb; p.cq[3 * q + 2] = p.len[key];
             __threadfence_block();
@@ -2654,19 +2658,48 @@ extern "C" __global__ void __launch_bounds__(256) q4_xcm(XcP p) {
     if (lane == 0) {
         unsigned long long bytes = 0ull;
         for (int q = 0; q < done; q++) bytes += p.cq[3 * q + 2];
-        p.ctl[1] = hand; p.ctl[2] = (unsigned)done;
+        if (p.prot & 2) p.ctl[4] = ep;
+        p.ctl[1] = hand; p.ctl[2] = (unsigned)done; if (p.nq) p.nq[2] = (unsigned)done;
         p.cnt[0] += nhit; p.cnt[1] += (unsigned long long)done; p.cnt[2] += (unsigned long long)(nm - done); p.cnt[3] += bytes;
     }
 }
+// The experts the next layer will probably select, for T tokens. lp [T][E] (q4_dense): the logits of that layer estimated from
+// the input of the experts of the current one (Q4Gpu::xca_w), to which the mean gap seen so far between such an estimate and
+// the logits the layer then had is added (bias; bias0 / la0 / lp0: the same of the current layer, whose logits are known now).
+// Kept: per token, at most K experts, those above the KK-th estimate (KK: experts per token) by th at least -- an estimate close
+// to the limit is wrong half of the time, and a copy made for nothing costs the bus and a slot. Only what is copied ahead of
+// time depends on it, never a result.
+struct XcaP { const float* lp; float* bias; const float* la0; const float* lp0; float* bias0; int T, E, K, KK; int* sel; float th; int pad; };
+extern "C" __global__ void __launch_bounds__(256) q4_xca(XcaP p) {
+    __shared__ float v[512]; __shared__ float lim; __shared__ int best; __shared__ int kept[64];
+    const int t = blockIdx.x, E = p.E < 512 ? p.E : 512, tid = threadIdx.x;
+    if (t == 0 && p.la0) for (int e = tid; e < E; e += blockDim.x) {
+        float d = 0.f; for (int r = 0; r < p.T; r++) d += p.la0[(size_t)r * p.E + e] - p.lp0[(size_t)r * p.E + e];
+        p.bias0[e] += 0.05f * (d / (float)p.T - p.bias0[e]);
+    }
+    for (int e = tid; e < E; e += blockDim.x) v[e] = p.lp[(size_t)t * p.E + e] + p.bias[e];
+    __syncthreads();
+    for (int e = tid; e < E; e += blockDim.x) {
+        const float x = v[e]; int rank = 0;
+        for (int j = 0; j < E; j++) rank += (v[j] > x || (v[j] == x && j < e)) ? 1 : 0;
+        if (rank == p.KK - 1) lim = x;
+        if (rank == 0) best = e;
+        if (rank < p.K) kept[rank] = e;
+    }
+    __syncthreads();
+    if (tid < p.K) { const int e = kept[tid]; p.sel[t * p.K + tid] = v[e] >= lim + p.th ? e : best; }
+}
 // slots [s0, n) given up by the cache: their experts are no longer there (the prompt reading of the carving state holds its
 // buffers in them, q4_xc_carve)
-struct XciP { int* cmap; int* owner; unsigned* stamp; unsigned char* ref; int s0, n; };
+struct XciP { int* cmap; int* owner; unsigned* stamp; unsigned char* ref; int s0, n; unsigned st; int live; unsigned* ctl; };   // st: their stamp (0, or XC_HELD); live > 0: slots in use from now on, < 0: no copies under way any more
 extern "C" __global__ void __launch_bounds__(256) q4_xci(XciP p) {
     for (int s = p.s0 + blockIdx.x * blockDim.x + threadIdx.x; s < p.n; s += gridDim.x * blockDim.x) {
         const int o = p.owner[s];
         if (o >= 0) p.cmap[o] = -1;
-        p.owner[s] = -1; p.stamp[s] = 0u; p.ref[s] = 0;
+        p.owner[s] = -1; p.stamp[s] = p.st; p.ref[s] = 0;
     }
+    if (p.live > 0 && blockIdx.x == 0 && threadIdx.x == 0) p.ctl[3] = (unsigned)p.live;
+    if (p.live < 0 && blockIdx.x == 0 && threadIdx.x == 0) p.ctl[4] = 0u;
 }
 // the blobs q4_xcm queued, host -> VRAM: 16-byte loads over the bus, four in flight per thread
 struct XccP { const unsigned* ctl; const unsigned long long* cq; };
@@ -2817,8 +2850,17 @@ struct Q4Gpu {
     CUfunction f_xcm = nullptr, f_xcc = nullptr; bool xc = false; int n_t5 = 0, xc_n = 0; size_t xc_sb = 0; double xc_bytes_req = 0, xc_host_bytes = 0;
     CUdeviceptr xc_arena = 0, xc_cmap = 0, xc_owner = 0, xc_stamp = 0, xc_ref = 0, xc_ctl = 0, xc_cnt = 0, xc_src = 0, xc_len = 0, xc_rel13 = 0, xc_rel2 = 0, xc_cq = 0;
     CUdeviceptr xc_ctl2 = 0, xc_cq2 = 0; CUevent xc_ev[2] = { nullptr, nullptr }; bool xc_pf = false;
+    // the experts of the next layer copied while the current one computes (q4_xc_ahead), in a pass of the writing: how many per
+    // token (0: off), the layer the last estimate was made for, the last layer of the pass being enqueued (-1: none)
+    CUfunction f_xca = nullptr; int xc_ahead = 0, xca_for = -1, xca_hi = -1; CUdeviceptr xca_lp[2] = { 0, 0 }, xca_bias = 0, xca_sel = 0;
+    float xca_th = 0.f; std::vector<CUdeviceptr> xca_w; CUdeviceptr xca_ctl[3] = { 0, 0, 0 }, xca_cq[2] = { 0, 0 }; CUevent xca_ev = nullptr;   // [layer]: matrix of the estimate for the layer after it
     // the state whose prompt-reading buffers are carved out of the top of the pool (q4_xc_carve): during its reading only the
     // slots [0, xc_n_pf) hold experts; the writing (and every other state) uses all xc_n of them
+    // Slots in use: the pool [0, xc_n), then the room the context lends (q4_kv_lend): the entries of the key / value caches past
+    // the text read so far hold nothing, and with a context of 131 072 positions they are 3 GB of a 12 GB card -- 1 800 experts.
+    // xc_live: slots in use; lend_pos[i]: first position whose entries the slot xc_n + i covers (descending); xc_held: the
+    // region of the reading buffers is held (its slots are marked, q4_xc_carve_take)
+    CUdeviceptr xc_addr = 0; int xc_cap = 0, xc_live = 0, lend_front = 0; std::vector<int> lend_pos; struct Q4GState* xc_lender = nullptr; bool xc_held = false;
     struct Q4GState* xc_carver = nullptr; int xc_n_pf = 0; CUfunction f_xci = nullptr;   // prefetch of a layer's experts (q4_xc_prefetch)
     std::vector<FXJobHost> xc_r13, xc_r2; std::vector<uint64_t> xc_hsrc; std::vector<uint32_t> xc_hlen;   // [rows x n_exp]: blob templates (offsets), host address, bytes
     // arena of the fixed-width experts (chunks of 64 MiB): tens of thousands of device allocations are slow under WDDM / WSL
@@ -2855,7 +2897,10 @@ struct Q4GState {
     void* blas = nullptr; CUdeviceptr blas_ws = 0, wdec = 0, xb = 0; size_t wdec_cap = 0, wdec_used = 0, xb_cap = 0;
     CUdeviceptr mxw = 0; size_t mxw_bytes = 0;          // the bf16 experts of a chunk (q4_mx_run): mx_ch experts of the largest kind
     std::vector<std::pair<const void*, size_t>> wdec_map;
+    // q4_read_fit: the trial of a size (fit_strict: nothing outside the expert pool), done once, rows of the groups in force (0: the model's)
+    bool fit_strict = false, fit_done = false; int s_want = 0;
     // carved out of the expert pool (q4_xc_carve): the region [carve_top - carve_used, carve_top), allocated downwards
+    struct Q4Gpu* lend_k = nullptr;                     // this state lends the unused room of its caches to the expert pool (q4_kv_lend)
     struct Q4Gpu* carve_k = nullptr; CUdeviceptr carve_top = 0; size_t carve_cap = 0, carve_used = 0;
     bool pe_small = false;                              // block buffers made with no room for expert partials (every layer merged)
     bool wdec_frozen = false;                           // reading layer by layer: the area holds the matrices of one layer, written before its blocks
@@ -2965,9 +3010,11 @@ static bool q4_blas_load() {
     B.ok = B.create && B.destroy && B.set_stream && B.set_ws && B.gemm;
     return B.ok;
 }
+static void q4_kv_unlend(Q4GState& g);
 static void q4_gstate_free(Q4State& S) {
     Q4GState* g = S.g; if (!g) return;
-    if (g->carve_k && g->carve_k->xc_carver == g) { g->carve_k->xc_carver = nullptr; g->carve_k->xc_n_pf = g->carve_k->xc_n; }
+    if (g->lend_k && g->lend_k->xc_lender == g) q4_kv_unlend(*g);
+    if (g->carve_k && g->carve_k->xc_carver == g) { if (g->carve_k->xc_held && g->G) { g->G->api.cuMemsetD32(g->carve_k->xc_stamp + (CUdeviceptr)((size_t)g->carve_k->xc_n_pf * 4), 0, (size_t)(g->carve_k->xc_n - g->carve_k->xc_n_pf)); g->carve_k->xc_held = false; } g->carve_k->xc_carver = nullptr; g->carve_k->xc_n_pf = g->carve_k->xc_n; }
     if (g->blas && g_q4blas.ok) { g_q4blas.destroy(g->blas); g->blas = nullptr; }
     if (g->G) {
         for (auto& kv : g->graphs) if (kv.second.ex) g->G->api.cuGraphExecDestroy(kv.second.ex);
@@ -2979,6 +3026,7 @@ static void q4_gstate_free(Q4State& S) {
 static void q4_gpu_free(Q4Model& m) {
     if (!m.qg) return;
     for (FVGpu* D : m.qg->ar_recs) { D->fxdata = 0; D->fxexc = 0; D->fxexcb = 0; D->hs = 0; }       // arena addresses: freed with the arena
+    if (m.qg->xc_lender) { m.qg->xc_lender->lend_k = nullptr; m.qg->xc_lender = nullptr; }
     if (m.gpu) { for (auto p : m.qg->allocs) m.gpu->api.cuMemFree(p); for (auto h : m.qg->pinned) m.gpu->api.cuMemFreeHost(h); m.gpu->graph_epoch++; }
     delete m.qg; m.qg = nullptr; m.use_gpu = false;
 }
@@ -3172,6 +3220,7 @@ static bool q4_gpu_compile(Q4Model& m) {
     // the expert cache (tier 5) exists on CUDA only (not in the Metal module): without its kernels no placement uses it
     if (a.cuModuleGetFunction(&K.f_xcm, K.mod, "q4_xcm") != 0 || a.cuModuleGetFunction(&K.f_xcc, K.mod, "q4_xcc") != 0) K.f_xcm = K.f_xcc = nullptr;
     if (a.cuModuleGetFunction(&K.f_xci, K.mod, "q4_xci") != 0) K.f_xci = nullptr;
+    if (a.cuModuleGetFunction(&K.f_xca, K.mod, "q4_xca") != 0) K.f_xca = nullptr;
     // Metal: the dense products of the decoding by this module's own F1X4 / FX8 kernels (same source as the backend's): a kernel
     // variant chosen by formic tune or a profile (-DFMM_X, set after the backend was compiled) reaches them too
     for (int t = 1; t <= 8; t++) {
@@ -3547,8 +3596,10 @@ static bool q4_xc_place(Q4Model& m) {
         uint8_t* dst = nullptr;
         {   std::lock_guard<std::mutex> lk(mu);
             if (!cur || off + n > cap) {
-                void* h = nullptr; a.cuCtxSetCurrent(G.ctx); const size_t want = std::max(CH, n);
-                if (a.cuMemAllocHost(&h, want) != 0) { bad = 1; return; }
+                // chunks of 1 GiB, the last one of what is left to copy: a whole one passed the limit of the driver on Windows with a
+                // plan 0.5 GB under it. Refused: smaller ones, down to 64 MiB.
+                void* h = nullptr; a.cuCtxSetCurrent(G.ctx); size_t want = std::max(n, std::min(CH, (ids.size() - (size_t)i) * std::max(maxb, n)));
+                while (a.cuMemAllocHost(&h, want) != 0) { h = nullptr; if (want <= std::max(n, (size_t)64 << 20)) { bad = 1; return; } want = std::max(n, want / 2); }
                 K.pinned.push_back(h); cur = (uint8_t*)h; cap = want; off = 0;
             }
             dst = cur + off; off += n; K.xc_host_bytes += (double)n; maxb = std::max(maxb, n); }
@@ -3676,6 +3727,27 @@ static bool q4_od_setup(Q4Model& m, double budget) {
 // tier 5: the pool of VRAM slots (xc_bytes_req, else what is free minus the reserve of a state; at most one slot per tier-5
 // expert, at least 64), and the tables of q4_xcm. A pool of fewer slots than the experts one layer selects in a launch still
 // gives the right bits: the experts that find no slot are read from host memory (q4_xcm).
+// The matrix of the estimate for layer l + 1 (q4_xc_ahead): the router of that layer, plus a correction fitted once on traces of
+// the model (fm_q4_set_ahead; formic/q4/expert_ahead_F14.npz): estimate = p + A p + B g + c, p = the router of l + 1 and g = the
+// router of l on the same input -- so one product by R' = (I + A) R[l + 1] + B R[l]. Precision of the 4 first estimates of a
+// token on texts out of the fit: 0.68 for the router alone, 0.87 with the correction.
+static bool q4_xca_weights(Q4Model& m) {
+    Q4Gpu& K = *m.qg; GpuBackend& G = *m.gpu; const fm_q4_config& c = m.c; const int E = c.n_exp, H = c.hidden, L = c.n_layers;
+    K.xca_w.assign(L, 0);
+    if (m.ahead_ab.size() != (size_t)(L - 1) * E * 2 * E || m.ahead_c.size() != (size_t)(L - 1) * E) { for (int l = 0; l + 1 < L; l++) K.xca_w[l] = K.L[l + 1].router; return true; }
+    std::vector<float> Q((size_t)E * H);
+    for (int l = 0; l + 1 < L; l++) {
+        const float* AB = m.ahead_ab.data() + (size_t)l * E * 2 * E; const float* R1 = m.L[l + 1].router.data(); const float* R0 = m.L[l].router.data();
+        m.pool->run(E, [&](int e, int) {
+            float* q = Q.data() + (size_t)e * H; memcpy(q, R1 + (size_t)e * H, sizeof(float) * H);
+            for (int i = 0; i < E; i++) { const float a = AB[(size_t)e * 2 * E + i], b = AB[(size_t)e * 2 * E + E + i]; const float* r1 = R1 + (size_t)i * H; const float* r0 = R0 + (size_t)i * H;
+                                          for (int h = 0; h < H; h++) q[h] += a * r1[h] + b * r0[h]; }
+        });
+        if (!q4_galloc(G, K.allocs, K.xca_w[l], Q.size() * 4) || !G.check(G.api.cuMemcpyHtoD(K.xca_w[l], Q.data(), Q.size() * 4), "expert estimates")) return false;
+    }
+    std::vector<float> b((size_t)(L + 1) * E, 0.f); memcpy(b.data() + E, m.ahead_c.data(), sizeof(float) * (size_t)(L - 1) * E);
+    return G.check(G.api.cuMemcpyHtoD(K.xca_bias, b.data(), b.size() * 4), "expert estimates");
+}
 static bool q4_xc_setup(Q4Model& m, double budget) {
     GpuBackend& G = *m.gpu; CudaApi& a = G.api; Q4Gpu& K = *m.qg; const fm_q4_config& c = q4_cfg(m);
     if (!K.n_t5) return true;
@@ -3690,26 +3762,37 @@ static bool q4_xc_setup(Q4Model& m, double budget) {
     const int n = (int)std::min<double>(std::max(0.0, avail) / (double)sb, (double)std::max(K.n_t5, nmin));
     if (n < nmin) { set_err("GPU graph: the cache of the experts kept in host memory needs at least " + std::to_string(nmin) + " slots, " + std::to_string((double)nmin * sb / 1e9) + " GB of VRAM (" + std::to_string(avail / 1e9) + " GB left)"); return false; }
     auto up = [&](CUdeviceptr& d, const void* src, size_t bytes) { return q4_galloc(G, K.allocs, d, bytes) && G.check(a.cuMemcpyHtoD(d, src, bytes), "expert cache tables"); };
-    std::vector<int32_t> minus((size_t)std::max<size_t>(RE, (size_t)n), -1);
-    if (!q4_galloc(G, K.allocs, K.xc_arena, (size_t)n * sb) || !up(K.xc_cmap, minus.data(), RE * 4) || !up(K.xc_owner, minus.data(), (size_t)n * 4)
-        || !q4_galloc(G, K.allocs, K.xc_stamp, (size_t)n * 4) || !q4_galloc(G, K.allocs, K.xc_ref, ((size_t)n + 3) & ~(size_t)3)
-        || !q4_galloc(G, K.allocs, K.xc_ctl, 16) || !q4_galloc(G, K.allocs, K.xc_cnt, 32) || !q4_galloc(G, K.allocs, K.xc_cq, (size_t)3 * 8 * c.n_exp)
+    const size_t cap = (size_t)std::max(n, K.n_t5) + 4;           // (the tables: for the slots lent by the context too, q4_kv_lend)
+    std::vector<int32_t> minus((size_t)std::max<size_t>(RE, cap), -1); std::vector<uint64_t> addr(cap, 0);
+    if (!q4_galloc(G, K.allocs, K.xc_arena, (size_t)n * sb) || !up(K.xc_cmap, minus.data(), RE * 4) || !up(K.xc_owner, minus.data(), cap * 4)
+        || !q4_galloc(G, K.allocs, K.xc_stamp, cap * 4) || !q4_galloc(G, K.allocs, K.xc_ref, (cap + 3) & ~(size_t)3)
+        || !q4_galloc(G, K.allocs, K.xc_ctl, 32) || !q4_galloc(G, K.allocs, K.xc_cnt, 64) || !q4_galloc(G, K.allocs, K.xc_cq, (size_t)3 * 8 * c.n_exp)
         || !q4_galloc(G, K.allocs, K.xc_ctl2, 16) || !q4_galloc(G, K.allocs, K.xc_cq2, (size_t)3 * 8 * c.n_exp)
         || !up(K.xc_src, K.xc_hsrc.data(), RE * 8) || !up(K.xc_len, K.xc_hlen.data(), RE * 4)
         || !up(K.xc_rel13, K.xc_r13.data(), RE * sizeof(FXJobHost)) || !up(K.xc_rel2, K.xc_r2.data(), RE * sizeof(FXJobHost))) { set_err(G.err.empty() ? g_err : G.err); return false; }
-    if (!G.check(a.cuMemsetD32(K.xc_stamp, 0, (size_t)n), "zero") || !G.check(a.cuMemsetD32(K.xc_ref, 0, (((size_t)n + 3) & ~(size_t)3) / 4), "zero")
-        || !G.check(a.cuMemsetD32(K.xc_ctl, 0, 4), "zero") || !G.check(a.cuMemsetD32(K.xc_cnt, 0, 8), "zero")) { set_err(G.err); return false; }
+    for (int i = 0; i < n; i++) addr[i] = (uint64_t)K.xc_arena + (uint64_t)i * sb;
+    const uint32_t c0[8] = { 0, 0, 0, (uint32_t)n, 0, 0, 0, 0 };
+    if (!up(K.xc_addr, addr.data(), cap * 8) || !G.check(a.cuMemsetD32(K.xc_stamp, 0, cap), "zero") || !G.check(a.cuMemsetD32(K.xc_ref, 0, ((cap + 3) & ~(size_t)3) / 4), "zero")
+        || !G.check(a.cuMemcpyHtoD(K.xc_ctl, c0, 32), "expert cache tables") || !G.check(a.cuMemsetD32(K.xc_cnt, 0, 16), "zero")) { set_err(G.err); return false; }
+    K.xc_ahead = std::max(0, std::min(16, q4_env_int("FORMIC_Q4_XC_AHEAD", 8))); { const char* e = getenv("FORMIC_Q4_XC_AHEAD_MARGIN"); K.xca_th = e && *e ? (float)atof(e) : 0.08f; }
+    if (n < 512 || c.n_exp > 512 || !K.f_xca || !G.s_copy) K.xc_ahead = 0;     // (a small pool: every slot counts for the layer at hand)
+    if (K.xc_ahead && (!q4_galloc(G, K.allocs, K.xca_lp[0], (size_t)Q4_TG * c.n_exp * 4) || !q4_galloc(G, K.allocs, K.xca_lp[1], (size_t)Q4_TG * c.n_exp * 4)
+        || !q4_galloc(G, K.allocs, K.xca_bias, RE * 4) || !q4_galloc(G, K.allocs, K.xca_sel, (size_t)Q4_TG * 32 * 4) || !G.check(a.cuMemsetD32(K.xca_bias, 0, RE), "zero")
+        || !q4_galloc(G, K.allocs, K.xca_ctl[0], 32) || !q4_galloc(G, K.allocs, K.xca_ctl[1], 32) || !q4_galloc(G, K.allocs, K.xca_ctl[2], 32)
+        || !q4_galloc(G, K.allocs, K.xca_cq[0], (size_t)3 * 8 * c.n_exp) || !q4_galloc(G, K.allocs, K.xca_cq[1], (size_t)3 * 8 * c.n_exp) || !q4_xca_weights(m))) { set_err(G.err.empty() ? g_err : G.err); return false; }
+    K.xc_live = n; K.xc_cap = (int)cap - 4;
     K.xc_n = n; K.xc = true; G.resident_bytes += (size_t)n * sb;
     return true;
 }
 // tier 5, in the pass: q4_xcm then q4_xcc for the selections sel [np] of layer D (before its expert kernels)
-struct XcPH { q4p sel; int32_t np, row, E, nslots; q4p cmap, owner, stamp, ref, ctl, cnt, src, len, rel13, rel2, t13, t2, slots, sbytes, cq; };
+struct XcPH { q4p sel; int32_t np, row, E, nslots; q4p cmap, owner, stamp, ref, ctl, cnt, src, len, rel13, rel2, t13, t2, slots, sbytes, cq; int32_t prot, pad; q4p nq, addr; };
+struct XcaPH { q4p lp, bias, la0, lp0, bias0; int32_t T, E, K, KK; q4p sel; float th; int32_t pad; };
 struct XccPH { q4p ctl, cq; };
-struct XciPH { q4p cmap, owner, stamp, ref; int32_t s0, n; };
-static bool q4_xc_run(Q4Model& m, const Q4GLayer& D, CUdeviceptr sel, int np, int nslots = 0) {
+struct XciPH { q4p cmap, owner, stamp, ref; int32_t s0, n; uint32_t st; int32_t live; q4p ctl; };
+static bool q4_xc_run(Q4Model& m, const Q4GLayer& D, CUdeviceptr sel, int np) {
     GpuBackend& G = *m.gpu; Q4Gpu& K = *m.qg;
-    XcPH p{ sel, np, D.row, m.c.n_exp, nslots > 0 ? nslots : K.xc_n, K.xc_cmap, K.xc_owner, K.xc_stamp, K.xc_ref, K.xc_ctl, K.xc_cnt, K.xc_src, K.xc_len, K.xc_rel13, K.xc_rel2,
-            D.t13, D.t2, K.xc_arena, (q4p)K.xc_sb, K.xc_cq };
+    XcPH p{ sel, np, D.row, m.c.n_exp, 0, K.xc_cmap, K.xc_owner, K.xc_stamp, K.xc_ref, K.xc_ctl, K.xc_cnt, K.xc_src, K.xc_len, K.xc_rel13, K.xc_rel2,
+            D.t13, D.t2, K.xc_arena, (q4p)K.xc_sb, K.xc_cq, K.xc_pf ? 1 : 0, 0, 0, K.xc_addr };         // (copies ahead under way: their slots are not taken)
     XccPH q{ K.xc_ctl, K.xc_cq };
     return q4_launch(m, "q4_xcm", K.f_xcm, 1, 1, 256, &p) && q4_launch(m, "q4_xcc", K.f_xcc, (unsigned)std::max(1, G.sms * 4), 1, 256, &q);
 }
@@ -3719,14 +3802,14 @@ static bool q4_xc_run(Q4Model& m, const Q4GLayer& D, CUdeviceptr sel, int np, in
 // q4_xc_wait makes the compute stream wait for them before that layer. Only with a pool of 3 layers of them or more: the
 // slots of the current layer (just behind the hand) are never the ones taken. FORMIC_Q4_XC_PREFETCH=0: off.
 // returns 1 when the copies are under way, 0 when not done here (the layer copies its experts itself), -1 on an error
-static int q4_xc_prefetch(Q4Model& m, const Q4GLayer& D, int nslots) {
+static int q4_xc_prefetch(Q4Model& m, const Q4GLayer& D) {
     GpuBackend& G = *m.gpu; CudaApi& a = G.api; Q4Gpu& K = *m.qg;
     if (!K.xc || !D.n_xc || !D.xc_ids || !K.xc_ctl2 || !G.s_copy || q4_env_int("FORMIC_Q4_XC_PREFETCH", 1) == 0) return 0;
     int mx = 0; for (const auto& L : K.L) mx = std::max(mx, L.n_xc);
-    if ((nslots > 0 ? nslots : K.xc_n) < 3 * mx) return 0;
+    if (K.xc_live - (K.xc_held ? K.xc_n - K.xc_n_pf : 0) < 3 * mx) return 0;
     if (!K.xc_ev[0] && (a.cuEventCreate(&K.xc_ev[0], 2 /* disable timing */) != 0 || a.cuEventCreate(&K.xc_ev[1], 2) != 0)) { K.xc_ev[0] = K.xc_ev[1] = nullptr; return 0; }
-    XcPH p{ D.xc_ids, D.n_xc, D.row, m.c.n_exp, nslots > 0 ? nslots : K.xc_n, K.xc_cmap, K.xc_owner, K.xc_stamp, K.xc_ref, K.xc_ctl, K.xc_cnt, K.xc_src, K.xc_len, K.xc_rel13, K.xc_rel2,
-            D.t13, D.t2, K.xc_arena, (q4p)K.xc_sb, K.xc_cq };
+    XcPH p{ D.xc_ids, D.n_xc, D.row, m.c.n_exp, 0, K.xc_cmap, K.xc_owner, K.xc_stamp, K.xc_ref, K.xc_ctl, K.xc_cnt, K.xc_src, K.xc_len, K.xc_rel13, K.xc_rel2,
+            D.t13, D.t2, K.xc_arena, (q4p)K.xc_sb, K.xc_cq, 2, 0, 0, K.xc_addr };
     XccPH q{ K.xc_ctl2, K.xc_cq2 };
     if (!q4_launch(m, "q4_xcm", K.f_xcm, 1, 1, 256, &p)) return -1;
     if (!G.check(a.cuMemcpyDtoDAsync(K.xc_ctl2, K.xc_ctl, 16, FM_SCOMP(G)), "prefetch queue") || !G.check(a.cuMemcpyDtoDAsync(K.xc_cq2, K.xc_cq, (size_t)3 * 8 * D.n_xc, FM_SCOMP(G)), "prefetch queue")
@@ -3736,11 +3819,50 @@ static int q4_xc_prefetch(Q4Model& m, const Q4GLayer& D, int nslots) {
     if (!G.check(a.cuEventRecord(K.xc_ev[1], G.s_copy), "event")) { set_err(G.err); return -1; }
     K.xc_pf = true; return 1;
 }
-static bool q4_xc_wait(Q4Model& m) {
+static bool q4_xc_mark(Q4Model& m, int s0, int s1, uint32_t st, int live);
+static bool q4_xc_wait(Q4Model& m, bool reading = false) {
     GpuBackend& G = *m.gpu; Q4Gpu& K = *m.qg;
     if (!K.xc_pf) return true;
     K.xc_pf = false;
-    return G.check(G.api.cuStreamWaitEvent(FM_SCOMP(G), K.xc_ev[1], 0), "event") || (set_err(G.err), false);
+    if (!G.check(G.api.cuStreamWaitEvent(FM_SCOMP(G), K.xc_ev[1], 0), "event")) { set_err(G.err); return false; }
+    return !reading || q4_xc_mark(m, 0, 0, 0u, -1);
+}
+// The same idea in a pass of the writing (cards whose experts come over the bus): the selection of the next layer is only known
+// once its attention is done, and copying the missing experts then leaves the card idle (RTX 3060, PCIe 3.0, 131 072 positions:
+// 26 of the 53 ms of a pass of 2 tokens). So that selection is estimated now -- the router of the next layer on the input of the
+// experts of this one (q4_xca) -- and the missing ones are copied on the copy stream while this layer's experts and the next
+// layer's attention compute. The real selection is made as before: what the estimate missed is copied then, what it brought for
+// nothing cost some bus. Same bits. FORMIC_Q4_XC_AHEAD: experts estimated per token (default 8, 0: off).
+static bool q4_dense_g(Q4Model& m, const char* lab, CUdeviceptr W, int rows, int n, CUdeviceptr X, int ldx, int T, CUdeviceptr Y, int ldy);
+// the queue (ctl, cq) copied on the copy stream after what the compute stream has done so far; `done` is recorded behind it
+static bool q4_xc_send(Q4Model& m, CUdeviceptr ctl, CUdeviceptr cq, CUevent done) {
+    GpuBackend& G = *m.gpu; CudaApi& a = G.api; Q4Gpu& K = *m.qg; XccPH q{ ctl, cq }; void* args[] = { &q };
+    if (!G.check(a.cuEventRecord(K.xc_ev[0], FM_SCOMP(G)), "event") || !G.check(a.cuStreamWaitEvent(G.s_copy, K.xc_ev[0], 0), "event")) { set_err(G.err); return false; }
+    // few blocks: they only wait for the bus (4 give its full rate), the multiprocessors stay with the pass
+    if (!q4_skip("q4_xcc") && !G.check(G.launch(K.f_xcc, 8, 1, 1, 256, 1, 1, 0, G.s_copy, args), "q4_xcc")) { set_err(G.err); return false; }
+    G.n_launch++;
+    if (!G.check(a.cuEventRecord(done, G.s_copy), "event")) { set_err(G.err); return false; }
+    return true;
+}
+static bool q4_xc_ahead(Q4Model& m, CUdeviceptr RLG, CUdeviceptr MIXED, int li, int T) {
+    Q4Gpu& K = *m.qg; const fm_q4_config& c = m.c; const int E = c.n_exp, nx = li + 1, par = nx & 1;
+    if (nx >= K.xca_hi || !K.L[nx].n_xc || !K.xca_w[li]) { K.xca_for = -1; return true; }
+    const Q4GLayer& D = K.L[nx]; const bool known = K.xca_for == li; const CUdeviceptr lp = K.xca_lp[par];
+    if (!q4_dense_g(m, "q4_dense_ahead", K.xca_w[li], E, c.hidden, MIXED, c.hidden, T, lp, E)) return false;
+    XcaPH s{ lp, K.xca_bias + (CUdeviceptr)((size_t)nx * E * 4), known ? RLG : 0, K.xca_lp[li & 1], K.xca_bias + (CUdeviceptr)((size_t)li * E * 4), T, E, K.xc_ahead, c.top_k, K.xca_sel, K.xca_th, 0 };
+    if (!q4_launch(m, "q4_xca", K.f_xca, (unsigned)T, 1, 256, &s)) return false;
+    XcPH p{ K.xca_sel, T * K.xc_ahead, D.row, E, 0, K.xc_cmap, K.xc_owner, K.xc_stamp, K.xc_ref, K.xc_ctl, K.xc_cnt + 32, K.xc_src, K.xc_len, K.xc_rel13, K.xc_rel2,
+            D.t13, D.t2, K.xc_arena, (q4p)K.xc_sb, K.xca_cq[par], 1, 0, K.xca_ctl[par], K.xc_addr };
+    if (!q4_launch(m, "q4_xcm_ahead", K.f_xcm, 1, 1, 256, &p) || !q4_xc_send(m, K.xca_ctl[par], K.xca_cq[par], K.xc_ev[1])) return false;
+    K.xca_for = nx; return true;
+}
+// a pass of the writing with these copies: are they on for it?
+static bool q4_xca_on(Q4Model& m, int T) {
+    CudaApi& a = m.gpu->api; Q4Gpu& K = *m.qg;
+    if (K.xca_hi <= 0 || !K.xc || K.xc_ahead <= 0 || T > Q4_TG || m.c.top_k > K.xc_ahead * 8 || K.prof) return false;
+    if (!K.xc_ev[0] && (a.cuEventCreate(&K.xc_ev[0], 2 /* disable timing */) != 0 || a.cuEventCreate(&K.xc_ev[1], 2) != 0)) { K.xc_ev[0] = K.xc_ev[1] = nullptr; K.xc_ahead = 0; return false; }
+    if (!K.xca_ev && a.cuEventCreate(&K.xca_ev, 2) != 0) { K.xca_ev = nullptr; K.xc_ahead = 0; return false; }
+    return true;
 }
 #if defined(__APPLE__) && defined(FORMIC_METAL)
 // Mac, a small-memory Mac simulated (FORMIC_Q4_SIM_SSD=1, never by default): every expert loaded on demand also pays a real read
@@ -3939,6 +4061,52 @@ static bool q4_gstate_alloc(Q4Model& m, Q4State& S) {
     if (m.mtp_on) { g->me_h = (float*)pin((size_t)TG * H * 4); g->maux_h = (uint8_t*)pin((size_t)TG * (4 + g->auxrec) * 4); }
     return ok;
 }
+// The room lent by the context. The caches of the keys and values of a state are allocated for its whole context, and the
+// entries past the text read so far hold nothing: until the text gets there, they are slots of the expert pool. A write of
+// entries (a pass, a block, a fork, a parked state coming back) first takes back the slots in its way (q4_kv_need); a write
+// at an earlier position (another conversation) makes every entry after it void, and that room is lent again. One state
+// lends (the first one). Nothing changes in the results: the pool only decides what is copied over the bus. RTX 3060, context
+// of 131 072 positions: 979 slots for a long text, 2 780 for a short one. FORMIC_Q4_KV_LEND=0: off.
+static bool q4_xc_mark(Q4Model& m, int s0, int s1, uint32_t st, int live); static bool q4_xc_carve_take(Q4Model& m, Q4GState& g, bool reading = true);
+static bool q4_kv_need(Q4Model& m, Q4State& S, int upto) {
+    Q4Gpu& K = *m.qg; if (!K.xc || !S.g || K.xc_lender != S.g) return true;
+    const int front = (upto + 256 + 2047) / 2048 * 2048;                        // (256: the drafts of a pass, the MTP entries)
+    if (front <= K.lend_front && front + 4096 > K.lend_front) return true;
+    const int act = K.xc_live - K.xc_n, k = (int)(std::partition_point(K.lend_pos.begin(), K.lend_pos.end(), [&](int p) { return p >= front; }) - K.lend_pos.begin());
+    K.lend_front = front;
+    if (k == act) return true;
+    if (!q4_xc_mark(m, K.xc_n + std::min(k, act), K.xc_n + std::max(k, act), 0u, K.xc_n + k)) return false;
+    K.xc_live = K.xc_n + k; return true;
+}
+static bool q4_kv_lend(Q4Model& m, Q4State& S) {
+    Q4Gpu& K = *m.qg; GpuBackend& G = *m.gpu; Q4GState& g = *S.g; const fm_q4_config& c = m.c; const size_t sb = K.xc_sb;
+    static const bool on = q4_env_int("FORMIC_Q4_KV_LEND", 1) != 0;
+    if (!on || !K.xc || !K.f_xci || K.xc_lender || g.stream || g.max_ctx < 16384 || K.xc_cap <= K.xc_n) return true;
+    std::vector<std::pair<int, uint64_t>> v;
+    const auto add = [&](CUdeviceptr base, size_t per) {                        // per: bytes of a position; whole slots, from the end
+        const uint64_t lo = (uint64_t)base, hi = lo + (uint64_t)g.max_ctx * per;
+        for (uint64_t e = hi & ~(uint64_t)255; e >= lo + sb; ) { e = (e - sb) & ~(uint64_t)255; if (e < lo) break; v.push_back({ (int)((e - lo) / per), e }); }
+    };
+    for (size_t k = 0; k < g.kc.size(); k++) { add(g.kc[k], (size_t)c.n_kv * c.head_dim * 2); add(g.vc[k], (size_t)c.n_kv * c.head_dim * 2); add(g.ik[k], (size_t)c.idx_hd * 2); }
+    std::stable_sort(v.begin(), v.end(), [](const std::pair<int, uint64_t>& a, const std::pair<int, uint64_t>& b) { return a.first > b.first; });
+    if ((int)v.size() > K.xc_cap - K.xc_n) v.resize((size_t)(K.xc_cap - K.xc_n));
+    if (v.empty()) return true;
+    std::vector<uint64_t> ad(v.size()); K.lend_pos.resize(v.size());
+    for (size_t i = 0; i < v.size(); i++) { K.lend_pos[i] = v[i].first; ad[i] = v[i].second; }
+    if (!G.check(G.api.cuMemcpyHtoD(K.xc_addr + (CUdeviceptr)((size_t)K.xc_n * 8), ad.data(), ad.size() * 8), "expert cache tables")) { set_err(G.err); return false; }
+    K.xc_lender = &g; g.lend_k = &K; K.xc_live = K.xc_n; K.lend_front = 1 << 30;
+    return true;
+}
+static void q4_kv_unlend(Q4GState& g) {                              // the state is freed: its slots leave the pool first
+    Q4Gpu& K = *g.lend_k; const int n = K.xc_live - K.xc_n; CudaApi& a = g.G->api; g.lend_k = nullptr; K.xc_lender = nullptr; K.lend_pos.clear();
+    a.cuStreamSynchronize(FM_SCOMP(*g.G));
+    if (n > 0) {
+        std::vector<int32_t> ow((size_t)n); a.cuMemcpyDtoH(ow.data(), K.xc_owner + (CUdeviceptr)((size_t)K.xc_n * 4), (size_t)n * 4);
+        for (int32_t o : ow) if (o >= 0) a.cuMemsetD32(K.xc_cmap + (CUdeviceptr)((size_t)o * 4), 0xffffffffu, 1);
+        a.cuMemsetD32(K.xc_owner + (CUdeviceptr)((size_t)K.xc_n * 4), 0xffffffffu, (size_t)n); a.cuMemsetD32(K.xc_stamp + (CUdeviceptr)((size_t)K.xc_n * 4), 0, (size_t)n);
+    }
+    a.cuMemsetD32(K.xc_ctl + 12, (unsigned)K.xc_n, 1); K.xc_live = K.xc_n;
+}
 static bool q4_gstate_zero(Q4Model& m, Q4State& S) {                // recurrent states and histories to zero (the caches are written before they are read)
     Q4GState& g = *S.g; GpuBackend& G = *m.gpu; const fm_q4_config& c = m.c; const size_t C = 2 * (size_t)c.lin_nk * c.lin_dk + (size_t)c.lin_nv * c.lin_dv;
     bool ok = true;
@@ -4092,7 +4260,17 @@ static bool q4_moe_b(Q4Model& m, Q4GState& g, const Q4Layer& Ly, const Q4GLayer&
     GpuBackend& G = *m.gpu; Q4Gpu& K = *m.qg; const fm_q4_config& c = q4_cfg(m); const int H = c.hidden, KK = c.top_k, I = c.inter, SI = c.shared_inter, np = T * KK;
     const int nu13 = (2 * I + 31) / 32 * D.seg13, nu2 = (H + 31) / 32 * D.seg2; const CUdeviceptr P1 = D.seg13 > 1 ? g.PE1 : 0, P2 = D.seg2 > 1 ? g.PE2 : 0;
     const CUdeviceptr kinds = (D.n_fk || D.n_fv) ? D.kind : 0;
-    if (D.n_xc && !q4_xc_run(m, D, g.SEL, np)) return false;          // cached experts: in VRAM (or read from the host) before they run
+    QJ jd{ Ly.sd, g.SA, SI, g.YSD, g.PSD }; QRedH rsd; bool sd_done = false;
+    if (D.n_xc && q4_xca_on(m, T)) {
+        // cached experts, a pass of the writing: the missing ones are copied on the copy stream (behind those of this layer copied
+        // ahead of time, if any); meanwhile the card estimates the next layer's experts and computes the shared one
+        XcPH x{ g.SEL, np, D.row, c.n_exp, 0, K.xc_cmap, K.xc_owner, K.xc_stamp, K.xc_ref, K.xc_ctl, K.xc_cnt, K.xc_src, K.xc_len, K.xc_rel13, K.xc_rel2,
+                D.t13, D.t2, K.xc_arena, (q4p)K.xc_sb, K.xc_cq, 1, 0, K.xca_ctl[2], K.xc_addr };
+        if (!q4_launch(m, "q4_xcm", K.f_xcm, 1, 1, 256, &x) || !q4_xc_send(m, K.xca_ctl[2], K.xc_cq, K.xca_ev)) return false;
+        if (!q4_xc_ahead(m, g.RLG, MIXED, (int)(&Ly - m.L.data()), T) || !q4_lin(m, "lin_shared_down", &jd, 1, T, &rsd)) return false;
+        sd_done = true;
+        if (!G.check(G.api.cuStreamWaitEvent(FM_SCOMP(G), K.xca_ev, 0), "event")) { set_err(G.err); return false; }
+    } else if (D.n_xc && !q4_xc_run(m, D, g.SEL, np)) return false;   // cached experts: in VRAM (or read from the host) before they run
     // several tokens: the F1X4 / F1XV pairs grouped by expert (one decode for the tokens of an expert), the others as below
     const bool grp = K.dec_group > 0 && T >= K.dec_group && (D.n_fx || D.n_fv) && g.GRP;
     Q4MkH p1{ D.t13, g.SEL, np, KK, MIXED, H, 0, g.YE1, 2 * I, nu13, P1, D.seg13 * 2 * I, kinds, D.seg13, grp ? 1 : 0 };
@@ -4112,8 +4290,7 @@ static bool q4_moe_b(Q4Model& m, Q4GState& g, const Q4Layer& Ly, const Q4GLayer&
         const int bpj = ((2 * I + 31) / 32 + 31) / 32; MkKH k1{ D.k13, D.kind, g.SEL, np, KK, MIXED, H, 0, g.YE1, 2 * I, bpj, P1, D.seg13 * 2 * I, G.dErr };
         if (!q4_launch(m, "q4_fkm_gu", K.f_fkm, (unsigned)(np * bpj), 1, 1024, &k1)) return false;
     }
-    QJ jd{ Ly.sd, g.SA, SI, g.YSD, g.PSD }; QRedH rsd;
-    if (!q4_lin(m, "lin_shared_down", &jd, 1, T, &rsd)) return false;
+    if (!sd_done && !q4_lin(m, "lin_shared_down", &jd, 1, T, &rsd)) return false;
     EactPH ea{ p1, g.EACT, I };
     { Q4PScope ps(G, K, "q4_eact"); void* args[] = { &ea };
       if (!G.check(G.launch(K.f_eact, (unsigned)((I + 255) / 256), (unsigned)np, 1, 256, 1, 1, 0, FM_SCOMP(G), args), "q4_eact")) { set_err(G.err); return false; } G.n_launch++; }
@@ -4359,6 +4536,7 @@ static bool q4_gseg_a(Q4Model& m, Q4State& S, int sg, int T, bool spec, int nlog
 static bool q4_gpass(Q4Model& m, Q4State& S, int T, bool spec, int nlog, bool beyond, int lo, int hi, int topk = 0) {
     GpuBackend& G = *m.gpu; CudaApi& a = G.api; Q4GState& g = *S.g; const fm_q4_config& c = q4_cfg(m); const int HC = c.hc_count * c.hidden;
     Q4Inj prev;
+    struct Ahead { Q4Gpu& K; Ahead(Q4Gpu& k, int h) : K(k) { K.xca_hi = h; K.xca_for = -1; } ~Ahead() { K.xca_hi = -1; } } ahead(*m.qg, std::min(hi, c.n_layers));   // (the layers this pass goes through)
     for (int sg = lo; sg <= hi; sg++) {
         if (sg == 0 && (!G.check(a.cuMemcpyHtoDAsync(g.X, g.x_h, (size_t)T * HC * 4, FM_SCOMP(G)), "streams upload")
                         || !G.check(a.cuMemcpyHtoDAsync(g.AUX, g.aux_h, 16 + (size_t)T * g.auxrec * 4, FM_SCOMP(G)), "pass inputs upload"))) { set_err(G.err); return false; }
@@ -4410,7 +4588,7 @@ static void q4_rope_rec(const Q4Model& m, const Q4State& S, int entry, int rpos,
 static bool q4df_state_alloc(Q4Model& m, Q4State& S);
 static bool q4_gstate_ready(Q4Model& m, Q4State& S) {
     if (S.g) return q4df_state_alloc(m, S);           // the drafter's buffers, when a drafter was loaded after the state was made
-    if (!q4_gstate_alloc(m, S)) { q4_gstate_free(S); return false; }
+    if (!q4_gstate_alloc(m, S) || !q4_kv_lend(m, S)) { q4_gstate_free(S); return false; }
     return q4_gstate_zero(m, S) && q4df_state_alloc(m, S);
 }
 // mixed placement: the FV2 decode checks the end state of every stream it reads (as the fk kernel); a failure is an error
@@ -4456,6 +4634,7 @@ static bool q4_gfork(Q4Model& m, Q4State& A, Q4State& B, int n) {
     GpuBackend& G = *m.gpu; CudaApi& a = G.api; const fm_q4_config& c = q4_cfg(m);
     if (A.g->pend || (B.g && B.g->pend)) { set_err("fork: a verification pass is pending"); return false; }
     if (!B.g && !q4_gstate_alloc(m, B)) return false;
+    if (!q4_kv_need(m, B, n)) return false;
     B.g->df_stale = 1;
     Q4GState& ga = *A.g; Q4GState& gb = *B.g; const size_t KVD = (size_t)c.n_kv * c.head_dim, ihd = (size_t)c.idx_hd, ng = (size_t)n / c.idx_group + 1;
     bool ok = G.check(a.cuStreamSynchronize(FM_SCOMP(G)), "synchronize");
@@ -4492,7 +4671,7 @@ static bool q4_gpark(Q4Model& m, Q4State& S, bool save, unsigned char* buf, int 
     Q4GState& g = *S.g;
     if (g.pend) { set_err("park: a verification pass is pending"); return false; }
     if (n > g.max_ctx) { set_err("park: more entries than the state holds"); return false; }
-    if (!save) g.df_stale = 1;
+    if (!save) { g.df_stale = 1; if (!q4_kv_need(m, S, n)) return false; }
     const size_t KVD = (size_t)c.n_kv * c.head_dim, ihd = (size_t)c.idx_hd, ng = (size_t)n / c.idx_group + 1;
     const size_t bkv = (size_t)n * KVD * 2, bik = (size_t)n * ihd * 2, bkg = ng * ihd * 4;
     bool ok = G.check(a.cuStreamSynchronize(FM_SCOMP(G)), "synchronize"); unsigned char* w = buf;
@@ -4514,6 +4693,7 @@ static int q4_gchunk(Q4Model& m, Q4State& S, const int32_t* tok, int T, const fl
     for (int t = 0; t < T; t++) if (tok[t] < 0 || tok[t] >= c.vocab) { set_err("token id out of range"); return -1; }
     if (!q4_gstate_ready(m, S)) return -1;
     Q4GState& g = *S.g; double* tm = m.qg->tm; const double tp0 = now_s();
+    if (!q4_xc_carve_take(m, g, false) || !q4_kv_need(m, S, S.pos + T)) return -1;       // the slots of the pool are what they should be before the pass
     std::vector<float> E((size_t)T * H); q4_embed(m, tok, T, E.data()); q4_mm_embed(m, S, S.pos, T, E.data());
     for (int t = 0; t < T; t++) for (int s = 0; s < hc; s++) memcpy(g.x_h + ((size_t)t * hc + s) * H, E.data() + (size_t)t * H, sizeof(float) * H);
     int32_t* ph = (int32_t*)g.aux_h; ph[0] = S.pos; ph[1] = ph[2] = ph[3] = 0; float* rec = (float*)(g.aux_h + 16);
@@ -4744,7 +4924,7 @@ static bool q4_gmoe_blk(Q4Model& m, Q4State& S, int li, int B, std::vector<Q4Inj
     if (mg && !mx && !tc) { set_err("block reading: merged experts without their kernels"); return false; }
     const int s13 = mg ? 1 : D.seg13, s2 = mg ? 1 : D.seg2;
     const int nu13 = (2 * I + 31) / 32 * s13, nu2 = (H + 31) / 32 * s2; const CUdeviceptr P1 = s13 > 1 ? g.bPE1 : 0, P2 = s2 > 1 ? g.bPE2 : 0;
-    if (D.n_xc && !q4_xc_run(m, D, g.bSEL, np, K.xc_carver == &g ? K.xc_n_pf : 0)) return false;
+    if (D.n_xc && !q4_xc_run(m, D, g.bSEL, np)) return false;
     Q4GrpPH gp{ g.bSEL, kinds, D.t13, g.bGRP, np, c.n_exp, (tc || mx) ? 64 : 8, 0 };
     const CUfunction f_fw = tc ? K.f_fwc : K.f_fwg, f_fv = tc ? K.f_fvc : K.f_fvg;
     if (!q4_launch(m, "q4_grp", K.f_grp, 1, 1, 256, &gp)) return false;
@@ -4808,7 +4988,7 @@ static Q4BlkPtr q4_blk_chunk(const Q4GState& g, int c) {
 // it and the pool lost their room for good (RTX 3060: 2 033 slots -> 1 228, writing 45 -> 39 tokens/s). One state carves
 // (the first one to read by blocks); the pool keeps at least three layers of experts plus 32 slots for its readings.
 // FORMIC_Q4_XC_SHARE=0: allocated apart, as before.
-static int q4_read_layers(const Q4Model& m); static bool q4_gsuper_alloc(Q4Model& m, Q4State& S, size_t rows);
+static int q4_read_layers(const Q4Model& m); static int q4_read_layers_of(const Q4Model& m, const Q4State& S); static bool q4_gsuper_alloc(Q4Model& m, Q4State& S, size_t rows);
 static void q4_xc_carve_init(Q4Model& m, Q4GState& g) {
     Q4Gpu& K = *m.qg;
     if (g.carve_cap || !K.xc || K.xc_carver || g.stream || !K.f_xci || q4_env_int("FORMIC_Q4_XC_SHARE", 1) == 0) return;
@@ -4833,26 +5013,37 @@ static bool q4_balloc(Q4Model& m, Q4GState& g, CUdeviceptr& p, size_t bytes) {
     }
     // beside the pool: only if 0.6 GB stay free (cuBLAS and the graphs allocate at their first use); else no buffer, and the
     // state reads pass by pass (slower) instead of failing at a graph launch
+    if (g.fit_strict) { set_err("no room for the reading buffers in the expert pool"); return false; }
     if (g.carve_cap) { size_t fr = 0, tot = 0; m.gpu->api.cuMemGetInfo(&fr, &tot); if ((double)fr < (double)bytes + 0.6e9) { set_err("no room for the reading buffers"); return false; } }
     return q4_galloc(*m.gpu, g.allocs, p, bytes, &g.dev_bytes);
 }
-// before a reading of the carving state: the slots of its region hold none of the experts the cache knows
-static bool q4_xc_carve_take(Q4Model& m, Q4GState& g) {
+// before a reading of the carving state: the slots of its region hold none of the experts the cache knows and are not taken
+// (marked); before a pass of the writing, or the reading of another state: they are slots again (nothing kept in the region)
+static bool q4_xc_mark(Q4Model& m, int s0, int s1, uint32_t st, int live) {
+    Q4Gpu& K = *m.qg; if (s0 >= s1 && live == 0) return true;
+    XciPH p{ K.xc_cmap, K.xc_owner, K.xc_stamp, K.xc_ref, s0, s1, st, live, K.xc_ctl };
+    return q4_launch(m, "q4_xci", K.f_xci, (unsigned)std::max(1, std::min(64, (s1 - s0 + 255) / 256)), 1, 256, &p);
+}
+static bool q4_xc_carve_take(Q4Model& m, Q4GState& g, bool reading) {
     Q4Gpu& K = *m.qg;
-    if (!g.carve_cap || K.xc_carver != &g || K.xc_n_pf >= K.xc_n) return true;
-    XciPH p{ K.xc_cmap, K.xc_owner, K.xc_stamp, K.xc_ref, K.xc_n_pf, K.xc_n };
-    return q4_launch(m, "q4_xci", K.f_xci, (unsigned)std::min(64, (K.xc_n - K.xc_n_pf + 255) / 256), 1, 256, &p);
+    if (!K.xc || !K.f_xci) return true;
+    const bool want = reading && g.carve_cap && K.xc_carver == &g && K.xc_n_pf < K.xc_n;
+    if (want == K.xc_held) return true;
+    if (!q4_xc_mark(m, K.xc_n_pf, K.xc_n, want ? 0xffffffffu : 0u, 0)) return false;
+    K.xc_held = want; return true;
 }
 // the block buffers were made for other reading settings (merged experts on / off, e.g. FORMIC_Q4_READ_TC changed live by
 // the tuning): made again (the old ones stay with the state), the graphs and the cuBLAS handle with them
-static void q4_gblk_recheck(Q4Model& m, Q4State& S) {
-    if (!S.g || !S.g->blk_cap || S.g->pe_small == q4_mseg_all(m)) return;
-    Q4GState& g = *S.g; GpuBackend& G = *m.gpu;
-    for (auto& kv : g.graphs) if (kv.second.ex) G.api.cuGraphExecDestroy(kv.second.ex);
+static void q4_gblk_drop(Q4GState& g) {
+    for (auto& kv : g.graphs) if (kv.second.ex) g.G->api.cuGraphExecDestroy(kv.second.ex);
     g.graphs.clear();
     if (g.blas && g_q4blas.ok) { g_q4blas.destroy(g.blas); g.blas = nullptr; }
     g.blk_cap = 0; g.wide_ok = false; g.w_rows = 0; g.s_rows = 0; g.s_fail = false; g.mtp_blk_ok = false; g.wdec_cap = g.xb_cap = 0; g.wdec_used = 0; g.wdec_map.clear();
     if (g.carve_cap) g.carve_used = 0;
+}
+static void q4_gblk_recheck(Q4Model& m, Q4State& S) {
+    if (!S.g || !S.g->blk_cap || S.g->pe_small == q4_mseg_all(m)) return;
+    q4_gblk_drop(*S.g);
 }
 static bool q4_gblk_alloc(Q4Model& m, Q4State& S, int chunks) {
     Q4GState& g = *S.g; if (g.blk_cap >= chunks) return true;     // a larger block than before: new buffers (the old ones are freed with the state)
@@ -4931,7 +5122,7 @@ static bool q4_gblk_alloc(Q4Model& m, Q4State& S, int chunks) {
         || !q4_balloc(m, g, g.bEACT, npb * I * 4) || !q4_balloc(m, g, g.bGRP, (16 + npb * 10) * 4)) return false;
     // the group buffers of the reading layer by layer with them (carved once: a later carve would move the slot limit under
     // graphs already captured); a carve that moved the limit drops the graphs of this state
-    if (g.carve_cap && q4_read_layers(m) > 0) q4_gsuper_alloc(m, S, (size_t)q4_read_layers(m));
+    if (g.carve_cap && q4_read_layers(m) > 0) q4_gsuper_alloc(m, S, (size_t)q4_read_layers_of(m, S));
     if (g.carve_cap && npf0 != 0 && npf0 != K.xc_n_pf) { for (auto& kv : g.graphs) if (kv.second.ex) G.api.cuGraphExecDestroy(kv.second.ex); g.graphs.clear(); }
     void* p0 = nullptr; void* p1 = nullptr;
     if (!G.check(G.api.cuMemAllocHost(&p0, g.bs[0] * chunks), "pinned host buffer") || !G.check(G.api.cuMemAllocHost(&p1, g.bs[1] * chunks), "pinned host buffer")) { set_err(G.err); return false; }
@@ -5199,7 +5390,7 @@ static int q4_gblock(Q4Model& m, Q4State& S, const int32_t* tok, int N, const in
     if (g.blk_fail) return 1;
     q4_gblk_recheck(m, S);
     if (!q4_gblk_alloc(m, S, std::max(B, q4_read_block_of(m, S) / TG))) { g.blk_fail = true; return 1; }      // no room for the block buffers: this state reads pass by pass
-    if (!q4_xc_carve_take(m, g)) return -1;
+    if (!q4_xc_carve_take(m, g) || !q4_kv_need(m, S, S.pos + N)) return -1;
     double* tm = m.qg->tm; const double tp0 = now_s();
     // inputs of every chunk, as q4_gchunk stages them for a pass
     std::vector<float> E((size_t)N * H); q4_embed(m, tok, N, E.data()); q4_mm_embed(m, S, S.pos, N, E.data());
@@ -5417,7 +5608,7 @@ static bool q4_gsuper_alloc(Q4Model& m, Q4State& S, size_t rows) {
     Q4GState& g = *S.g; if (g.s_rows >= rows) return true;
     if (g.s_fail) return false;
     GpuBackend& G = *m.gpu; const size_t HC = (size_t)m.c.hc_count * m.c.hidden;
-    const size_t want = std::max(rows, (size_t)std::max(0, q4_read_layers(m)));
+    const size_t want = std::max(rows, (size_t)std::max(0, q4_read_layers_of(m, S)));
     if (g.s_rows) { set_err("layer-by-layer reading: a larger group than the first"); return false; }
     if (!q4_balloc(m, g, g.sX, want * HC * 4) || !q4_balloc(m, g, g.sAUX, (want / Q4_TG) * g.bs[1])) { g.s_fail = true; set_err(""); return false; }
     g.s_rows = want; return true;
@@ -5433,6 +5624,31 @@ static int q4_read_layers(const Q4Model& m) {
     const Q4Gpu& K = *m.qg; if (K.read_layers >= 0) return K.read_layers;
     for (uint8_t t : K.tier) if (t == 2 || t == 5) return 8192;
     return 0;
+}
+// the same for a state: smaller groups when its reading buffers had to (q4_read_fit)
+static int q4_read_layers_of(const Q4Model& m, const Q4State& S) { const int n = q4_read_layers(m); return S.g && S.g->s_want > 0 ? std::min(n, S.g->s_want) : n; }
+// The first reading of the state that takes its buffers out of the expert pool (q4_xc_carve): the largest blocks and groups whose
+// buffers all fit there. With a large context the pool is small (RTX 3060: 1 095 slots at 131 072 positions, 818 at 163 840, 540
+// at 196 608); before, what did not fit was given up buffer by buffer -- the cuBLAS products first, then the reading by blocks:
+// 880 tokens/s at 131 072 positions, 445 at 163 840, 78 at 180 224 (2026-12-24). The rows read are the same whatever the sizes.
+static void q4_read_fit(Q4Model& m, Q4State& S) {
+    Q4Gpu& K = *m.qg; if (!K.xc || K.xc_carver || !K.f_xci || q4_env_int("FORMIC_Q4_XC_SHARE", 1) == 0) return;
+    if (!q4_gstate_ready(m, S)) return;
+    Q4GState& g = *S.g; if (g.fit_done || g.blk_cap || g.blk_fail || g.stream) return;
+    g.fit_done = true; const int rb0 = q4_read_block_of(m, S), gl0 = q4_read_layers(m), cap0 = S.read_cap;
+    if (rb0 < 256 || gl0 < 1024) return;
+    static const int cand[][2] = { { 4096, 8192 }, { 2048, 8192 }, { 1024, 8192 }, { 1024, 4096 }, { 512, 4096 }, { 512, 2048 }, { 256, 2048 }, { 256, 1024 } };
+    for (const auto& cd : cand) {
+        if (cd[0] > rb0 || cd[1] > gl0) continue;
+        const size_t np0 = g.pinned.size(); g.fit_strict = true; g.s_want = cd[1]; S.read_cap = cd[0] < rb0 ? cd[0] : cap0;
+        const bool ok = q4_gblk_alloc(m, S, cd[0] / Q4_TG) && g.carve_cap && g.wide_ok && (!K.read_blas || !g_q4blas.ok || g.blas) && (!m.mtp_on || !g.blas || g.mtp_blk_ok) && (int)g.s_rows >= cd[1];
+        g.fit_strict = false; if (ok) return;
+        q4_gblk_drop(g); K.xc_n_pf = K.xc_n; set_err("");
+        for (size_t i = np0; i < g.pinned.size(); i++) g.G->api.cuMemFreeHost(g.pinned[i]);      // (nothing was launched with them)
+        g.pinned.resize(np0);
+        if (!g.carve_cap) break;                                   // (the pool cannot give anything)
+    }
+    g.bx_h = nullptr; g.baux_h = nullptr; g.s_want = 0; S.read_cap = cap0;                               // nothing fits whole: buffer by buffer, as before
 }
 // blocks Ns (each one fits, q4_gblock_fits) of the tokens tok, from S.pos; the state does not move (the caller advances it
 // chunk by chunk with the MTP entries). Returns 0, 1 when the group cannot be read this way (the caller reads block by block)
@@ -5450,7 +5666,7 @@ static int q4_gsuper(Q4Model& m, Q4State& S, const int32_t* tok, const std::vect
     const bool grouped = K.read_group && c.n_exp <= 1024 && g.bs[2] == (size_t)TG * H * 4 && g.bs[3] == (size_t)TG * c.top_k * 4 && g.bs[6] == (size_t)TG * c.shared_inter * 4;
     if (!grouped || !g.wide_ok || K.read_wide <= 8) return 1;
     if (!q4_gsuper_alloc(m, S, (size_t)rows)) return 1;
-    if (!q4_xc_carve_take(m, g)) return -1;
+    if (!q4_xc_carve_take(m, g) || !q4_kv_need(m, S, S.pos + rows)) return -1;
     double* tm = K.tm; const double tp0 = now_s();
     // inputs of every row of the group
     std::vector<float> E((size_t)rows * H); q4_embed(m, tok, rows, E.data()); q4_mm_embed(m, S, S.pos, rows, E.data());
@@ -5493,7 +5709,7 @@ static int q4_gsuper(Q4Model& m, Q4State& S, const int32_t* tok, const std::vect
     const bool pf_ok = !g.stream && !K.prof;              // (a state on its own stream: other states share the copy stream)
     for (int li = 0; li < L; li++) {
         if (!q4_blas_layer_prep(m, g, li)) return -1;
-        if (!q4_xc_wait(m)) return -1;
+        if (!q4_xc_wait(m, true)) return -1;
         bool pf_done = false;
         for (const Blk& b : bl) {
             const size_t xo = (size_t)b.r0 * HC * 4, ao = (size_t)(b.r0 / TG) * g.bs[1];
@@ -5513,10 +5729,10 @@ static int q4_gsuper(Q4Model& m, Q4State& S, const int32_t* tok, const std::vect
             if (!ok) return -1;
             if (!G.check(a.cuMemcpyDtoDAsync(g.sX + (CUdeviceptr)xo, g.bX, (size_t)b.N * HC * 4, FM_SCOMP(G)), "streams copy")) { set_err(G.err); return -1; }
             // after the first block of this layer (its own assignments done): the next layer's experts start over the bus
-            if (!pf_done && pf_ok && li + 1 < L) { pf_done = true; if (q4_xc_prefetch(m, K.L[li + 1], K.xc_carver == &g ? K.xc_n_pf : 0) < 0) return -1; }
+            if (!pf_done && pf_ok && li + 1 < L) { pf_done = true; if (q4_xc_prefetch(m, K.L[li + 1]) < 0) return -1; }
         }
     }
-    if (!q4_xc_wait(m)) return -1;
+    if (!q4_xc_wait(m, true)) return -1;
     // the MTP entries of the group, block by block (the MTP weights written once)
     const bool mtpb = nxt && q4_gmtp_ready(m, g) && S.mtp_n == S.pos && S.mtp_n + rows <= S.max_ctx;
     if (mtpb) {
@@ -5920,17 +6136,18 @@ FM_API int fm_q4_gpu_info(void* p, double* out, int n) {
     return 17;
 }
 // tier 5 (experts cached in VRAM): out = slots, bytes per slot, tier-5 experts, host bytes of their copies, selections found
-// resident, blobs copied, experts read from host memory (pool full), bytes copied; reset = 1 zeroes the four counters
+// resident, blobs copied, experts read from host memory (pool full), bytes copied, blobs copied ahead of time (q4_xc_ahead),
+// their bytes; reset = 1 zeroes the counters
 FM_API int fm_q4_xc_stats(void* p, double* out, int n, int reset) {
     Q4Model& m = Q4(p); if (!m.qg || !m.gpu) return 0;
-    Q4Gpu& K = *m.qg; GpuBackend& G = *m.gpu; unsigned long long c4[4] = { 0, 0, 0, 0 };
+    Q4Gpu& K = *m.qg; GpuBackend& G = *m.gpu; unsigned long long c4[8] = { 0 };
     if (K.xc) {
-        if (!G.check(G.api.cuStreamSynchronize(FM_SCOMP(G)), "synchronize") || !G.check(G.api.cuMemcpyDtoH(c4, K.xc_cnt, 32), "cache counters")) { set_err(G.err); return -1; }
-        if (reset && !G.check(G.api.cuMemsetD32(K.xc_cnt, 0, 8), "zero")) { set_err(G.err); return -1; }
+        if (!G.check(G.api.cuStreamSynchronize(FM_SCOMP(G)), "synchronize") || !G.check(G.api.cuMemcpyDtoH(c4, K.xc_cnt, 64), "cache counters")) { set_err(G.err); return -1; }
+        if (reset && !G.check(G.api.cuMemsetD32(K.xc_cnt, 0, 16), "zero")) { set_err(G.err); return -1; }
     }
-    const double v[8] = { (double)K.xc_n, (double)K.xc_sb, (double)K.n_t5, K.xc_host_bytes, (double)c4[0], (double)c4[1], (double)c4[2], (double)c4[3] };
-    for (int i = 0; i < n && i < 8; i++) out[i] = v[i];
-    return 8;
+    const double v[10] = { (double)K.xc_live, (double)K.xc_sb, (double)K.n_t5, K.xc_host_bytes, (double)c4[0], (double)c4[1], (double)c4[2], (double)c4[3], (double)c4[5], (double)c4[7] };
+    for (int i = 0; i < n && i < 10; i++) out[i] = v[i];
+    return 10;
 }
 FM_API double fm_q4_gstate_bytes(void* s) { Q4State& S = *(Q4State*)s; return S.g ? (double)S.g->dev_bytes : 0.0; }
 // per-kernel profile: on = 1 times every launch (synchronised, CUDA graphs bypassed), 0 stops; the text lists "label ms count"
@@ -6009,13 +6226,24 @@ FM_API int fm_q4_gpu_id(void* p, double* out) {
 // experts on demand are what turns the blocks off
 // how a state reads its prompts: out[0] 1 when its stage buffers are there (else chunk by chunk), out[1] 1 with its cuBLAS
 // buffers, out[2] rows of its block buffers, out[3] its device bytes (MB), out[4] rows of its layer-by-layer group buffers,
-// out[5] 1 when its block buffers could not be made, out[6] 1 when its group buffers could not be made
+// out[5] 1 when its block buffers could not be made, out[6] 1 when its group buffers could not be made, out[7] slots the expert
+// pool keeps while it reads (0: its buffers are not in the pool)
 FM_API int fm_q4_state_read_info(void* s, int* out) {
     Q4State& S = *(Q4State*)s; for (int i = 0; i < 8; i++) out[i] = 0;
     if (!S.g) return 0;
     const Q4GState& g = *S.g;
     out[0] = g.wide_ok ? 1 : 0; out[1] = g.blas ? 1 : 0; out[2] = g.blk_cap * Q4_TG; out[3] = (int)(g.dev_bytes >> 20); out[4] = (int)g.s_rows; out[5] = g.blk_fail ? 1 : 0; out[6] = g.s_fail ? 1 : 0;
+    out[7] = g.carve_k && g.carve_k->xc_carver == &g ? g.carve_k->xc_n_pf : 0;
     return 0;
+}
+// host memory the driver accepts to page-lock now, up to `want` bytes: taken by chunks as the experts are (q4_gpu_place), then
+// given back at once (about 2 s for 16 GB). Windows caps it near half of the machine's memory, what the other programs have the
+// driver share included: 16.24 GB of 34.3 on a PC with nothing open, never the same (2026-12-24).
+FM_API double fm_q4_host_lockable(void* p, double want) {
+    Q4Model& m = Q4(p); if (!m.gpu) return 0; CudaApi& a = m.gpu->api; std::vector<void*> v; double got = 0;
+    for (const size_t n : { (size_t)1 << 30, (size_t)128 << 20 }) while (got < want) { void* h = nullptr; if (a.cuMemAllocHost(&h, n) != 0 || !h) break; v.push_back(h); got += (double)n; }
+    for (void* h : v) a.cuMemFreeHost(h);
+    return got;
 }
 FM_API int fm_q4_read_mode(void* p, int* out) {
     Q4Model& m = Q4(p); if (!m.qg) return -1;

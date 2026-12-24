@@ -48,6 +48,38 @@ struct Q4PleTable {
     MappedFile f; const int8_t* codes = nullptr; uint64_t rows = 0; int dim = 0, heads = 0, ngram = 0; float half_step = 0.f; int32_t eos = 0;
     std::vector<int64_t> sizes, offs; std::vector<uint64_t> mult;
 };
+// Pages of mapped files asked from the disk ahead of their use, all at once: a page fault reads one page and waits for it, so the
+// 16 rows of a token cost 16 disk latencies one after the other (measured 2026-12-24, RTX 3060 PC with 32 GB and a SATA SSD:
+// 0.5 ms per fault, 5 to 30 ms per writing pass out of 45 to 75). One thread of its own, started at the first request.
+struct Q4PageIO {
+    struct Range { void* a; size_t n; };                       // WIN32_MEMORY_RANGE_ENTRY
+    std::thread th; std::mutex mu; std::condition_variable cv; std::vector<Range> q; bool stop = false, started = false;
+    static void fetch(const Range* r, size_t n) {
+        if (!n) return;
+#ifdef _WIN32
+        typedef BOOL (WINAPI *PrefetchFn)(HANDLE, ULONG_PTR, void*, ULONG);
+        static const PrefetchFn f = (PrefetchFn)(void*)GetProcAddress(GetModuleHandleA("kernel32.dll"), "PrefetchVirtualMemory");      // Windows 8 and later
+        if (f) f(GetCurrentProcess(), n, (void*)r, 0);
+#else
+        const uintptr_t pg = (uintptr_t)sysconf(_SC_PAGESIZE) - 1;
+        for (size_t i = 0; i < n; i++) { const uintptr_t a = (uintptr_t)r[i].a & ~pg; madvise((void*)a, ((uintptr_t)r[i].a + r[i].n - a + pg) & ~pg, MADV_WILLNEED); }
+#endif
+    }
+    void post(const std::vector<Range>& r) {
+        if (r.empty()) return;
+        { std::lock_guard<std::mutex> l(mu); if (stop) return; q.insert(q.end(), r.begin(), r.end());
+          if (!started) { started = true; th = std::thread([this] { run(); }); } }
+        cv.notify_one();
+    }
+    void run() {
+        std::vector<Range> w;
+        for (;;) {
+            { std::unique_lock<std::mutex> l(mu); cv.wait(l, [this] { return stop || !q.empty(); }); if (stop) return; w.swap(q); }
+            fetch(w.data(), w.size()); w.clear();
+        }
+    }
+    void end() { { std::lock_guard<std::mutex> l(mu); stop = true; } cv.notify_one(); if (th.joinable()) th.join(); }
+};
 struct Q4Gpu; struct Q4GState;
 struct Q4Model : Model {
     fm_q4_config c{};
@@ -58,10 +90,12 @@ struct Q4Model : Model {
     Q4Layer mtpL; Q4HC mtp_mixer; FE8 *mtp_fce = nullptr, *mtp_fch = nullptr; std::vector<float> mtp_ne, mtp_nh;
     Q4PleTable ple;
     MappedFile emb; const uint16_t* emb_rows = nullptr;                        // dense embedding rows (bf16 bits), optional cache
+    std::vector<float> ahead_ab, ahead_c;                                      // fitted correction of the estimate of the next layer's experts (fm_q4_set_ahead)
     double xc_bytes = 0;                                                       // VRAM of the cache of the tier-5 experts (0: what is free at setup minus the reserve)
     double od_bytes = 0, od_reserve = 0.35e9;                                  // VRAM of the on-demand expert cache (0: what is free at setup minus the reserve of a state)
     float spec_min_prob = 0.f;                                                 // drafts are chained while the product of their probabilities stays above
     int ple_par = -1; double ple_ema = 0; uint64_t ple_calls = 0;                                      // PLE rows read in parallel (-1: decided from the measured read time)
+    Q4PageIO pio; int ple_ahead = -1;                                          // rows asked from the disk ahead (-1: FORMIC_Q4_PLE_AHEAD, else on Windows only)
     std::atomic<bool> ple_stop{ false }; std::thread ple_warm;                 // background warm-up of the table in the page cache
     Q4Gpu* qg = nullptr; bool use_gpu = false;                                 // GPU graph (q4_gpu.inc)
     int chunk = 64;                                                            // tokens per pass of a prefill (CPU graph)
@@ -302,6 +336,21 @@ static void q4_ple_indices(const Q4PleTable& t, int32_t tok, const int32_t* ctx,
         for (int h = (ng - 2) * hp; h < (ng - 1) * hp; h++) { int64_t r = (int64_t)mixed % t.sizes[h]; if (r < 0) r += t.sizes[h]; out[h] = r + t.offs[h]; }
     }
 }
+static bool q4_ple_ahead(Q4Model& m) {
+    if (m.ple_ahead < 0) {
+        const char* e = getenv("FORMIC_Q4_PLE_AHEAD");
+#ifdef _WIN32
+        m.ple_ahead = e && *e ? (atoi(e) != 0) : 1;
+#else
+        m.ple_ahead = e && *e ? (atoi(e) != 0) : 0;            // Linux and macOS: the parallel read below, as measured there
+#endif
+    }
+    return m.ple_ahead != 0;
+}
+static void q4_row_ranges(const Q4PleTable& t, const int64_t* idx, size_t n, std::vector<Q4PageIO::Range>& out) {
+    out.reserve(out.size() + n);
+    for (size_t k = 0; k < n; k++) out.push_back({ (void*)(t.codes + (size_t)idx[k] * t.dim), (size_t)t.dim });
+}
 // the concatenated n-gram rows of T tokens [T x ple_embed] (bf16 values); ctx = previous tokens before tok[0]. The table
 // (20 GB) is read through the page cache: a row that is not in memory costs a disk read. When the reads are slow (measured),
 // the heads x T pages are first touched in parallel by the pool, so the reads overlap instead of following one another.
@@ -309,11 +358,12 @@ static void q4_ple_rows(Q4Model& m, const int32_t* tok, int T, const int32_t* ct
     const Q4PleTable& t = m.ple; int32_t ctx[4] = { ctx0[0], ctx0[1], ctx0[2], ctx0[3] }; const int nh = t.heads;
     std::vector<int64_t> idx((size_t)T * nh);
     for (int i = 0; i < T; i++) { q4_ple_indices(t, tok[i], ctx, idx.data() + (size_t)i * nh); for (int k = 3; k > 0; k--) ctx[k] = ctx[k - 1]; ctx[0] = tok[i]; }
-    const double t0 = now_s();
+    const double t0 = now_s(); const bool ahead = q4_ple_ahead(m);
+    if (ahead) { std::vector<Q4PageIO::Range> r; q4_row_ranges(t, idx.data(), idx.size(), r); Q4PageIO::fetch(r.data(), r.size()); }   // what was not asked ahead: all at once
     // more than 25 us per row: page faults, read in parallel. A parallel read hides the latency of the rows, so one call in 32
     // reads them one after the other again and its time replaces the estimate (a table that is now in memory goes back to the
     // serial read: waking the pool costs more than 16 rows that are there).
-    const bool slow = m.ple_par < 0 && m.ple_ema > 25e-6, probe = slow && (++m.ple_calls % 32 == 0);
+    const bool slow = !ahead && m.ple_par < 0 && m.ple_ema > 25e-6, probe = slow && (++m.ple_calls % 32 == 0);
     const bool par = m.ple_par > 0 || (slow && !probe);
     if (par) m.pool->run(T * nh, [&](int k, int) { const int8_t* c = t.codes + (size_t)idx[k] * t.dim; volatile int8_t sink = c[0]; sink = c[t.dim - 1]; (void)sink; });
     for (int i = 0; i < T; i++)
@@ -325,6 +375,9 @@ static void q4_ple_rows(Q4Model& m, const int32_t* tok, int T, const int32_t* ct
     if (probe) m.ple_ema = per_row;
     else if (!par) m.ple_ema = m.ple_ema == 0 ? per_row : 0.9 * m.ple_ema + 0.1 * per_row;
 }
+// The tokens tok[0 .. T) will follow the tokens fed to the state so far: the pages of the PLE rows (and of the embedding) of
+// tok[from .. T) are asked from the disk now, in the background, while the GPU works on something else. Changes no result.
+FM_API void fm_q4_ple_prefetch(void* p, void* s, const int32_t* tok, int T, int from);
 // warm the page cache with the table in the background (machines with enough memory): on = 0 stops it
 FM_API int fm_q4_ple_warm(void* p, int on) {
     Q4Model& m = Q4(p);
@@ -336,6 +389,11 @@ FM_API int fm_q4_ple_warm(void* p, int on) {
 }
 FM_API void fm_q4_set_ondemand(void* p, double bytes, double reserve) { Q4(p).od_bytes = bytes; if (reserve > 0) Q4(p).od_reserve = reserve; }
 FM_API void fm_q4_set_xcache(void* p, double bytes) { Q4(p).xc_bytes = bytes; }
+// the correction of the estimate of the next layer's experts (q4_xca_weights): AB [layers - 1][n_exp][2 n_exp], c [layers - 1][n_exp]; before the placement
+FM_API int fm_q4_set_ahead(void* p, const float* AB, const float* c, int layers, int n_exp) {
+    Q4Model& m = Q4(p); if (layers != m.c.n_layers || n_exp != m.c.n_exp) { set_err("expert estimates of another model"); return -1; }
+    m.ahead_ab.assign(AB, AB + (size_t)(layers - 1) * n_exp * 2 * n_exp); m.ahead_c.assign(c, c + (size_t)(layers - 1) * n_exp); return 0;
+}
 FM_API void fm_q4_set_spec(void* p, float min_prob, int ple_par) { Q4Model& m = Q4(p); m.spec_min_prob = min_prob; m.ple_par = ple_par; }
 FM_API int fm_q4_ple_indices(void* p, const int32_t* tok, int T, const int32_t* ctx, int64_t* out) {      // tests: [T x heads]
     Q4Model& m = Q4(p); if (!m.ple.codes) { set_err("no PLE table"); return -1; }
@@ -412,12 +470,29 @@ FM_API int fm_q4_set_segments(void* p) {
 }
 FM_API int fm_q4_seg_cols(void* p, int i) { Q4Model& m = Q4(p); if (i < 0 || i >= (int)m.mats.size()) return -1; return (int)q4_seg_cols(*m.mats[i]); }
 
+FM_API void fm_q4_ple_prefetch(void* p, void* s, const int32_t* tok, int T, int from) {
+    Q4Model& m = Q4(p); const Q4PleTable& t = m.ple; if (!t.codes || T <= 0 || !q4_ple_ahead(m)) return;
+    const Q4State& S = *(const Q4State*)s; int32_t ctx[4] = { S.ctx[0], S.ctx[1], S.ctx[2], S.ctx[3] };
+    std::vector<int64_t> idx; std::vector<Q4PageIO::Range> r;
+    for (int i = 0; i < T; i++) {
+        if (tok[i] < 0 || tok[i] >= m.c.vocab) return;
+        if (i >= from) {
+            const size_t k = idx.size(); idx.resize(k + t.heads); q4_ple_indices(t, tok[i], ctx, idx.data() + k);
+            if (m.emb_rows) r.push_back({ (void*)(m.emb_rows + (size_t)tok[i] * m.embed->n), (size_t)m.embed->n * 2 });
+        }
+        for (int k = 3; k > 0; k--) ctx[k] = ctx[k - 1];
+        ctx[0] = tok[i];
+    }
+    q4_row_ranges(t, idx.data(), idx.size(), r); m.pio.post(r);
+}
+
 struct Q4Gpu;
 static void q4_gpu_free(Q4Model& m);
 FM_API void fm_q4_free(void* p) {
     if (!p) return;
     Q4Model* m = &Q4(p);
     m->ple_stop = true; if (m->ple_warm.joinable()) m->ple_warm.join();
+    m->pio.end();
     q4_gpu_free(*m);
     if (m->gpu) { fm_gpu_setup(p, 0, 0, 0, 0); delete m->gpu; m->gpu = nullptr; }
     delete m;
@@ -810,6 +885,7 @@ struct Q4TopkScope {
     ~Q4TopkScope() { q4_tl_model = nullptr; }
 };
 static int q4_read_topk(const Q4Model& m);
+static void q4_read_fit(Q4Model& m, Q4State& S); static int q4_read_layers_of(const Q4Model& m, const Q4State& S);
 static int q4_read_block(const Q4Model& m); static int q4_read_block_of(const Q4Model& m, const Q4State& S); static int q4_gblock(Q4Model& m, Q4State& S, const int32_t* tok, int N, const int32_t* nxt); static void q4_gblock_rows(Q4State& S, int ch, bool on);
 static bool q4_gblk_mtp_take(Q4State& S);
 static bool q4_gblock_fits(const Q4Model& m, const Q4State& S, int pos, int N); static int q4_read_layers(const Q4Model& m);
@@ -1276,6 +1352,7 @@ FM_API int fm_q4_feed(void* p, void* s, const int32_t* tokens, int n, int next_t
     if (S.spec_n || (S.g && q4_gstate_pending(S))) { set_err("a verification pass is pending"); return -1; }
     if (m.mtp_on && (S.mtp_n != S.pos || next_tok < 0 || next_tok >= c.vocab)) { set_err("feed: the MTP cache must follow the state and the next token must be given"); return -1; }
     const int chunk = gpu ? Q4_TG : std::min(m.chunk, Q4_TMAX); std::vector<int32_t> nx(chunk); std::vector<float> mixed;
+    if (gpu && n >= 2 * Q4_TG) q4_read_fit(m, S);
     const int rb = gpu ? q4_read_block_of(m, S) : 0;
     for (int t0 = 0; t0 < n; t0 += chunk) {
         // by blocks while a whole block is left, then by the largest power of 2 from 64 rows that is left, then one block of the
@@ -1308,7 +1385,7 @@ FM_API int fm_q4_feed(void* p, void* s, const int32_t* tokens, int n, int next_t
         // q4_read_layers rows; the state advances chunk by chunk afterwards, with the MTP entries, as below
         // (from two blocks of any size: a prompt of 2 047 rows with blocks of 1 024 is 1 024 + 512 + 256 + ..., read block by
         // block it brought every expert of host memory over the bus for each of them -- 264 instead of 479 tokens/s, RTX 3060)
-        const int glim = (gpu && N) ? q4_read_layers(m) : 0;
+        const int glim = (gpu && N) ? q4_read_layers_of(m, S) : 0;
         if (glim >= N && n - t0 > N) {
             std::vector<int> Ns; int rows = 0;
             for (int u = t0; u < n;) {

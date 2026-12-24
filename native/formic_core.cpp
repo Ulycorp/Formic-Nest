@@ -31,6 +31,17 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+// The environment as the process has it now. The C library of this DLL (msvcrt, MinGW builds) keeps its own copy, made when it
+// was loaded: what Python sets afterwards (os.environ: the path of cuBLAS, --exact-read, the settings of a profile) never got
+// here, and on Windows every prompt was read without cuBLAS (found on an RTX 3060, 2026-12-24).
+static const char* fm_getenv(const char* name) {
+    static std::mutex mu; static std::map<std::string, std::deque<std::string>> seen;      // (the strings given out stay valid)
+    SetLastError(0); const DWORD n = GetEnvironmentVariableA(name, nullptr, 0); if (!n) return nullptr;
+    std::string v((size_t)n, '\0'); const DWORD k = GetEnvironmentVariableA(name, &v[0], n); if (k >= n) return nullptr; v.resize(k);
+    std::lock_guard<std::mutex> lk(mu); auto& q = seen[name]; if (q.empty() || q.back() != v) q.push_back(v);
+    return q.back().c_str();
+}
+#define getenv fm_getenv
 #define FM_API extern "C" __declspec(dllexport)
 #else
 #include <sys/mman.h>

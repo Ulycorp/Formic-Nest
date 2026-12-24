@@ -152,15 +152,16 @@ def _generation_topk(m, S, new_in, max_new, temperature, top_p, top_k, min_p, rn
             return drafter.drafts(S, toks[-1], lambda sc, ids, i: draw_p(sc, ids, base + i), n=depth, min_prob=draft_min_prob)
         if not m.mtp_on: return []
         if lk is not None: lk.extend(toks)
+        S.ple_prefetch([toks[-1]])                       # the rows of the next pass come from the disk while the drafts are computed
         if depth <= 0: S.spec_feed(row0, toks, 0); return []
-        t, joint = draw_p(*S.topk_feed(row0, toks, top_k), base); d = [t]
+        t, joint = draw_p(*S.topk_feed(row0, toks, top_k), base); d = [t]; S.ple_prefetch([toks[-1], t], 1)
         if lk is not None:
             # the context continues the same way as the MTP block's first draft: its next tokens are taken as the drafts (up to 7,
             # what a pass holds), instead of chaining the block on itself
             c = lk.propose(7)
             if len(c) > 1 and c[0] == t: lstat[0] += 1; return c
         while len(d) < depth and S.mtp_n + 1 <= S.max_ctx and d[-1] not in stop and joint >= draft_min_prob:
-            t, p = draw_p(*S.topk_feed(-1, [d[-1]], top_k), base + len(d)); joint *= p; d.append(t)
+            t, p = draw_p(*S.topk_feed(-1, [d[-1]], top_k), base + len(d)); joint *= p; d.append(t); S.ple_prefetch([toks[-1]] + d, len(d))
         if len(d) > 1: S.topk_unchain(len(d) - 1)
         return d
     out = []; fed = []; passes = drafted = accepted = 0
@@ -270,6 +271,8 @@ def feed_prompt(m, S, toks, next_tok, cancel=None, chunk=256, on_progress=None):
     done = 0
     while done < len(toks) and not (cancel and cancel()):
         sl = toks[done:done + chunk]; nxt = toks[done + len(sl)] if done + len(sl) < len(toks) else next_tok
+        ah = toks[done + len(sl):done + len(sl) + chunk]
+        if ah: S.ple_prefetch(list(sl) + list(ah), len(sl))     # the rows of the next slice come from the disk while this one is read
         S.feed(sl, nxt if m.mtp_on else -1); done += len(sl)
         if on_progress: on_progress(done, len(toks))
     return done
@@ -278,7 +281,7 @@ def feed_prompt(m, S, toks, next_tok, cancel=None, chunk=256, on_progress=None):
 class Q4Engine:
     def __init__(self, pkg, cache, gpu=False, plan="auto", threads=0, ctx=4096, mtp=True, layers=None, counts=None, vram_gb=0.0, od_gb=0.0,
                  fixed_share=0.0, costs=None, device=0, ple_warm=None, log=None, vision=True, image_max_pixels=None, profile="auto", side_ctx=0, min_ctx=0,
-                 drafter=None, side_n=1, experts=None):
+                 drafter=None, side_n=1, experts=None, side_keep=False):
         """pkg: the package directory (coeur/, table_ple_4bits/, annexes/); cache: the directory written by
         `python -m formic.q4.cli prepare`. plan: placement of the experts on the GPU -- auto (from the free VRAM and RAM), fx,
         fv2, host, demand, auto-demand (formic.q4.placement). profile: "auto" applies the machine profile written by
@@ -286,7 +289,8 @@ class Q4Engine:
         "off" ignores it, or the path of a profile file. costs: None = the profile's, else the defaults. side_ctx: positions
         of a second, smaller decoding state the server keeps for a second conversation (formic.api.backend_q4): its VRAM is
         set aside when the experts are placed; "auto" = a quarter of the context, at most 32 768 (none under 16 384). side_n:
-        how many such side states the server may keep (--slots N: N - 1), each of side_ctx positions, all set aside.
+        how many such side states the server may keep (--slots N: N - 1), each of side_ctx positions, all set aside. side_keep:
+        they were asked for (--slots N): 'auto' keeps them even when the context sends experts to host memory.
         min_ctx: with ctx "fit", the context is never smaller than this (a card too small for every expert gets a usable
         context anyway: a few more experts go to host memory). drafter: directory of a DFlash2 drafter (formic.q4.dflash; GPU
         only; or $FORMIC_Q4_DRAFTER): it proposes up to 7 drafts per pass instead of the MTP block.
@@ -326,7 +330,7 @@ class Q4Engine:
         try: tc = json.load(open(cfg, encoding="utf-8")); self.max_positions = int((tc.get("text_config") or tc).get("max_position_embeddings", 1 << 20))
         except Exception: self.max_positions = 1 << 20
         if self.side_auto and not (auto_ctx or fit_ctx): self.side_ctx = min(32768, self.ctx // 4) if self.ctx >= 16384 else 0
-        self.placement = None; self.gpu = bool(gpu); self.profile = None; self.depth_default = 1; self.min_prob_default = 0.0; self.fingerprint = None; self.fit_all = True
+        self.placement = None; self.note = None; self.host_limit = None; self.gpu = bool(gpu); self.profile = None; self.depth_default = 1; self.min_prob_default = 0.0; self.fingerprint = None; self.fit_all = True
         self.drafter = None; self._df_path = None; self._df_bytes = 0.0
         if gpu:
             from . import dflash
@@ -361,7 +365,7 @@ class Q4Engine:
                 self.min_prob_default = float(self.profile.get("min_prob", 0.0))
                 if costs is None and self.profile.get("costs"): costs = tuple(self.profile["costs"])
                 log(f"machine profile {self.profile.get('id')} ({self.profile.get('date')}): {len(done)} settings, MTP depth {tn.depth_label(self.depth_default, self.min_prob_default)}"
-                    + (f", costs {list(costs)}" if self.profile.get("costs") else ""))
+                    + (f", costs {list(costs)}" if self.profile.get("costs") else "") + (f" -- {tn.profile_note(self.profile)}" if tn.profile_note(self.profile) else ""))
             # Mac, --vram-gb: a smaller Mac simulated -- the budgets of the reading (copies, blocks, context) are taken from that memory,
             # not from the free memory of this one (unified memory: what the engine takes, the system does not have)
             self._vram_sim = vram_gb * 1e9 if (vram_gb and vram_gb > 0 and sys.platform == "darwin") else 0.0
@@ -396,17 +400,31 @@ class Q4Engine:
             except Exception as ex:
                 if fit_ctx: raise
                 self.ctx_fit = None
-            try:
-                plan_arr, summary = pl.make_plan(self.m, plan, counts=counts, vram_bytes=(vram_gb * 1e9 - self.state_bytes() if vram_gb > 0 else None), fixed_share=fixed_share,
-                                                 costs=costs, reserve_bytes=self.state_bytes())
+            # a context asked for that sends experts to host memory: no second slot unless one is asked for, as for 'fit' above (its
+            # 0.9 GB hold 540 experts: RTX 3060, 131 072 positions, 2026-12-24: writing 33 -> 38.5 tokens/s, reading 300 -> 589 without it)
+            if self.side_auto and self.side_ctx and not side_keep and not fit_ctx and self.ctx_fit is not None and self.ctx_fit < self.ctx: self.side_ctx = 0
+            pl.release_file_pages()                            # Windows: the files just read and checked do not count as memory in use
+            self.host_limit = self._host_limit(plan, vram_gb)
+            if self.host_limit: log(f"host memory: the driver page-locks up to {self.host_limit / 1e9:.1f} GB on this machine")
+            place = lambda: pl.make_plan(self.m, plan, counts=counts, vram_bytes=(vram_gb * 1e9 - self.state_bytes() if vram_gb > 0 else None), fixed_share=fixed_share,
+                                         costs=costs, reserve_bytes=self.state_bytes(), host_limit=self.host_limit)
+            try: plan_arr, summary = place()
             except ValueError as ex:
                 # a very small Mac (8 GB): the buffers of the block reading (~2.4 GB) are what does not fit -- the prompts are then read
                 # pass by pass (slower) rather than the model not loading at all
-                if not (sys.platform == "darwin" and "does not fit" in str(ex) and self.block_bytes() > 0.5e9): raise
+                if not (sys.platform == "darwin" and "does not fit" in str(ex) and self.block_bytes() > 0.5e9):
+                    best = 0 if (auto_ctx or fit_ctx) else self._largest_ctx(place)
+                    if not best: raise
+                    raise RuntimeError(f"a context of {self.ctx:,} tokens does not fit on this machine; the largest one is about {best:,}: use --ctx {best}") from None
                 self._no_blocks = True; self.m.gpu_option("FORMIC_Q4_READ_BLOCK", 0)
                 log("this Mac's GPU share cannot also hold the buffers of the block reading: prompts are read pass by pass (slower)")
-                plan_arr, summary = pl.make_plan(self.m, plan, counts=counts, vram_bytes=(vram_gb * 1e9 - self.state_bytes() if vram_gb > 0 else None), fixed_share=fixed_share,
-                                                 costs=costs, reserve_bytes=self.state_bytes())
+                plan_arr, summary = place()
+            # a context asked for that leaves the experts too little room: said at once, with the largest one that keeps the fast reading
+            self.note = None
+            if not auto_ctx and not fit_ctx and sys.platform != "darwin" and plan == "auto" and not self._reads_fast(summary):
+                best = self._largest_ctx(place)
+                if best and best < self.ctx: self.note = f"prompts are read more slowly with a context of {self.ctx:,} tokens on this machine; up to {best:,} they are read at full speed (--ctx {best})"
+                if self.note: log(self.note)
             # what the caches of experts leave free once the rest is placed: the decoding states, and with experts kept in host
             # memory (tier 5) also the buffers of the block reading and a margin for what grows with the reading (measured on an
             # RTX 3060: 0.88 GB of state with its block buffers for 16 384 positions, +0.09 GB over a prompt of 4 096 tokens; with
@@ -425,7 +443,7 @@ class Q4Engine:
             # (the buffers of the prompt reading are carved out of the expert pool while a prompt is read, q4_xc_carve, unless
             # FORMIC_Q4_XC_SHARE=0: then they are set aside here, for good)
             share = os.environ.get("FORMIC_Q4_XC_SHARE", "1") != "0"
-            if float(summary.get("xc_bytes", 0.0)) > 0: reserve = float(os.environ.get("FORMIC_Q4_XC_MARGIN_GB", "1.0" if blk1024 else "0.8")) * 1e9 + 1.08 * self.kv_bytes() + self.side_bytes() + (0.3e9 if share else self.block_bytes()) + self._df_bytes
+            if float(summary.get("xc_bytes", 0.0)) > 0: reserve = float(os.environ.get("FORMIC_Q4_XC_MARGIN_GB", "0.8")) * 1e9 + 1.08 * self.kv_bytes() + self.side_bytes() + (0.3e9 if share else self.block_bytes()) + self._df_bytes
             self.m.set_ondemand(od_gb * 1e9 if od_gb > 0 else float(summary.get("od_bytes", 0.0)), reserve)
             # prompts read by blocks of 1 024 rows instead of 256 on cards of 10 GB and more (measured on an RTX 5090, 2026-12-15: +13 to
             # +16 % of reading with every expert on the card, x1.8 to x2 with a 12 GB card simulated: each expert of host memory is
@@ -435,7 +453,13 @@ class Q4Engine:
             xcb = float(os.environ.get("FORMIC_Q4_XC_GB", 0)) * 1e9 or float(summary.get("xc_bytes", 0.0))
             extra = 0.0                                        # (the reserve above holds the buffers of the blocks of 1 024)
             self.m.set_xcache(xcb)
-            self.device = self.m.gpu_graph(device=device, plan=plan_arr); self.placement = dict(summary, rapport=self.m.placement)
+            if xcb > 0: self.m.set_ahead(os.path.join(os.path.dirname(os.path.abspath(__file__)), "expert_ahead_F14.npz"))
+            try: self.device = self.m.gpu_graph(device=device, plan=plan_arr)
+            except Exception as ex:
+                if self.note is None or "memory" not in str(ex): raise
+                raise RuntimeError(f"a context of {self.ctx:,} tokens does not fit on this machine ({ex}): use --ctx {best}") from None
+            self.placement = dict(summary, rapport=self.m.placement)
+            pl.release_file_pages()                            # (the weights are on the card or page-locked now: the room goes to the PLE table)
             log(f"GPU: {self.device} | placement: {json.dumps(self.placement, default=float)}")
             if sys.platform == "darwin":                       # the Mac as the Metal backend sees it, and the self-tests of its matrix units
                 try:
@@ -644,6 +668,45 @@ class Q4Engine:
         if pos < 8192: return 4096, (0 if self.side_auto else self.side_ctx)
         side = (min(32768, pos // (4 + self.side_n)) if pos >= 24576 else 0) if self.side_auto else self.side_ctx
         return max(4096, min(self.max_positions, ((pos - side * self.side_n) // 1024) * 1024)), side
+
+    def _host_limit(self, plan, vram_gb=0.0):
+        """Bytes of host memory the driver can page-lock, measured on Windows when experts will be kept there (about 2 s); None
+        elsewhere, and when every expert fits on the card. FORMIC_Q4_HOST_LIMIT_GB gives it (0: not measured)."""
+        env = os.environ.get("FORMIC_Q4_HOST_LIMIT_GB", "").strip()
+        if env: return float(env) * 1e9 or None
+        if sys.platform != "win32" or plan not in ("auto", "cached"): return None
+        try:
+            sizes, other = self.m.expert_bytes()
+            if sizes.shape[2] < 3: return None
+            left = (vram_gb * 1e9 if vram_gb > 0 else self.m.gpu_info()["free"]) - self.state_bytes() - other
+            if left >= float(sizes[:, :, 0].sum()) + pl.FX_MARGIN: return None
+            want = min(float(sizes[:, :, 2].sum()) + pl.HOST_LOCK_KEEP, pl.free_ram() - 4e9)
+            return self.m.host_lockable(want) if want > 1e9 else None
+        except Exception: return None
+
+    @staticmethod
+    def _reads_fast(summary):
+        """the plan keeps the fast reading of the prompts: no expert loaded on demand, few read over the bus at each use, and an
+        expert cache that holds the buffers of the reading"""
+        ex = summary.get("experts") or {}
+        if ex.get(pl.TIERS[3]) or float(summary.get("od_bytes", 0.0)) > 0: return False
+        if (summary.get("share_of_uses") or {}).get(pl.TIERS[2], 0.0) > 0.01: return False
+        return not ex.get(pl.TIERS[5]) or int(summary.get("xc_slots", 0)) >= pl.XC_READ_MIN
+
+    def _largest_ctx(self, place):
+        """The largest context (a multiple of 4 096, below self.ctx) whose plan keeps the fast reading; 0 when none does."""
+        asked = self.ctx; lo, hi = 0, (asked - 1) // 4096
+        def ok(k):
+            self.ctx = 4096 * k
+            try: return self._reads_fast(place()[1])
+            except ValueError: return False
+        try:
+            while lo < hi:
+                k = (lo + hi + 1) // 2
+                if ok(k): lo = k
+                else: hi = k - 1
+            return 4096 * lo
+        finally: self.ctx = asked
 
     def side_bytes(self):
         """VRAM set aside for the side states (their context, their recurrent states and pass buffers)."""

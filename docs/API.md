@@ -64,8 +64,10 @@ read again) and `formic_stats` (reading and writing times, tokens per second, ho
 
 The server keeps the state of the conversation it is serving. A request whose messages extend the previous ones only reads
 the new tokens; a history edited in the middle restarts from the nearest checkpoint before the change (one every 2 048
-tokens). A different, shorter conversation arriving in between (a title, a sub-agent) is served in a second, smaller slot
-(`--side-ctx`), so the main one is not thrown away.
+tokens; every 4 096 far from the end of a long prompt when experts are kept in system memory). A different, shorter
+conversation arriving in between (a title, a sub-agent) is served in a second, smaller slot (`--side-ctx`), so the main one
+is not thrown away. When the context asked for sends experts to system memory, that slot is not set aside (its room holds
+experts instead) unless `--side-ctx` or `--slots` asks for it: the other conversation waits in system memory.
 
 Several agents on one server (Formic V2 Flash). The GPU holds a few conversations at once: the main one and `--slots N` - 1
 smaller ones (`--slot-ctx` tokens each; default `--slots 2`). When more conversations take turns, the one that has waited the
@@ -98,5 +100,5 @@ Clients that send an `X-Session-Id` header are pinned by it; otherwise by the fi
 | `FORMIC_REPO_<MODEL>` | Download a catalog model from another Hugging Face repository, e.g. `FORMIC_REPO_FORMIC_V1_5=org/name`. |
 | `FORMIC_API_KEY` | API key of `formic serve`. |
 | `HF_TOKEN` | Hugging Face token, for a repository that needs one. |
-| `FORMIC_FX_CACHE=0` | Do not keep the fixed-width views on disk: up to 16 GB less cache, a longer load at each start. |
+| `FORMIC_FX_CACHE=0` | Do not keep the fixed-width views on disk: up to 16 GB less cache, a longer load at each start. Already the default on Windows, where reading these 21,000 small files back was slower than making them again (RTX 3060: 284 s against 67); `1` turns them on. |
 | `CUDA_VISIBLE_DEVICES` | Standard NVIDIA selection of the visible GPUs (`--gpu N` sets it). |

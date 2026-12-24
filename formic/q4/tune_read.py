@@ -23,27 +23,14 @@ CANDIDATES = [({}, "default (matrix units as the self-tests found them)"),
               ({"FORMIC_Q4_READ_BLOCK_MAC": "2048"}, "blocks of 2048 rows")]
 
 
-def _text_ids(tok, n):
-    """n tokens of real text: the Python sources and documents of this package, in a fixed order"""
-    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__))); ids = []
-    for dp, dn, fn in sorted(os.walk(root)):
-        dn.sort()
-        for f in sorted(fn):
-            if not f.endswith((".py", ".md", ".txt")): continue
-            try: ids += list(tok.encode(open(os.path.join(dp, f), encoding="utf-8").read()))
-            except (OSError, UnicodeDecodeError): continue
-            if len(ids) >= n: return ids[:n]
-    return (ids * (n // max(1, len(ids)) + 1))[:n]
-
-
 def worker(pkg, cache, out, env, ids_from=None):
     os.environ.update(env); os.environ.setdefault("FORMIC_FX_CACHE", "1")
     from .engine import Q4Engine
-    from .tune import long_tokens, measure_prefill
+    from .tune import long_tokens, measure_prefill, real_tokens
     e = Q4Engine(pkg, cache, gpu=True, ctx=READ_TOKENS + 4096, profile=os.environ.get("FORMIC_Q4_PROFILE") or "auto", log=lambda s: None)
     try:
         S = e.S; res = {}
-        ids = [int(x) for x in np.load(ids_from)["ids"]] if ids_from else _text_ids(e.tok, PROMPT + POSITIONS)
+        ids = [int(x) for x in np.load(ids_from)["ids"]] if ids_from else real_tokens(e.tok, PROMPT + POSITIONS)
         e.reset(); S.feed(ids[:PROMPT - 1], ids[PROMPT - 1] if e.m.mtp_on else -1)
         lg = np.empty((POSITIONS, e.m.vocab), np.float32)
         for i in range(POSITIONS): lg[i] = S.forward([ids[PROMPT - 1 + i]])

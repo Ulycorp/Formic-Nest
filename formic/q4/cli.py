@@ -54,7 +54,7 @@ def _gen(p):
 
 def _engine(a, log=None):
     from .engine import Q4Engine
-    if not a.no_fx_cache: os.environ.setdefault("FORMIC_FX_CACHE", "1")
+    if not a.no_fx_cache: os.environ.setdefault("FORMIC_FX_CACHE", "0" if sys.platform == "win32" else "1")
     if getattr(a, "read_block", None) is not None: os.environ["FORMIC_Q4_READ_BLOCK"] = str(int(a.read_block))
     if getattr(a, "read_exact", False): os.environ["FORMIC_Q4_READ_TC"] = "0"
     e = Q4Engine(a.pkg, a.cache, gpu=a.gpu, plan=a.plan, threads=a.threads, ctx=a.ctx, mtp=not a.no_mtp, layers=a.test_layers, vram_gb=a.vram_gb, od_gb=a.od_gb,
@@ -202,7 +202,7 @@ def cmd_serve(a):
     from ..api.engine import Engine
     from ..api.backend_q4 import Q4Backend
     from ..server import serve
-    if not a.no_fx_cache: os.environ.setdefault("FORMIC_FX_CACHE", "1")
+    if not a.no_fx_cache: os.environ.setdefault("FORMIC_FX_CACHE", "0" if sys.platform == "win32" else "1")
     if getattr(a, "read_block", None) is not None: os.environ["FORMIC_Q4_READ_BLOCK"] = str(int(a.read_block))
     if getattr(a, "read_exact", False): os.environ["FORMIC_Q4_READ_TC"] = "0"
     log = lambda s: print(s, file=sys.stderr, flush=True)
