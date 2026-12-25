@@ -79,7 +79,7 @@ compiler):
 ```powershell
 py -m venv formic
 formic\Scripts\activate
-pip install https://github.com/Ulycorp/Formic-Nest/releases/download/v0.5.7/formic_nest-0.5.7-py3-none-win_amd64.whl
+pip install https://github.com/Ulycorp/Formic-Nest/releases/download/v0.5.8/formic_nest-0.5.8-py3-none-win_amd64.whl
 
 formic doctor             # checks your card, driver, memory and disk
 ```
