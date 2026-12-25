@@ -153,3 +153,30 @@ def test_tune_explores_the_writing_on_varied_texts():
     try: r = tune.tune_switches(e, texts=[[1], [2], [3]], long_ids=[0], rounds=3, log=lambda s: None, space=[("FORMIC_Q4_FW_MULT", (1, 2, 4, 8), "decode")])
     finally: tune.measure_decode = old
     assert r["switches"]["FORMIC_Q4_FW_MULT"] == 4 and [x["value"] for x in r["rejected"]] == [8] and set(seen) == {(1,), (2,), (3,)}
+
+
+def test_host_memory_second_try(monkeypatch):
+    """Windows, little memory free at the load: the experts keep the fast reading when it can be had (a program that closes, or less
+    memory left free), and the least slow plan is used when it cannot."""
+    from formic.q4 import engine as en, placement as pl
+    G = 1e9
+    assert pl.host_allowance(20.45 * G, limit=16.24 * G) == pytest.approx(12.45 * G)
+    assert pl.host_allowance(20.45 * G, limit=16.24 * G, keep=pl.HOST_KEEP_MIN) == pytest.approx(14.95 * G)
+    assert pl.host_allowance(40 * G, limit=16.24 * G, keep=pl.HOST_KEEP_MIN) == pytest.approx(15.99 * G)      # never past what the driver locks
+
+    def run(free, need, fv2_from):
+        e = en.Q4Engine.__new__(en.Q4Engine); e.host_limit = 16.24 * G; e._host_keep = None; now = [0]; logs = []
+        e._host_limit = lambda plan, vram_gb=0.0: 16.24 * G
+        monkeypatch.setattr(pl, "free_ram", lambda: free(now[0]) * G); monkeypatch.setattr(pl, "release_file_pages", lambda: 0)
+
+        def place():
+            allow = pl.host_allowance(pl.free_ram(), limit=e.host_limit, keep=e._host_keep) / G
+            kind = pl.TIERS[5] if allow >= need else pl.TIERS[2] if allow >= fv2_from else pl.TIERS[3]
+            return kind, dict(experts={kind: 9}, share_of_uses={kind: 0.05}, xc_slots=1000)
+        arr, s = place(); assert not e._reads_fast(s)
+        arr, s = e._more_host(place, "auto", 0.0, arr, s, logs.append, sleep=lambda x: now.__setitem__(0, now[0] + x))
+        return arr, e._host_keep, now[0], logs[-1]
+    arr, keep, t, log = run(lambda t: min(18 + 2 * t, 27), 15, 14); assert arr == pl.TIERS[5] and keep is None and t < 12 and "every expert" in log
+    arr, keep, t, log = run(lambda t: 20.6, 15, 14); assert arr == pl.TIERS[5] and keep == pl.HOST_KEEP_MIN and t <= 6
+    arr, keep, t, log = run(lambda t: 20.0, 15, 14); assert arr == pl.TIERS[2] and keep == pl.HOST_KEEP_MIN and "slowly" in log
+    arr, keep, t, log = run(lambda t: 15.0, 15, 14); assert arr == pl.TIERS[3] and keep is None

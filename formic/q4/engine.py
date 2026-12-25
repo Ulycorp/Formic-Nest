@@ -406,9 +406,12 @@ class Q4Engine:
             pl.release_file_pages()                            # Windows: the files just read and checked do not count as memory in use
             self.host_limit = self._host_limit(plan, vram_gb)
             if self.host_limit: log(f"host memory: the driver page-locks up to {self.host_limit / 1e9:.1f} GB on this machine")
+            self._host_keep = None
             place = lambda: pl.make_plan(self.m, plan, counts=counts, vram_bytes=(vram_gb * 1e9 - self.state_bytes() if vram_gb > 0 else None), fixed_share=fixed_share,
-                                         costs=costs, reserve_bytes=self.state_bytes(), host_limit=self.host_limit)
-            try: plan_arr, summary = place()
+                                         costs=costs, reserve_bytes=self.state_bytes(), host_limit=self.host_limit, host_keep=self._host_keep)
+            try:
+                plan_arr, summary = place()
+                if self.host_limit and not self._reads_fast(summary): plan_arr, summary = self._more_host(place, plan, vram_gb, plan_arr, summary, log)
             except ValueError as ex:
                 # a very small Mac (8 GB): the buffers of the block reading (~2.4 GB) are what does not fit -- the prompts are then read
                 # pass by pass (slower) rather than the model not loading at all
@@ -683,6 +686,29 @@ class Q4Engine:
             want = min(float(sizes[:, :, 2].sum()) + pl.HOST_LOCK_KEEP, pl.free_ram() - 4e9)
             return self.m.host_lockable(want) if want > 1e9 else None
         except Exception: return None
+
+    def _more_host(self, place, plan, vram_gb, arr, summary, log, wait=20.0, sleep=time.sleep):
+        """Windows: the experts do not all fit in the host memory free at this instant, and the fast reading is lost for the whole life
+        of the server. What is free is looked at again while it grows (a program that closes, a server that stops: up to `wait`
+        seconds), then the engine leaves less of it free (placement.HOST_KEEP_MIN). Returns the plan to use."""
+        free = pl.free_ram(); log(f"host memory: {free / 1e9:.1f} GB free, too little for every expert: looking again"); t = still = 0.0
+        while t < wait and still < 5.0:
+            sleep(1.0); t += 1.0; pl.release_file_pages(); now = pl.free_ram()
+            if now > free + 0.2e9: free = now; still = 0.0
+            else: still += 1.0
+        self.host_limit = self._host_limit(plan, vram_gb) or self.host_limit
+        rank = lambda s: 2 if self._reads_fast(s) else 0 if (s.get("experts") or {}).get(pl.TIERS[3]) else 1      # an expert on demand: the slowest reading
+        best = -1
+        for keep in (None, pl.HOST_KEEP_MIN):
+            self._host_keep = keep
+            try: a, s = place()
+            except ValueError: continue
+            if rank(s) > best: best, arr, summary, kept = rank(s), a, s, keep
+            if best == 2: break
+        self._host_keep = kept if best >= 0 else None
+        log(f"host memory: {free / 1e9:.1f} GB free, up to {self.host_limit / 1e9:.1f} GB page-locked: " + ("every expert has its copy" if self._reads_fast(summary) else
+            "still too little for every expert, prompts will be read slowly; close other programs and start again, or use a smaller --ctx"))
+        return arr, summary
 
     @staticmethod
     def _reads_fast(summary):
