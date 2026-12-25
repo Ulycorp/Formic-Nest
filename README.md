@@ -58,11 +58,11 @@ and the tokenizer files. Plan for the full 24.6 GB, plus the cache built on your
 |---|---|---|
 | Graphics card | NVIDIA, 12 GB | **NVIDIA, 24 GB or more** (RTX 3090 / 4090 / 5090, A5000...) |
 | Driver | a recent NVIDIA driver (tested: 576, 580 and 595) | |
-| System | Linux x86-64 (glibc 2.28 or later), or Windows through WSL 2 | |
+| System | Linux x86-64 (glibc 2.28 or later), or 64-bit Windows (directly, or through WSL 2) | |
 | Processor | x86-64 with AVX2 and FMA | |
 | System memory | 16 GB | 32 GB or more |
 | Free disk | 25 GB (V1, V1.5), 80 GB (V2 Flash) | 100 GB (V2 Flash) |
-| Software | Python 3.11 or later, `g++` 9 or later (to build the engine core) | |
+| Software | Python 3.11 or later, `g++` 9 or later (to build the engine core; not needed with the Windows package) | |
 
 No CUDA toolkit is needed: the GPU kernels are compiled for your card when a model loads, with the NVRTC library that
 `pip` installs. Without an NVIDIA card the engine can run on the processor, which works but is very slow.
@@ -72,6 +72,19 @@ You need an Apple Silicon Mac (M1 or later), macOS, Python 3.11 or later and the
 engine core). Intel Macs are not supported.
 
 ## Installation
+
+On Windows, in PowerShell, with [Python](https://www.python.org/downloads/) 3.11 or later and the NVIDIA driver (no WSL, no
+compiler):
+
+```powershell
+py -m venv formic
+formic\Scripts\activate
+pip install https://github.com/Ulycorp/Formic-Nest/releases/download/v0.5.7/formic_nest-0.5.7-py3-none-win_amd64.whl
+
+formic doctor             # checks your card, driver, memory and disk
+```
+
+If PowerShell refuses to run `activate`, call the command by its path instead: `formic\Scripts\formic.exe doctor`.
 
 On Linux, or inside WSL 2 on Windows:
 
@@ -282,7 +295,7 @@ Problems and their fixes: [`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md).
 - Formic V1 and V1.5 are not published yet (see [Models](#models)).
 - Formic V2 Flash does not yet serve `logprobs`, repetition / presence / frequency penalties, `logit_bias`, JSON-constrained
   output, video or audio. Such a request is refused with a clear message.
-- Windows is supported through WSL 2. On macOS, Apple Silicon only.
+- On Windows, the engine runs directly or through WSL 2 (tested directly on one PC, an RTX 3060). On macOS, Apple Silicon only.
 
 ## Licence
 
