@@ -13,7 +13,7 @@ from .. import native as qn
 from .pkg import Q4Package, text_config
 from .ref import Q4Ref, F32
 
-i32 = ctypes.c_int32; f32 = ctypes.c_float
+i32 = ctypes.c_int32; f32 = ctypes.c_float; SWEEP_CB = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_int)
 
 
 class FmQ4Config(ctypes.Structure):
@@ -64,6 +64,13 @@ def lib():
             "fm_q4_topk_prefill": ([vp, vp, vp, i32, i32, vp, vp], i32), "fm_q4_topk_verify": ([vp, vp, vp, i32, i32, vp, vp], i32),
             "fm_q4_topk_feed": ([vp, vp, i32, vp, i32, i32, vp, vp], i32), "fm_q4_topk_unchain": ([vp, vp, i32], i32), "fm_q4_spec_feed": ([vp, vp, i32, vp, i32, i32, vp], i32),
             "fm_q4_times": ([vp, ctypes.POINTER(ctypes.c_double), i32], i32),
+            "fm_q4_group_sweep": ([vp, vp, i32, vp, vp, vp, vp, vp, SWEEP_CB, vp], i32),
+            "fm_q4_vm_open": ([vp, ctypes.c_double, ctypes.c_double], i32), "fm_q4_vm_info": ([vp, i32, ctypes.POINTER(ctypes.c_double)], i32), "fm_q4_state_trim": ([vp, vp, i32], i32), "fm_q4_state_blocks": ([vp], i32),
+            "fm_q4_xh_stats": ([vp, ctypes.POINTER(ctypes.c_double), i32], i32),
+            # several conversations in one pass (native/q4_multi.inc)
+            "fm_q4_group_new": ([vp, i32], vp), "fm_q4_group_free": ([vp], None), "fm_q4_group_bytes": ([vp], ctypes.c_double), "fm_q4_group_rows": ([vp], i32), "fm_q4_state_new_light": ([vp, i32], vp),
+            "fm_q4_group_read": ([vp, vp, vp, vp, i32, i32], i32), "fm_q4_group_verify": ([vp, vp, i32, vp, vp, vp, i32, vp, vp], i32),
+            "fm_q4_group_commit": ([vp, vp, i32, vp, vp], i32), "fm_q4_group_feed": ([vp, vp, i32, vp, vp, vp, vp, vp, i32, vp, vp], i32),
             "fm_q4_set_segments": ([vp], i32), "fm_q4_seg_cols": ([vp, i32], i32),
             # GPU graph (native/q4_gpu.inc)
             "fm_q4_gpu_setup": ([vp, ctypes.c_char_p, i32, ctypes.c_double], i32), "fm_q4_gpu_enable": ([vp, i32], None),
@@ -237,6 +244,25 @@ class Q4Model(qn.Model):
         if lib().fm_q4_xc_stats(self.h, a, 10, 1 if reset else 0) < 0: raise RuntimeError(qn._err())
         return dict(zip(["slots", "slot_bytes", "experts", "host_bytes", "resident", "copied", "from_host", "bytes_copied", "ahead", "bytes_ahead"], list(a)))
 
+    def vm_open(self, keep, most=0.0):
+        """The reserve of video memory shared by the conversations of a group and the experts (native/q4_vm.inc): the free memory but
+        `keep` bytes, at most `most` bytes. Returns its blocks (0: not on this machine, each conversation has its own memory)."""
+        n = lib().fm_q4_vm_open(self.h, float(keep), float(most))
+        if n < 0: raise RuntimeError(qn._err())
+        return n
+
+    def vm_info(self, positions=0):
+        """blocks, free (still used by the experts), block_bytes, slots, slots_min, need (blocks of the caches of `positions` positions)."""
+        a = (ctypes.c_double * 6)(); lib().fm_q4_vm_info(self.h, int(positions), a)
+        return dict(zip(["blocks", "free", "block_bytes", "slots", "slots_min", "need"], [int(x) for x in a]))
+
+    def xh_stats(self, reset=False):
+        """Experts missing from the card computed by the processor (native/q4_xh.inc) since the last reset: experts, layers it
+        worked for, threads (0: off), seconds from the call of the card to the answer."""
+        f = getattr(lib(), "fm_q4_xh_stats", None); a = (ctypes.c_double * 4)()
+        if f is not None: f(self.h, a, 1 if reset else 0)
+        return dict(experts=int(a[0]), layers=int(a[1]), threads=int(a[2]), seconds=float(a[3]))
+
     def gpu_graph(self, device=0, budget_bytes=0, plan=None):
         """Place the model in VRAM and switch the forward to the GPU graph (bit-identical to the CPU graph). plan: tier of each
         expert [layers (+ MTP), n_exp] (formic.q4.placement: 0 F1X4, 1 FV2 in VRAM, 2 FV2 on the host, 3 on demand, 4 F1XV, 5 F1XV cached in VRAM;
@@ -403,8 +429,10 @@ def _host_buffer(n):
 class Q4State:
     """Decoding state of the native graph (per-layer recurrent states, KV caches, PLE context); CPU or device copy."""
 
-    def __init__(self, model, max_ctx):
-        self.m = model; self.max_ctx = int(max_ctx); self.h = lib().fm_q4_state_new(model.h, int(max_ctx))
+    def __init__(self, model, max_ctx, light=False):
+        """light: a conversation decoded by a Q4Group (its state only, no buffers of its own to run a pass)."""
+        self.m = model; self.max_ctx = int(max_ctx); self.light = bool(light)
+        self.h = (lib().fm_q4_state_new_light if light else lib().fm_q4_state_new)(model.h, int(max_ctx))
         if not self.h: raise RuntimeError(qn._err())
 
     def close(self):
@@ -413,6 +441,12 @@ class Q4State:
             if self in self.m._states: self.m._states.remove(self)
 
     def reset(self): lib().fm_q4_state_reset(self.m.h, self.h)
+
+    def trim(self, upto):
+        """The entries from position upto on are void: their blocks go back to the reserve (Q4Model.vm_open). Returns their number."""
+        return lib().fm_q4_state_trim(self.m.h, self.h, int(upto))
+
+    def blocks(self): return lib().fm_q4_state_blocks(self.h)
 
     def device_bytes(self): return float(lib().fm_q4_gstate_bytes(self.h))
 
@@ -626,6 +660,78 @@ class Q4State:
         lg = np.empty(self.m.vocab, F32) if logits else None; mx = np.empty(self.m.hidden, F32) if mixed else None
         if lib().fm_q4_mtp(self.m.h, self.h, _p(t), n, _p(s), _p(lg), _p(mx)) != n: raise RuntimeError(qn._err())
         return (lg, mx) if mixed else lg
+
+
+class Q4Stopped(RuntimeError): pass
+
+
+class Q4Group:
+    """Several conversations decoded in one pass (native/q4_multi.inc): at most 16 conversations and 16 rows per pass, 8 rows per
+    conversation. Each of them gets the bits it would get alone. One thread at a time calls a group."""
+    ROWS = 16; ROWS_EACH = 8
+
+    @staticmethod
+    def available(): return getattr(lib(), "fm_q4_group_new", None) is not None
+
+    def __init__(self, model, max_ctx):
+        self.m = model; self.max_ctx = int(max_ctx); self.h = lib().fm_q4_group_new(model.h, int(max_ctx))
+        if not self.h: raise RuntimeError(qn._err())
+
+    def close(self):
+        if getattr(self, "h", None): lib().fm_q4_group_free(self.h); self.h = None
+
+    def device_bytes(self): return float(lib().fm_q4_group_bytes(self.h))
+
+    def rows(self):
+        """the tokens one reading (sweep) can take, once its buffers are made (0 before)"""
+        return int(lib().fm_q4_group_rows(self.h))
+
+    def new_state(self, max_ctx=None):
+        st = Q4State(self.m, int(max_ctx or self.max_ctx), light=True); self.m._states.append(st); return st
+
+    def read(self, st, toks, next_tok=-1):
+        """Q4State.feed for a conversation of the group."""
+        t = np.ascontiguousarray(toks, np.int32)
+        if len(t) and lib().fm_q4_group_read(self.m.h, self.h, st.h, _p(t), len(t), int(next_tok)) != len(t): raise RuntimeError(qn._err())
+
+    def sweep(self, states, toks, next_tok, between=None):
+        """One reading of several conversations, layer by layer: toks[i] (a multiple of 16 tokens) for states[i], next_tok[i] the token
+        after them. between(layer) is called after each layer: it may run passes of the group for other conversations; a true value
+        stops the reading (the conversations read are then void: raises Q4Stopped). Returns the tokens read of each conversation (a
+        block does not cross some positions: what is left goes in the next call, or by a pass when nothing was read), or None when
+        this reader cannot do it (use read())."""
+        c = np.array([len(t) for t in toks], np.int32); t = np.concatenate([np.asarray(x, np.int32) for x in toks]); nx = np.asarray(next_tok, np.int32); got = np.zeros(len(states), np.int32); err = []
+        def f(_, li):
+            try: return 1 if between(li) else 0
+            except BaseException as e: err.append(e); return 1
+        cb = SWEEP_CB(f) if between is not None else SWEEP_CB()
+        r = lib().fm_q4_group_sweep(self.m.h, self.h, len(states), self._hs(states), _p(t), _p(c), _p(nx), _p(got), cb, None)
+        if err: raise err[0]
+        if r == -2: raise Q4Stopped("reading stopped")
+        if r < 0: raise RuntimeError(qn._err())
+        return [int(x) for x in got] if r or not got.any() and int(c.sum()) <= self.m.read_mode()['layers'] else None
+
+    @staticmethod
+    def _hs(states): return (ctypes.c_void_p * len(states))(*[s.h for s in states])
+
+    def verify(self, states, toks, K):
+        """One verification pass: toks[i] = the tokens of states[i]. [(values [Ti, K], ids [Ti, K])]; then commit()."""
+        c = np.array([len(t) for t in toks], np.int32); R = int(c.sum()); t = np.concatenate([np.asarray(x, np.int32) for x in toks]); v = np.empty((R, K), F32); ix = np.empty((R, K), np.int32)
+        if lib().fm_q4_group_verify(self.m.h, self.h, len(states), self._hs(states), _p(t), _p(c), int(K), _p(v), _p(ix)) != R: raise RuntimeError(qn._err())
+        o = np.concatenate([[0], np.cumsum(c)]); return [(v[o[i]:o[i + 1]], ix[o[i]:o[i + 1]]) for i in range(len(states))]
+
+    def commit(self, states, keep):
+        k = np.asarray(keep, np.int32)
+        if lib().fm_q4_group_commit(self.m.h, self.h, len(states), self._hs(states), _p(k)) != len(states): raise RuntimeError(qn._err())
+
+    def feed(self, states, row0, toks, K, want=None):
+        """Q4State.topk_feed for several conversations: [(values [K], ids [K]) or None where want[i] is false], or None without an
+        MTP block. row0[i] < 0 for all of them: chained drafts."""
+        c = np.array([len(t) for t in toks], np.int32); t = np.concatenate([np.asarray(x, np.int32) for x in toks]); r0 = np.asarray(row0, np.int32); n = len(states)
+        w = np.ones(n, np.int32) if want is None else np.asarray(want, np.int32); v = np.empty((n, K), F32); ix = np.empty((n, K), np.int32)
+        r = lib().fm_q4_group_feed(self.m.h, self.h, n, self._hs(states), _p(r0), _p(t), _p(c), _p(w), int(K), _p(v), _p(ix))
+        if r < 0: raise RuntimeError(qn._err())
+        return [(v[i], ix[i]) if w[i] else None for i in range(n)] if r else None
 
 
 class _Lazy:

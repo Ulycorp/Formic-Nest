@@ -43,6 +43,7 @@ struct CudaApi {
     CUresult (*cuMemcpyDtoDAsync)(CUdeviceptr, CUdeviceptr, size_t, CUstream) = nullptr;   // W4 (batch gather)
     CUresult (*cuMemcpyDtoHAsync)(void*, CUdeviceptr, size_t, CUstream);
     CUresult (*cuMemsetD32)(CUdeviceptr, unsigned, size_t);
+    CUresult (*cuMemsetD32Async)(CUdeviceptr, unsigned, size_t, CUstream);
     CUresult (*cuStreamCreate)(CUstream*, unsigned);
     CUresult (*cuStreamSynchronize)(CUstream);
     CUresult (*cuStreamWaitEvent)(CUstream, CUevent, unsigned);
@@ -63,6 +64,12 @@ struct CudaApi {
     CUresult (*cuGraphLaunch)(CUgraphExec, CUstream) = nullptr;
     CUresult (*cuGraphExecDestroy)(CUgraphExec) = nullptr;
     CUresult (*cuGraphDestroy)(CUgraph) = nullptr;
+    CUresult (*cuStreamQuery)(CUstream) = nullptr;        // optional: on Windows it hands the launches made so far over to the card
+    // virtual memory (optional, q4_vm.inc)
+    CUresult (*cuMemAddressReserve)(CUdeviceptr*, size_t, size_t, CUdeviceptr, unsigned long long) = nullptr; CUresult (*cuMemAddressFree)(CUdeviceptr, size_t) = nullptr;
+    CUresult (*cuMemCreate)(unsigned long long*, size_t, const void*, unsigned long long) = nullptr; CUresult (*cuMemRelease)(unsigned long long) = nullptr;
+    CUresult (*cuMemMap)(CUdeviceptr, size_t, size_t, unsigned long long, unsigned long long) = nullptr; CUresult (*cuMemUnmap)(CUdeviceptr, size_t) = nullptr; CUresult (*cuCtxSynchronize)() = nullptr;
+    CUresult (*cuMemSetAccess)(CUdeviceptr, size_t, const void*, size_t) = nullptr; CUresult (*cuMemGetAllocationGranularity)(size_t*, const void*, int) = nullptr; CUresult (*cuCtxGetDevice)(CUdevice*) = nullptr;
     CUresult (*cuModuleUnload)(CUmodule) = nullptr;       // optional: a module recompiled live frees the old one
     CUresult (*cuOccupancyMaxActiveBlocksPerMultiprocessor)(int*, CUfunction, int, size_t) = nullptr;   // session 8 (optional)
     int (*nvrtcCreateProgram)(void**, const char*, const char*, int, const char* const*, const char* const*);
@@ -1857,6 +1864,7 @@ static bool cuda_load(GpuBackend& G, const char* nvrtc_path) {
     LOADSYM(api.hcu, cuMemcpyHtoD, "cuMemcpyHtoD_v2"); LOADSYM(api.hcu, cuMemcpyDtoH, "cuMemcpyDtoH_v2"); LOADSYM(api.hcu, cuMemcpyDtoD, "cuMemcpyDtoD_v2");
     LOADSYM(api.hcu, cuMemcpyHtoDAsync, "cuMemcpyHtoDAsync_v2"); LOADSYM(api.hcu, cuMemcpyDtoDAsync, "cuMemcpyDtoDAsync_v2"); LOADSYM(api.hcu, cuMemcpyDtoHAsync, "cuMemcpyDtoHAsync_v2");
     LOADSYM(api.hcu, cuMemsetD32, "cuMemsetD32_v2");
+    LOADSYM(api.hcu, cuMemsetD32Async, "cuMemsetD32Async");
     LOADSYM(api.hcu, cuStreamCreate, "cuStreamCreate"); LOADSYM(api.hcu, cuStreamSynchronize, "cuStreamSynchronize");
     LOADSYM(api.hcu, cuStreamWaitEvent, "cuStreamWaitEvent"); LOADSYM(api.hcu, cuEventCreate, "cuEventCreate"); LOADSYM(api.hcu, cuEventRecord, "cuEventRecord");
     LOADSYM(api.hcu, cuEventElapsedTime, "cuEventElapsedTime"); LOADSYM(api.hcu, cuEventSynchronize, "cuEventSynchronize");
@@ -1870,6 +1878,11 @@ static bool cuda_load(GpuBackend& G, const char* nvrtc_path) {
     *(void**)&api.cuGraphExecDestroy = dl_sym(api.hcu, "cuGraphExecDestroy");
     *(void**)&api.cuGraphDestroy = dl_sym(api.hcu, "cuGraphDestroy");
     *(void**)&api.cuModuleUnload = dl_sym(api.hcu, "cuModuleUnload");
+    *(void**)&api.cuStreamQuery = dl_sym(api.hcu, "cuStreamQuery");
+    *(void**)&api.cuMemAddressReserve = dl_sym(api.hcu, "cuMemAddressReserve"); *(void**)&api.cuMemAddressFree = dl_sym(api.hcu, "cuMemAddressFree");
+    *(void**)&api.cuMemCreate = dl_sym(api.hcu, "cuMemCreate"); *(void**)&api.cuMemRelease = dl_sym(api.hcu, "cuMemRelease");
+    *(void**)&api.cuMemMap = dl_sym(api.hcu, "cuMemMap"); *(void**)&api.cuMemUnmap = dl_sym(api.hcu, "cuMemUnmap"); *(void**)&api.cuMemSetAccess = dl_sym(api.hcu, "cuMemSetAccess");
+    *(void**)&api.cuMemGetAllocationGranularity = dl_sym(api.hcu, "cuMemGetAllocationGranularity"); *(void**)&api.cuCtxGetDevice = dl_sym(api.hcu, "cuCtxGetDevice"); *(void**)&api.cuCtxSynchronize = dl_sym(api.hcu, "cuCtxSynchronize");
     *(void**)&api.cuOccupancyMaxActiveBlocksPerMultiprocessor = dl_sym(api.hcu, "cuOccupancyMaxActiveBlocksPerMultiprocessor");
     std::string rp = nvrtc_path && *nvrtc_path ? nvrtc_path :
 #ifdef _WIN32

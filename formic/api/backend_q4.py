@@ -95,19 +95,20 @@ class Q4Parked:
 
     def __init__(self, slot, blob):
         self.name = slot.name; self.fed = list(slot.fed); self.gen = slot.gen; self.cks = list(slot.cks); self.hot = set(slot.hot)
-        self.used = slot.used or time.time(); self.blob = blob; self.path = None; self.nbytes = int(blob.nbytes); self.pos = len(self.fed)
+        self.used = slot.used or time.time(); self.blob = blob; self.path = None; self.nbytes = int(blob.nbytes); self.pos = len(self.fed); self.dtype = blob.dtype
 
     plan = Q4Slot.plan
 
     def data(self):
         if self.blob is not None: return self.blob
+        if self.path is None: raise RuntimeError("it is no longer kept")
         import numpy as np
         return np.fromfile(self.path, self.dtype)
 
     def spill(self, d):
         """to the parking directory (the host copy is freed)"""
         os.makedirs(d, exist_ok=True); fd, path = tempfile.mkstemp(prefix="formic_park_", suffix=".bin", dir=d); os.close(fd)
-        self.dtype = self.blob.dtype; self.blob.tofile(path); self.path = path; self.blob = None
+        self.blob.tofile(path); self.path = path; self.blob = None
 
     def forget(self):
         if self.path:
@@ -150,12 +151,14 @@ class Q4Backend:
         self.park_dir = o.get("park_dir") or None; self.park_disk = max(0.0, float(o.get("park_disk_gb") if o.get("park_disk_gb") is not None else 64)) * 1e9
         self.park_min = max(1, int(o.get("park_min") or 512))                                    # shorter conversations are cheaper to read again
         self.parked_bytes = 0; self.parked_disk_bytes = 0
+        self._coming = None          # the parked conversation about to come back into a state (see _park_budget)
         self.park_pool = []          # host buffers of conversations put back into a state, reused by the next parkings (pages already touched)
         # parallel agents: requests served at once, each in its own decoding state on its own CUDA stream (one copy of the weights).
         # parallel "auto" (default): as many as the states (--slots) when every expert is on the card and no drafter is used; "off": 1.
         self.parallel_opt = str(o.get("parallel", "auto") or "auto").lower(); self.parallel = 1
         self._mu = threading.Condition(threading.RLock())     # slots, parking, checkpoints and counters: taken briefly by each request
         self._vmu = threading.Lock()                          # the vision tower (images): one request at a time
+        self.group = None            # several requests answered by group passes (group_server)
         self.currents = {}           # requests being served (for /health)
         self.current = None          # the request being served (for /health): phase, tokens read, tokens written
         self.counters = dict(reuse=0, checkpoint=0, fresh=0, forks=0, checkpoints_taken=0, tokens_reused=0, tokens_read=0, unpark=0,
@@ -201,6 +204,15 @@ class Q4Backend:
                 self.log(f"[parallel agents off: {ex}]")
         if self.parallel > 1: self.log(f"[parallel agents: up to {self.parallel} requests decoded at once, one per decoding state]")
 
+    def group_server(self, engine):
+        """Several requests answered by one thread, in group passes (formic/api/q4_multi.py): on a card that does not hold every
+        expert, unless --parallel off. None when it does not apply (every expert on the card: one stream per request, above)."""
+        if self.parallel_opt in ("off", "0", "1", "false", "no") or self.eng is None or not self.eng.gpu or self.parallel > 1 or not self.options.get("group"): return None
+        from .q4_multi import Q4Batcher
+        n = int(self.parallel_opt) if self.parallel_opt.isdigit() else None; o = self.options
+        self.group = Q4Batcher(engine, self, max_writers=n, min_speed=float(o.get("min_speed") or 25.0), patience=float(o.get("patience") or 8.0), share=float(o.get("write_share") or 0.5))
+        return self.group
+
     def thread_init(self):
         """a new worker thread of the engine: make the CUDA context current on it (parallel agents)"""
         if self.eng is not None and self.eng.gpu and hasattr(self.eng.S, "bind_thread"):
@@ -242,6 +254,7 @@ class Q4Backend:
         return dict(kind=self.kind, model_id=self.model_id, sessions=self.sessions, ctx=self.eng.ctx if self.eng else None, side_ctx=self.side_ctx,
                     slots=self.max_slots() if self.eng else self.slots_max,
                     checkpoint_step=self.ck_step, checkpoints_max=self.ck_max, checkpoint_bytes=self.ck_bytes, prefix_reuse=dict(self.counters), current=self.current,
+                    group=self.group.info() if self.group is not None and self.group.G is not None else None,
                     parallel=self.parallel, requests_now=[dict(v) for v in list(self.currents.values())],
                     parking=dict(budget_bytes=self.park_budget, host_bytes=self.parked_bytes, disk_bytes=self.parked_disk_bytes, directory=self.park_dir,
                                  conversations=len(parked), on_disk=sum(1 for p in parked if p.path)))
@@ -321,7 +334,7 @@ class Q4Backend:
         except (RuntimeError, MemoryError) as ex:
             self.counters["park_failures"] += 1; self.log(f"[parking] the {slot.name} conversation was not kept: {ex}"); return False
         for q in list(sess.parked):                                # an older copy of the same conversation (a prefix of it) goes
-            if q.pos <= len(slot.fed) and _lcp(q.fed, slot.fed) == q.pos: self._forget(sess, q)
+            if q is not self._coming and q.pos <= len(slot.fed) and _lcp(q.fed, slot.fed) == q.pos: self._forget(sess, q)
         p = Q4Parked(slot, blob); sess.parked.append(p); self.parked_bytes += p.nbytes; self.counters["parks"] += 1
         self._park_budget(keep=p)
         return True
@@ -351,15 +364,18 @@ class Q4Backend:
         p.forget()
 
     def _park_budget(self, keep=None):
-        """the least recently used parked conversations leave the host memory: to the parking directory, else forgotten"""
+        """The least recently used parked conversations leave the host memory: to the parking directory, else forgotten. The one
+        about to come back into a state (_coming) is neither counted nor touched: its memory is free a moment later. (0.5.8 could
+        forget it here, to make room for the conversation it replaces: "'Q4Parked' object has no attribute 'dtype'".)"""
+        co = self._coming; held = lambda: co.nbytes if co is not None and co.blob is not None else 0
         allp = lambda: [(se, q) for se in getattr(self, "_sessions", []) for q in se.parked]
-        while self.parked_bytes > self.park_budget:
-            ram = [(se, q) for se, q in allp() if q.blob is not None and q is not keep] or [(se, q) for se, q in allp() if q.blob is not None]
+        while self.parked_bytes - held() > self.park_budget:
+            ram = [(se, q) for se, q in allp() if q.blob is not None and q is not keep and q is not co] or [(se, q) for se, q in allp() if q.blob is not None and q is not co]
             if not ram: break
             se, q = min(ram, key=lambda v: v[1].used)
             if self.park_dir and q.nbytes <= self.park_disk:
                 while self.parked_disk_bytes + q.nbytes > self.park_disk:
-                    disk = [(s2, q2) for s2, q2 in allp() if q2.path]
+                    disk = [(s2, q2) for s2, q2 in allp() if q2.path and q2 is not co]
                     if not disk: break
                     s2, q2 = min(disk, key=lambda v: v[1].used); self._forget(s2, q2); self.counters["parked_forgotten"] += 1
                 try:
@@ -411,11 +427,19 @@ class Q4Backend:
             return max(block, min(4096, int(self.m.read_mode().get("layers") or 0)))
         except Exception: return 0
 
+    def _no_checkpoint(self, ex, what="restart point not kept, the answer goes on"):
+        """The host has no memory left for a restart point: it only spares reading again later, so the request goes on without it
+        (0.5.8 failed the request, and every new conversation after it, until memory came back)."""
+        self.counters["checkpoints_refused"] = self.counters.get("checkpoints_refused", 0) + 1
+        if time.time() - getattr(self, "_no_ck_t", 0.0) > 60:
+            self._no_ck_t = time.time(); self.log(f"[host memory is full: {what} ({ex})]")
+
     def _checkpoint(self, slot):
         """checkpoint of a slot at its current position (kept sorted; the same position is not taken twice)"""
         pos = len(slot.fed)
         if pos < 16 or (slot.cks and slot.cks[-1][0] >= pos): return
-        blob = slot.S.checkpoint()                                # the slot's own state (its stream): outside the lock
+        try: blob = slot.S.checkpoint()                           # the slot's own state (its stream): outside the lock
+        except MemoryError as ex: self._no_checkpoint(ex); return   # the answer does not depend on it
         with self._mu:
             slot.cks.append((pos, blob)); self.ck_bytes = int(blob.nbytes); self.counters["checkpoints_taken"] += 1
             if self.ck_max is None:                               # a quarter of the free memory, 8 to 48 checkpoints
@@ -451,11 +475,13 @@ class Q4Backend:
         # recently used side slot, the main one when it only fits there), then served there as if it had never left
         pk = self._best_parked(sess, keys, images, pos, how) if sess.parked else None
         if pk is not None:
-            dst = self._spare(sess, fits, hold=pk.pos, main_ok=True)
+            self._coming = pk                                     # making room must not throw away the conversation it is made for
+            try: dst = self._spare(sess, fits, hold=pk.pos, main_ok=True)
+            finally: self._coming = None
             if dst is not None:
                 try:
                     self._unpark(sess, pk, dst)
-                except RuntimeError as ex:
+                except (RuntimeError, OSError, MemoryError) as ex:
                     self.log(f"[parking] the parked conversation could not come back ({ex}): it is read again"); self._forget(sess, pk); dst.clear()
                 else:
                     pos, how, ck, l = dst.plan(keys, images)

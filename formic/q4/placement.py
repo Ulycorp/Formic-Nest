@@ -220,6 +220,11 @@ def plan_cached(sizes, uses, left, n_layers, costs, allow, xc_share=XC_SHARE):
         # the host is a little short: experts placed for good on the card instead (each one there is one less in host memory), as
         # far as the pool can still hold the buffers of the reading; what is still missing after that is dealt with below
         cache = max(cache - 1.03 * (host - allow), XC_READ_MIN * slot); t, summ = plan_tiers(sizes, uses, left - cache, costs=costs, cached_rows=n_layers); host = kept(t)
+    # the planner leaves in FV2 the experts the calibration text never used (a tie between two costs of zero). They are cached like the
+    # others: a single FV2 expert keeps its layer from the merged reading, and every reading then needs 0.4 GB of buffers for partial
+    # results (RTX 3060, 131 072 positions: 2 experts did that, 2026-12-25)
+    tt = t.copy(); tt[:n_layers][(t[:n_layers] == 2) & (sizes[:n_layers, :, 2] > 0)] = 5
+    if kept(tt) <= max(allow, host): t = tt; host = kept(t)
     if host > allow:
         # still short: the least used experts are kept there in FV2 (a quarter smaller, read over the bus at each
         # use) rather than on demand -- a single expert on demand turns off the reading by blocks (15 times slower prompts)

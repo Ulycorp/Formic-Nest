@@ -279,6 +279,25 @@ def feed_prompt(m, S, toks, next_tok, cancel=None, chunk=256, on_progress=None):
 
 
 class Q4Engine:
+    def _read_embed(self, log=None):
+        """The rows of the token embedding (1 GB of file) go to the page cache once the model is loaded, beside the first request: each
+        word seen for the first time was a read from the disk in the middle of a pass, up to 0.4 s for every answer being written
+        (SATA disk just after a load, 2026-12-25)."""
+        if self.free_ram() < 3e9: return
+        import threading
+
+        def run():
+            t = time.time(); n = 0; b = bytearray(8 << 20)
+            try:
+                with open(self._embed_path, "rb", buffering=0) as f:
+                    while True:
+                        k = f.readinto(b)
+                        if not k: break
+                        n += k
+                if log: log(f"[token rows: {n / 1e9:.1f} GB read in {time.time() - t:.0f} s]")
+            except OSError: pass
+        threading.Thread(target=run, daemon=True, name="formic-embed").start()
+
     def __init__(self, pkg, cache, gpu=False, plan="auto", threads=0, ctx=4096, mtp=True, layers=None, counts=None, vram_gb=0.0, od_gb=0.0,
                  fixed_share=0.0, costs=None, device=0, ple_warm=None, log=None, vision=True, image_max_pixels=None, profile="auto", side_ctx=0, min_ctx=0,
                  drafter=None, side_n=1, experts=None, side_keep=False):
@@ -315,8 +334,9 @@ class Q4Engine:
                                    f"(only the views of the MTP block are rebuilt, about a minute) [{ex}]") from None
             raise
         if mdir: self._check_mtp_cache(mdir, cache)
-        T = PleTable(os.path.join(pkg, "table_ple_4bits"), cache_path=os.path.join(cache, "ple_codes_i8.bin")); T.open(); self.m.ple_open(T)
-        self.m.embed_cache()
+        tp = os.environ.get("FORMIC_Q4_PLE_TABLE") or os.path.join(cache, "ple_codes_i8.bin")      # (a copy of that file, and of its .json, on a faster disk)
+        T = PleTable(os.path.join(pkg, "table_ple_4bits"), cache_path=tp); T.open(); self.m.ple_open(T)
+        self._embed_path = self.m.embed_cache()
         self.tok = Q4Tokenizer(mdl); self.gen_cfg = {}; self.mm = None
         vdir = os.path.join(pkg, "annexes", "vision")
         if vision and os.path.isdir(vdir):                        # images and scanned PDF pages: the vision tower of the package (CPU)
@@ -324,7 +344,7 @@ class Q4Engine:
             vc = (json.load(open(cfg, encoding="utf-8")).get("vision_config") or {})
             nb = self.m.vision_open(vdir, int(vc.get("num_heads", 16)))
             self.mm = Multimodal(self.m, self.tok, mdl, max_pixels=image_max_pixels, log=log)
-            log(f"tour de vision : {nb} blocs")
+            log(f"vision tower: {nb} blocks")
         try: self.gen_cfg = json.load(open(os.path.join(mdl, "generation_config.json")))
         except Exception: pass
         try: tc = json.load(open(cfg, encoding="utf-8")); self.max_positions = int((tc.get("text_config") or tc).get("max_position_embeddings", 1 << 20))
@@ -569,6 +589,7 @@ class Q4Engine:
             from . import dflash
             self.drafter = dflash.Drafter.open(self.m, self._df_path); self.depth_default = dflash.BLOCK - 1; self.min_prob_default = dflash.MIN_PROB
             log(f"drafter: {os.path.basename(self._df_path.rstrip('/'))} ({self.drafter.bytes / 1e9:.2f} GB on the card), up to {dflash.BLOCK - 1} drafts per pass")
+        self._read_embed(log)
         if ple_warm or (ple_warm is None and self.free_ram() > 2.2 * T.rows_total * T.dim): self.m.ple_warm(True)
         self.S = self.m.new_state(self.ctx); self.fed = []; self.load_s = time.perf_counter() - t0
         if gpu: log(self.read_mode_text())
