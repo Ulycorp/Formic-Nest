@@ -5820,13 +5820,24 @@ static int q4_gsuper(Q4Model& m, Q4State& S, const int32_t* tok, const std::vect
     // the experts this reading brings turn in the first slots of the pool (two layers of them), the others keep what the writing uses
     const auto ring = [&](unsigned n, unsigned at = 0) { return a.cuMemsetD32Async(K.xc_ctl + 20, n, 1, FM_SCOMP(G)) == 0 && a.cuMemsetD32Async(K.xc_ctl + 28, at, 1, FM_SCOMP(G)) == 0; };
     struct Ring { bool on; const decltype(ring)& f; ~Ring() { if (on) f(0u); } } rg{ false, ring };
-    if (early && q4_env_int("FORMIC_Q4_XC_RING", 1) != 0) {
+    // Those slots may be lent by the memory of the conversations (after slot xc_n), and an answer that grows between two layers takes
+    // blocks back: the place is chosen again after every callback. (Before: chosen once, the reading then wrote into unmapped memory --
+    // CUDA error 700 with several long conversations, RTX 3060, 2026-12-28.)
+    int ring_at = -1; const auto ring_place = [&]() -> bool {
         int mx = 0; for (const auto& D : K.L) mx = std::max(mx, D.n_xc);
         // (not in the slots that hold the buffers of the reading: after them, else before)
-        const int R = std::max(mx + 64, q4_env_int("FORMIC_Q4_XC_RING", 1) > 1 ? q4_env_int("FORMIC_Q4_XC_RING", 1) : 2 * mx + 64), h0 = K.xc_held ? K.xc_n_pf : K.xc_n, at = K.xc_live - K.xc_n >= R ? K.xc_n : h0 >= R ? 0 : -1;
-        if (trace) fprintf(stderr, "[group reading] %d tokens, slots %d + %d for the buffers + %d lent, %d of the reading from %d on\n", rows, K.xc_held ? K.xc_n_pf : K.xc_n, K.xc_held ? K.xc_n - K.xc_n_pf : 0, K.xc_live - K.xc_n, R, at);
-        if (mx && at >= 0 && K.xc_live - (K.xc_held ? K.xc_n - K.xc_n_pf : 0) >= R + 2 * mx) { rg.on = true; if (!ring((unsigned)R, (unsigned)at)) { set_err("expert cache tables"); return -1; } }
-    }
+        const int want = q4_env_int("FORMIC_Q4_XC_RING", 1), R = std::max(mx + 64, want > 1 ? want : 2 * mx + 64), h0 = K.xc_held ? K.xc_n_pf : K.xc_n;
+        int at = K.xc_live - K.xc_n >= R ? K.xc_n : h0 >= R ? 0 : -1;
+        if (!mx || K.xc_live - (K.xc_held ? K.xc_n - K.xc_n_pf : 0) < R + 2 * mx) at = -1;
+        if (ring_at >= 0 && ring_at + R <= (ring_at ? K.xc_live : h0) && at >= 0) return true;        // it is still there
+        if (at == ring_at) return true;
+        if (trace) fprintf(stderr, "[group reading] %d tokens, slots %d + %d for the buffers + %d lent, %d of the reading from %d on (before: %d)\n", rows, h0, K.xc_n - h0, K.xc_live - K.xc_n, R, at, ring_at);
+        ring_at = at; rg.on = at >= 0;
+        if (!ring(at >= 0 ? (unsigned)R : 0u, at >= 0 ? (unsigned)at : 0u)) { set_err("expert cache tables"); return false; }
+        return true;
+    };
+    const bool ringed = early && q4_env_int("FORMIC_Q4_XC_RING", 1) != 0;
+    if (ringed && !ring_place()) return -1;
     double tt[8] = { 0 }, tz = now_s();
     const auto lap = [&](int k) { if (!trace) return; const double t = now_s(); tt[k] += t - tz; tz = t; };
     const auto lap_sync = [&](int k) { if (!trace) return; a.cuStreamSynchronize(FM_SCOMP(G)); lap(k); };
@@ -5878,6 +5889,7 @@ static int q4_gsuper(Q4Model& m, Q4State& S, const int32_t* tok, const std::vect
             const auto* blk0 = q4_tl_blk; const void* md0 = q4_tl_model; const fm_q4_config cf0 = q4_tl_cfg; const double tc = now_s(); q4_tl_blk = nullptr; q4_tl_model = nullptr;
             const int r = sw->cb(sw->arg, li); q4_tl_blk = const_cast<Q4GState*>(blk0); q4_tl_cfg = cf0; q4_tl_model = md0; sw->t_cb += now_s() - tc;
             if (r) { set_err("cancelled"); return -2; }
+            if (ringed && !ring_place()) return -1;
         }
         lap(6);
     }

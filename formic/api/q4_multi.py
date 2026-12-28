@@ -506,7 +506,12 @@ class Q4Batcher:
         rd = self.reading or (); W = [j for j in self._writers()]; tails = sorted([j for j in self.run if j.phase == "read" and j not in rd and j.tail()], key=lambda j: j.t_in)
         js = W + tails
         if not js: return False
-        if not self._grow(js, 16): raise RuntimeError(FULL)
+        if not self._grow(js, 16):
+            if not rd: raise RuntimeError(FULL)
+            # a prompt is being read and takes the room: the answers wait in host memory until it is done (0.5.8+: the reading was refused, "the memory of the conversations is full")
+            for j in list(js):
+                if not self._swap(j): self._fail(j, NO_HOST)
+            return False
         W = [j for j in W if j in js]; tails = [j for j in tails if j in js]; items = []; rows = 0
         for j in W[:16]:
             d = j.dr[:max(0, min(self.EACH - 1, j.max_new - len(j.out), self.be.eng.ctx - len(j.conv.fed) - 2))]
