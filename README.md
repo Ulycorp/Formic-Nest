@@ -280,6 +280,7 @@ reads prompts bit-identically (slower).
 | `--parallel N\|auto\|off` | V2 Flash, `serve`: requests decoded at the same time, each in its own conversation state. |
 | `--slots N`, `--slot-ctx N` | V2 Flash, `serve`: conversations kept on the card at once, and the context of each extra one. |
 | `--park-gb N`, `--park-dir DIR` | V2 Flash, `serve`: system memory (then a directory) for the conversations waiting for a place on the card, so they are not read again. |
+| `--think-guard on\|off`, `--think-budget TOKENS` | V2 Flash: a reasoning that goes in circles is closed, and so is one about to reach the output limit, while there is room left to answer (`on` by default; a healthy reasoning is not changed). `--think-budget` sets the longest reasoning of every request (default: 16,384 tokens when it has tools, else none). |
 | `--host`, `--port`, `--api-key` | `serve`: where to listen, and the key required from clients. |
 | `--gpu N` | Use GPU number N (one server uses one GPU; see `docs/API.md` for several). |
 | `--vram-gb N` | Limit the graphics memory the model may use. |

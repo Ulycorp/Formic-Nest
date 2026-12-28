@@ -28,6 +28,7 @@ and tells what to expect from the machine. Add `-v` to any command to see the en
 | A client fails on `logprobs`, `logit_bias`, a penalty or JSON mode | Not served for this model yet; remove the option in the client. |
 | First start is long | Downloading (24 GB) and preparing the cache (10 to 40 minutes) happen once. Later starts take about a minute. |
 | Different answers between two runs | Sampling is random by default: set `seed` (and the same settings) to reproduce an answer, or `temperature: 0`. Prompts are read on the Tensor Cores (not bit-identical); `--exact-read` reads them exactly. |
+| The reasoning repeats "Let me do it." without acting, or the answer comes back empty | A known defect of the original model. The engine closes such a reasoning by itself (`--think-guard`, on by default; `-v` prints when it does) and leaves the repetitions out of the next prompts. If an answer is still cut, raise `max_tokens` in the client (16,384 or more). |
 
 ## Reporting a problem
 

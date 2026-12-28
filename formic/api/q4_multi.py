@@ -176,17 +176,13 @@ class Q4Batcher:
         j.max_new = max(1, min(int(req.max_tokens), ctx - n - 2)); j.samp = be.sampling(req); j.greedy = j.samp["temperature"] <= 0
         k = int(j.samp["top_k"]); j.K = 1 if j.greedy else (min(k, TOPK_DEVICE) if k > 0 else TOPK_DEVICE)
         j.seed = req.sampling.seed if req.sampling.seed is not None else int.from_bytes(os.urandom(4), "little")
-        rng = np.random.default_rng(j.seed); j.U = []
-        from ..q4.engine import sampler_kind, sample_topk_p, sample_topk_g
-        t, tp, mp = j.samp["temperature"], j.samp["top_p"], j.samp["min_p"]
-        if j.greedy: j.draw = lambda v, ix, i: int(ix[0])
-        elif sampler_kind() == "gumbel":
-            key = int(rng.integers(0, 2 ** 63 - 1)); j.draw = lambda v, ix, i: sample_topk_g(v[:j.K], ix[:j.K], t, tp, mp, key, i)[0]
-        else:
-            def draw(v, ix, i):
-                while len(j.U) <= i: j.U.append(float(rng.random()))
-                return sample_topk_p(v[:j.K], ix[:j.K], t, tp, mp, j.U[i])[0]
-            j.draw = draw
+        # the tokens are drawn as for a request served alone, the guard of the reasoning included (engine.Drawing, think.ThinkGuard)
+        from ..q4.engine import Drawing
+        g = be.guard(req, pr.ids, j.max_new, j.samp); j.guard = g if g is not None and g.open else None
+        if j.greedy and j.guard is not None: j.K = min(20, TOPK_DEVICE)          # (the guard reads the best logits of the row)
+        D = Drawing(j.samp["temperature"], j.samp["top_p"], j.samp["min_p"], np.random.default_rng(j.seed), j.guard)
+        j.draw = lambda v, ix, i: D.token(v[:j.K], ix[:j.K], i)                  # a token of the answer: once per position, in order
+        j.draft = lambda v, ix, i: D.draft(v[:j.K], ix[:j.K], i)[0]
         j.depth = 0 if (req.speculation == "off" or not self.m.mtp_on) else min(1, be.depth)
         j.stop = set(be.tok.stop_ids) | {int(x) for x in (req.stop_token_ids or [])}
         j.parser = Q4Output(be.tok, pr.ids, req.stop, None if req.tool_choice == "none" else req.tools)
@@ -561,7 +557,7 @@ class Q4Batcher:
             if not new: continue
             if reading: j.phase = "write"; j.t_first = now; self._progress(j, True); j.on = False; j.off_since = 0.0
             else: wrote += len(new)
-            j.dr = [j.draw(F[i][0], F[i][1], len(j.out) + len(new))] if F is not None and F[i] is not None and want[i] else []
+            j.dr = [j.draft(F[i][0], F[i][1], len(j.out) + len(new))] if F is not None and F[i] is not None and want[i] else []
             if j.dr: c.S.ple_prefetch([new[-1]] + j.dr, 1)
             fin = None
             for t in new:
@@ -690,6 +686,9 @@ class Q4Batcher:
                   prefill_s=tf - (j.t_place or j.t_in), queue_s=(j.t_place or now) - j.t_in, ttft_s=tf - j.t_in, generated=len(j.out), gen_s=gen, decode_tok_s=(len(j.out) - 1) / gen if gen > 0 and len(j.out) > 1 else 0.0,
                   finish=finish, batched=True, speculation=dict(mode="mtp" if j.depth else "off", depth=j.depth, passes=j.passes, drafted=j.drafted, accepted=j.accepted, tokens_per_pass=round((len(j.out) - 1) / max(1, j.passes), 3)),
                   sampling=dict(j.samp, seed=j.seed), prompt_ids=j.ids)
+        if j.guard is not None:
+            st["reasoning"] = j.guard.stats()
+            if j.guard.why: self.be.counters["reasonings_closed"] += 1
         self.eng._complete(j.req, j.st, j.out, st, finish, j.parser)
 
     def _drop(self, j):

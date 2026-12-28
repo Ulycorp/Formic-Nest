@@ -94,7 +94,7 @@ def build_request(req, api=None):
                    # no max_tokens: Formic V2 goes up to the end of the context (OpenAI's behaviour: a short default would cut agents'
                    # answers); the other models keep 512 (their backends refuse prompt + max_tokens beyond the context)
                    max_tokens=int(req.get("max_tokens") or req.get("max_completion_tokens") or ((1 << 30) if getattr(getattr(api, "be", None), "kind", "") == "q4" else 512)), stop=stop,
-                   reasoning=_effort(req), response_format=req.get("response_format"),
+                   reasoning=_effort(req), thinking_budget=_budget(req), response_format=req.get("response_format"),
                    template_kwargs=kw or None, speculation=req.get("speculation", "auto"),
                    constrain_tools=bool(req.get("constrain_tools", False)))
 
@@ -105,6 +105,18 @@ def _effort(req):
     if isinstance(r, dict):
         r = r.get("effort")
     return r if r is not None else req.get("reasoning_effort")
+
+
+def _budget(req):
+    """longest reasoning asked by the request, in tokens (None: not said): "thinking_budget", or the names other servers give it"""
+    kw = req.get("chat_template_kwargs") or {}
+    for k in ("thinking_budget", "thinking_token_budget", "thinking_budget_tokens", "reasoning_budget"):
+        v = req.get(k, kw.get(k))
+        if v is not None: return max(0, int(v))
+    for k, f in (("thinking", "budget_tokens"), ("reasoning", "max_tokens")):
+        v = req[k].get(f) if isinstance(req.get(k), dict) else None
+        if v is not None: return max(0, int(v))
+    return None
 
 
 def _oa_logprobs(entries):
@@ -150,9 +162,14 @@ def _speed_line(stt, usage, finish, lang="en"):
                prefill_s=round(ps, 3), prefill_tok_s=round(pf / ps, 1) if ps > 0 else None, completion_tokens=gen, decode_s=round(gs, 3),
                decode_tok_s=round(stt.get("decode_tok_s") or 0.0, 2), total_s=round(ps + gs, 3), finish=finish,
                speculation=(stt.get("speculation") or {}).get("tokens_per_pass"))
+    rs = stt.get("reasoning") or {}
+    if rs.get("tokens"): rec.update(reasoning_tokens=rs["tokens"], reasoning_closed=rs.get("closed"))
+    why = {"limit": "closed to leave room for the answer", "budget": "closed at its budget", "announcements": "closed: it was going in circles",
+           "repetition": "closed: it was repeating itself", "repeated sentences": "closed: it was repeating itself"}.get(rs.get("closed"))
     txt = (f"[request] prompt {rec['prompt_tokens']} tokens ({rec['prefix_reused'] or 0} reused, {pf} read in {ps:.2f} s"
            + (f", {rec['prefill_tok_s']} tok/s" if rec["prefill_tok_s"] else "") + f") | output {gen} tokens in {gs:.2f} s = "
-           f"{rec['decode_tok_s']} tok/s" + (f" ({rec['speculation']} tokens per pass)" if rec["speculation"] else "") + f" | finish: {finish}")
+           f"{rec['decode_tok_s']} tok/s" + (f" ({rec['speculation']} tokens per pass)" if rec["speculation"] else "")
+           + (f" | reasoning {rs['tokens']} tokens, {why}" if why else "") + f" | finish: {finish}")
     return rec, txt
 
 
@@ -351,7 +368,7 @@ def serve(a, api=None, model_id=None, host=None):
                     log_speed(fin)
                     stt = fin.data["stats"]
                     chunk({}, fin.data["finish"], formic_stats={k: stt.get(k) for k in ("prompt_tokens", "prefill_s", "generated", "gen_s", "decode_tok_s", "finish",
-                                                                                      "prefix_reused", "prefix_mode", "prefix_common", "slot", "prefill_tokens")})
+                                                                                      "prefix_reused", "prefix_mode", "prefix_common", "slot", "prefill_tokens", "reasoning")})
                     if (body.get("stream_options") or {}).get("include_usage"):      # OpenAI: a last chunk without choices carrying the usage
                         send(dict(id=cid, object="chat.completion.chunk", created=created, model=model_id, choices=[], usage=fin.data["usage"]))
                 self.wfile.write(b"data: [DONE]\n\n"); self.wfile.flush()

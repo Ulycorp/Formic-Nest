@@ -201,6 +201,7 @@ def _load_q4(model, s, gpu, ctx, floor, log):
                                 min_ctx=floor, side_ctx=None if side == "auto" else int(side), drafter=drafter,
                                 slots=getattr(s, "slots", None), slot_ctx=getattr(s, "slot_ctx", None), park_gb=getattr(s, "park_gb", None), experts=getattr(s, "experts", None),
                                 parallel=getattr(s, "parallel", None), group=bool(getattr(s, "group", False)), min_speed=getattr(s, "min_speed", None),
+                                think_guard=getattr(s, "think_guard", None), think_budget=getattr(s, "think_budget", None),
                                 park_dir=getattr(s, "park_dir", None)), log=log)
     try:
         api = Engine.from_backend(be, log=log, options=dict(profile="off"))

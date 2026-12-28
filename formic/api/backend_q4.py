@@ -37,6 +37,10 @@ Images and documents (formic/q4/multimodal.py): image parts (OpenAI image_url wi
 page, pages without text read as images; Word .docx; text files). The prefix of a conversation is compared on keys in which
 every image token carries the identity of its image, so a new image never reuses the state of another one.
 
+Reasoning (formic/q4/think.py): the reasoning of an answer is closed when it goes in circles, and before the limit of the request
+while there is room left to answer; a healthy one is not changed. The reasoning of an earlier turn that did loop goes back in the
+prompt without its repetitions.
+
 Not served yet for this model (the request is refused with a clear message): logprobs, repetition / presence / frequency
 penalties, logit_bias, allowed / banned token lists, response_format json_object / json_schema, constrain_tools, video, audio."""
 import os, sys, time, tempfile, threading
@@ -156,13 +160,16 @@ class Q4Backend:
         # parallel agents: requests served at once, each in its own decoding state on its own CUDA stream (one copy of the weights).
         # parallel "auto" (default): as many as the states (--slots) when every expert is on the card and no drafter is used; "off": 1.
         self.parallel_opt = str(o.get("parallel", "auto") or "auto").lower(); self.parallel = 1
+        g = o.get("think_guard"); g = os.environ.get("FORMIC_THINK_GUARD", "on") if g in (None, "") else g
+        self.think_guard = str(g).strip().lower() not in ("off", "0", "no", "false"); self._closing = None
+        self.think_budget = None if o.get("think_budget") is None else max(0, int(o["think_budget"]))       # None: AGENT_BUDGET with tools, else none
         self._mu = threading.Condition(threading.RLock())     # slots, parking, checkpoints and counters: taken briefly by each request
         self._vmu = threading.Lock()                          # the vision tower (images): one request at a time
         self.group = None            # several requests answered by group passes (group_server)
         self.currents = {}           # requests being served (for /health)
         self.current = None          # the request being served (for /health): phase, tokens read, tokens written
         self.counters = dict(reuse=0, checkpoint=0, fresh=0, forks=0, checkpoints_taken=0, tokens_reused=0, tokens_read=0, unpark=0,
-                             parks=0, unparks=0, park_failures=0, parked_forgotten=0, parked_spilled=0, tokens_unparked=0)
+                             parks=0, unparks=0, reasonings_closed=0, reasonings_cleaned=0, park_failures=0, parked_forgotten=0, parked_spilled=0, tokens_unparked=0)
 
     # ------------------------------------------------------------------ lifecycle
     def bind(self):
@@ -571,7 +578,7 @@ class Q4Backend:
             ids = [int(t) for t in req.prompt_ids]; return Prompt(ids, list(ids))
         tools = None if req.tool_choice == "none" else req.tools
         try:
-            pr = self.eng.prompt(req.messages, tools=tools, **self.effort(req))
+            pr = self.eng.prompt(self._cleaned(req.messages), tools=tools, **self.effort(req))
         except EngineError:
             raise
         except InputError as ex:
@@ -583,6 +590,33 @@ class Q4Backend:
         if pr.multimodal and self.eng.mm is None:
             raise EngineError("images: the vision tower is not loaded on this server")
         return pr
+
+    def _cleaned(self, messages):
+        """the messages, the reasoning of the earlier turns that went in circles without its repetitions (formic.q4.think)"""
+        if not self.think_guard or not isinstance(messages, list): return messages
+        from ..q4.think import clean_reasoning
+        out = messages; n = 0
+        for i, m in enumerate(messages):
+            if not isinstance(m, dict) or m.get("role") != "assistant": continue
+            for k in ("reasoning_content", "reasoning"):
+                r = m.get(k)
+                if not isinstance(r, str): continue
+                c = clean_reasoning(r)
+                if c != r:
+                    if out is messages: out = list(messages)
+                    out[i] = dict(out[i], **{k: c}); n += 1
+        self.counters["reasonings_cleaned"] = max(self.counters.get("reasonings_cleaned", 0), n)       # in one prompt, at most
+        return out
+
+    def guard(self, req, ids, max_new, samp):
+        """the guard of the reasoning this request opens (None: no reasoning, or turned off)"""
+        from ..q4.think import ThinkGuard, Rules, AGENT_BUDGET, CLOSING, THINK_O
+        tools = bool(req.tools) and req.tool_choice != "none"; b = self.think_budget if req.thinking_budget is None else int(req.thinking_budget)
+        if b is None: b = AGENT_BUDGET if tools and self.think_guard else 0
+        if not ids or ids[-1] != THINK_O or not (self.think_guard or b > 0): return None
+        r = Rules(budget=max(0, b), tools=tools) if self.think_guard else Rules(memory=False, stop=False, reserve=0, budget=b)
+        if self._closing is None: self._closing = list(self.tok.encode(CLOSING, allow_special=False))
+        return ThinkGuard(self.tok, max_new, samp["temperature"], r, ids, () if tools else self._closing)      # (see think.CLOSING)
 
     def check(self, req):
         s = req.sampling
@@ -678,7 +712,7 @@ class Q4Backend:
         stop_ids = set(self.tok.stop_ids) | {int(t) for t in (req.stop_token_ids or [])}
         samp = self.sampling(req); depth = 0 if req.speculation == "off" else self.depth
         seed = req.sampling.seed if req.sampling.seed is not None else int.from_bytes(os.urandom(4), "little")
-        vis0 = self.eng.mm.vision_s if self.eng.mm else 0.0; nvis = 0
+        vis0 = self.eng.mm.vision_s if self.eng.mm else 0.0; nvis = 0; guard = self.guard(req, ids, max_new, samp)
         cur = self.current = dict(request=getattr(req, "request_id", None), phase="reading", prompt_tokens=n, cache=reused, processed=0, generated=0, slot=slot.name,
                                   mode=how, started=time.time())
         self.currents[id(slot)] = cur
@@ -730,7 +764,7 @@ class Q4Backend:
             if self.parallel == 1: self.m.set_spec(min_prob=self.min_prob if depth else 0.0)   # parallel: set once at load (shared by the requests)
             out, stt, fed = run_generation(self.m, S, [ids[-1]], max_new, samp["temperature"], samp["top_p"], samp["top_k"], samp["min_p"], seed, depth,
                                            stop_ids, on_token, cancel=lambda: parser.stopped or cancelled(), draft_min_prob=self.min_prob if depth else 0.0,
-                                           drafter=self.eng.drafter, context=ids)
+                                           drafter=self.eng.drafter, context=ids, guard=guard)
             slot.fed = list(keys) + fed                  # the prompt (keys), then the generated tokens fed during the generation
             slot.gen = len(fed)
         except RuntimeError as ex:
@@ -774,6 +808,9 @@ class Q4Backend:
                   speculation=dict(mode="mtp" if depth else "off", depth=depth, passes=stt["passes"], drafted=stt["drafted"], accepted=stt["accepted"],
                                    tokens_per_pass=round(stt["tokens_per_pass"], 3)),
                   sampling=dict(samp, seed=seed), prompt_ids=ids)
+        if guard is not None:
+            st["reasoning"] = guard.stats()
+            if guard.why: self.counters["reasonings_closed"] += 1
         if pr.multimodal:
             st["images"] = dict(count=len(pr.images), visual_tokens=sum(im["n"] for im in pr.images), read_now=nvis,
                                 vision_s=round((self.eng.mm.vision_s - vis0), 3))

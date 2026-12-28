@@ -66,6 +66,10 @@ def _engine_args(p):
                    "a place on the GPU, kept whole so that they are not read again (default: part of the free memory; 0: off)")
     p.add_argument("--park-dir", default=None, metavar="DIR", help="Formic V2 Flash (serve): directory where waiting conversations go "
                    "when --park-gb is full (default: none, they are forgotten and read again when they come back)")
+    p.add_argument("--think-guard", default=None, choices=["on", "off"], help="Formic V2 Flash: keep a reasoning from going in circles or up to the limit "
+                   "without an answer; a healthy reasoning is not changed (default: on)")
+    p.add_argument("--think-budget", type=int, default=None, metavar="TOKENS", help="Formic V2 Flash: longest reasoning, then the answer is written "
+                   "(0: no limit; default: 16384 for a request with tools, else none; a request can set its own with thinking_budget)")
     p.add_argument("--test-layers", type=int, default=None, help=argparse.SUPPRESS)          # tests only: truncated graph (V2 Flash)
     p.add_argument("-v", "--verbose", action="store_true", help="show the engine's own log (placement, kernels, context)")
 
