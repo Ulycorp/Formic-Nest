@@ -38,7 +38,7 @@ def _model_args(p, positional=False):
 
 def _engine_args(p):
     p.add_argument("--ctx", default="auto", help="context size in tokens (65536 or 64k). auto (default): Formic V2 Flash takes the largest context that "
-                   "keeps every expert on the GPU, at least 32,768 (8,192 on a card under 11 GB); Formic V1 and V1.5 take 16,384")
+                   "keeps every expert on the GPU, at least 32,768 (8,192 on a card under 11 GB); Formic V1.5 takes 131,072 on an RTX 30 or later (the room is only used as the conversation grows), else 16,384, like Formic V1")
     p.add_argument("--cpu", action="store_true", help="run on the CPU (works everywhere, very slow)")
     p.add_argument("--gpu", type=int, default=None, metavar="N", help="index of the NVIDIA GPU to use (default: the first one)")
     p.add_argument("--exact-read", action="store_true", help="Formic V2 Flash: read prompts with the exact products, bit-identical to the reference "
@@ -53,16 +53,24 @@ def _engine_args(p):
     p.add_argument("--side-ctx", default="auto", help=argparse.SUPPRESS)
     p.add_argument("--experts", default=None, metavar="N|auto", help="Formic V2 Flash: experts per token. auto (default): 12 when the card holds every expert "
                    "(better answers for 1 to 3 %% of speed), else the model's 8")
-    p.add_argument("--parallel", default=None, metavar="N|auto|off", help="Formic V2 Flash (serve): requests decoded at the same time, each in "
-                   "its own conversation state (auto, the default: as many as --slots when every expert fits on the card; off: one at a time)")
+    p.add_argument("--parallel", default=None, metavar="N|auto|off", help="Formic V2 Flash (serve): requests answered at the same time, each in "
+                   "its own conversation. auto (default): as many as --slots when every expert fits on the card, else as many as keep --min-speed each; "
+                   "N: at most N; off: one at a time")
+    p.add_argument("--min-speed", type=float, default=None, metavar="TOK/S", help="Formic V2 Flash (serve), on a card that does not hold every expert: "
+                   "another answer starts being written only while the others keep at least this speed each; it waits its turn otherwise (default: 25)")
     p.add_argument("--slots", type=int, default=None, metavar="N", help="Formic V2 Flash (serve): conversations kept on the GPU at once: "
                    "the main one and N - 1 smaller ones (default: 2). Others wait in host memory, see --park-gb")
     p.add_argument("--slot-ctx", type=int, default=None, metavar="TOKENS", help="Formic V2 Flash (serve): context of each extra conversation "
                    "on the GPU (default: a fraction of the free VRAM, at most 32,768)")
     p.add_argument("--park-gb", type=float, default=None, help="Formic V2 Flash (serve): host memory for the conversations waiting for "
-                   "a place on the GPU, kept whole so that they are not read again (default: a quarter of the free memory; 0: off)")
+                   "a place on the GPU, kept whole so that they are not read again (default: part of the free memory; 0: off)")
     p.add_argument("--park-dir", default=None, metavar="DIR", help="Formic V2 Flash (serve): directory where waiting conversations go "
-                   "when --park-gb is full (default: none, they are forgotten and read again when they come back)")
+                   "when --park-gb is full (default: beside the n-gram table when FORMIC_Q4_PLE_TABLE puts it on a fast disk, else none: "
+                   "they are forgotten and read again when they come back)")
+    p.add_argument("--think-guard", default=None, choices=["on", "off"], help="Formic V2 Flash: keep a reasoning from going in circles or up to the limit "
+                   "without an answer; a healthy reasoning is not changed (default: on)")
+    p.add_argument("--think-budget", type=int, default=None, metavar="TOKENS", help="Formic V2 Flash: longest reasoning, then the answer is written "
+                   "(0: no limit; default: 16384 for a request with tools, else none; a request can set its own with thinking_budget)")
     p.add_argument("--test-layers", type=int, default=None, help=argparse.SUPPRESS)          # tests only: truncated graph (V2 Flash)
     p.add_argument("-v", "--verbose", action="store_true", help="show the engine's own log (placement, kernels, context)")
 
@@ -84,11 +92,25 @@ def _spec(a):
 
 
 class _Log:
-    """The engine's own lines: printed with --verbose, kept otherwise (shown if the load fails)."""
-    def __init__(self, verbose): self.verbose = verbose; self.lines = []
+    """The engine's own lines: printed with --verbose, kept otherwise (shown if the load fails). file: also written there, with
+    the time (formic serve): five files of 4 MB at most, the oldest is dropped. Never what was asked nor answered."""
+    def __init__(self, verbose, file=None):
+        self.verbose = verbose; self.lines = []; self.file = None; self.path = None
+        if not file: return
+        import logging, logging.handlers
+        class Quiet(logging.handlers.RotatingFileHandler):
+            def handleError(self, record): pass                   # (a full disk, a file held by another program: the server goes on)
+        try:
+            os.makedirs(os.path.dirname(os.path.abspath(file)), exist_ok=True); h = Quiet(file, maxBytes=4_000_000, backupCount=4, encoding="utf-8")
+        except OSError as ex: print(f"[log] {file} cannot be written: {ex}", file=sys.stderr); return
+        h.setFormatter(logging.Formatter("%(asctime)s %(message)s")); self.file = logging.Logger("formic.serve"); self.file.addHandler(h); self.path = file
+    def note(self, s):
+        """to the file only"""
+        if self.file is not None: self.file.info("%s", str(s).strip()[:2000])
     def __call__(self, s):
-        self.lines.append(str(s))
+        self.lines.append(str(s)); del self.lines[:-2000]
         if self.verbose: print(s, file=sys.stderr, flush=True)
+        self.note(s)
     def dump(self):
         if not self.verbose:
             for l in self.lines[-25:]: print("  | " + l[:300], file=sys.stderr)
@@ -108,12 +130,15 @@ def _load(a, con, log, spec=None):
 
 # ------------------------------------------------------------------------------------------------ serve
 def cmd_serve(a):
-    con = Console(); log = _Log(a.verbose)
+    con = Console(); a.group = True                        # (several requests answered at once, formic/api/q4_multi.py: --parallel off for one at a time)
     try:                                                   # the port first: nobody wants to learn it is taken after the load
         s = socket.socket(socket.AF_INET6 if ":" in a.host else socket.AF_INET); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind((a.host, a.port)); s.close()
     except OSError as ex:
         raise StoreError(f"cannot listen on {a.host}:{a.port} ({ex.strerror or ex}): another program uses this port? Try --port {a.port + 1}") from None
     key = a.api_key or os.environ.get("FORMIC_API_KEY") or None
+    where = a.log_file or os.path.join(store.home(), "logs", f"serve-{a.port}.log"); log = _Log(a.verbose, None if where.lower() == "off" else where)
+    from . import __version__
+    log.note(f"[start] formic {__version__}, port {a.port}, " + " ".join(f"{k}={getattr(a, k)}" for k in ("ctx", "slots", "parallel", "min_speed", "park_gb", "park_dir", "experts", "think_guard") if getattr(a, k, None) not in (None, "")))
     if a.host not in ("127.0.0.1", "localhost", "::1") and not key:
         con.say(f"Warning: listening on {a.host} without an API key: anyone who reaches this port can use the model. Add --api-key <key>.")
     if a.tune: con.say("This machine is tuned before serving if it has no profile yet (Formic V2 Flash; 5 to 20 minutes, once).")
@@ -139,10 +164,11 @@ def cmd_serve(a):
         if not cur.summary.get("tuned", True) and a.test_layers is None:
             lines.append("Tip: `formic tune` measures the fastest settings for this machine once (5 to 20 minutes, a few percent faster).")
         elif cur.summary.get("profile_note"): lines.append("Tip: " + cur.summary["profile_note"] + ".")
-        lines.append("Press Ctrl+C to stop.")
+        if log.path: lines.append(f"Speeds and errors are kept in {log.path} (--log-file off: no file).")
+        lines.append("Press Ctrl+C to stop."); log.note(f"[ready] {cur.model.title}, loaded in {fmt_time(cur.summary['load_seconds'])}")
         con.say("\n".join(lines))
     srv = argparse.Namespace(host=a.host, port=a.port, api_key=key, stats_file=a.stats_file, keepalive=a.keepalive, lang="en",
-                             request_log=not a.quiet, access_log=a.verbose, on_ready=ready)
+                             request_log=not a.quiet, access_log=a.verbose, on_ready=ready, note=log.note)
     return serve(srv, host=host)
 
 
@@ -516,6 +542,12 @@ def cmd_bench(a):
 
 
 # ------------------------------------------------------------------------------------------------ doctor
+def tensor_cores(name):
+    """An NVIDIA card that has them: the RTX ones and the T4 (sm_75), every later one. The GTX 16 and T400 to T1200 are of the same generation without them."""
+    import re
+    return not re.search(r"GTX|GT \d|MX\d|\bT\d{3,4}\b|\bP\d{3,4}\b", name)
+
+
 def cmd_doctor(a):
     import ctypes, ctypes.util, platform
     from . import planner
@@ -549,9 +581,10 @@ def cmd_doctor(a):
     if g:
         for i, x in enumerate(g):
             v = x["vram_total_mib"] / 1024
-            fits = [n for n, need in (("formic-v2-flash", 23), ("formic-v1", 15), ("formic-v1.5", 11)) if v >= need]
-            text = f"{x['name']}, {v:.0f} GB, driver {x['driver']} -- " + (f"full speed for {', '.join(fits)}" if fits else "small card: every model runs, slowly")
+            fits = [n for n, need in (("formic-v2-flash", 23), ("formic-muse-1.5", 19), ("formic-v1", 15), ("formic-muse-1.5-mini", 11), ("formic-v1.5", 11)) if v >= need]
+            text = f"{x['name']}, {v:.0f} GB, driver {x['driver']} -- " + (f"full speed for {', '.join(fits)}" if fits else "part of the model stays in the memory of the computer: slower")
             if x.get("gpu_cores"): text = f"{x['name']}, {x['gpu_cores']} GPU cores, {x['vram_total_mib'] * 2 ** 20 / 1e9:.0f} GB of unified memory for the GPU, {x['driver']} -- " + (f"every expert on the GPU for {', '.join(fits)}" if fits else "part of the experts in a more compact format or off the GPU")
+            if sys.platform != "darwin" and not tensor_cores(x["name"]): text += "; no Tensor Cores: prompts are read slowly, and Formic Muse does not run"
             line(f"GPU {i}", True if v >= 23 else None, text)
     else:
         line("GPU", None, "no Metal GPU found (engine core built without its Metal backend?)" if sys.platform == "darwin" else "no NVIDIA GPU found (no CUDA driver, or no card)",
@@ -615,6 +648,8 @@ def build_parser():
     p.add_argument("--model-id", default=None, help="name the loaded model is served as (default: its name, e.g. formic-v2-flash)")
     p.add_argument("--tune", action="store_true", help="Formic V2 Flash: tune this machine before serving if it has no profile yet (5 to 20 minutes, once)")
     p.add_argument("--stats-file", default=None, help="append one JSON line per request (tokens, times, speed)")
+    p.add_argument("--log-file", default=None, metavar="FILE|off", help="speeds, waiting times and errors of the server, without what was asked or answered "
+                   "(default: logs/serve-<port>.log in the Formic folder, 20 MB at most)")
     p.add_argument("--keepalive", type=float, default=10.0, help=argparse.SUPPRESS)
     p.add_argument("-q", "--quiet", action="store_true", help="no line per request"); p.set_defaults(fn=cmd_serve)
     p = sub.add_parser("chat", help="talk to a model in the terminal"); _model_args(p, True); _engine_args(p); _gen_args(p); p.set_defaults(fn=cmd_chat)

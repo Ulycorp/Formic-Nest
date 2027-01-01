@@ -3,6 +3,7 @@
 import json
 import os
 import sys
+import time
 import numpy as np
 from .types import EngineError
 from .output import InklingOutput, RawOutput
@@ -55,17 +56,20 @@ class InkBackend:
         if os.path.exists(os.path.join(pkg, "aux.tokenizer.json")):
             from ..ink.chat import InkChat
             self.chat = InkChat(pkg)
-        self.m = InkModel(pkg, cache, threads=threads, fastview=True, fk=bool(o.pop("fk", False)))
-        self.placement = None; self.dspark = None
-        budget_gb = float(o.pop("budget_gb", 0.0) or 0.0)
+        # chunk: rows of the sliding rings beyond their window (256: the block reading of the prompts stores 256 tokens at a time)
+        self.m = InkModel(pkg, cache, threads=threads, fastview=True, fk=bool(o.pop("fk", False)),
+                          chunk=256 if backend in ("cuda", "auto") and sys.platform != "darwin" else 64)
+        self.placement = None; self.dspark = None; self.m.vram_limit = float(o.pop("vram_gb", 0.0) or 0.0) * 1e9
+        budget_gb = float(o.pop("budget_gb", 0.0) or 0.0); long_ctx = int(o.pop("grow_ctx", 0) or 0)      # context to take when it costs nothing until it is used
         if backend in ("cuda", "metal", "auto"):
             try:
                 if budget_gb <= 0:
                     # W4: room for the conversation slots of a batch (max_batch states + the pass owner), not only one state
-                    nb = max(1, int(o.get("max_batch", 1) or 1)); extra = 0.0
-                    if nb > 1:
-                        extra = nb * self.m.state_vram_bytes(self.max_ctx) + 2 * self.m.state_vram_bytes(self.max_ctx)
-                    self.placement = self.m.gpu_auto(self.max_ctx, margin=0.5e9 + extra)
+                    nb = max(1, int(o.get("max_batch", 1) or 1))
+                    if long_ctx > self.max_ctx and nb == 1:
+                        self.m.gpu_init(0)
+                        if self.m.context_grows(): self.max_ctx = long_ctx
+                    self.placement = self.m.gpu_auto(self.max_ctx, margin=0.5e9, states=nb + 2 if nb > 1 else 1)
                 else:
                     self.m.gpu_setup(budget_gb * 1e9, o.pop("f1x4", "all")); self.placement = dict(placement="f1x4", budget=budget_gb * 1e9)
             except Exception as ex:
@@ -91,10 +95,18 @@ class InkBackend:
             self.m.dspark_setup(ds); self.dspark = ds
         self.spec_default = o.pop("speculation", "off")
         self.spec_max = o.pop("spec_max", None)
-        o.pop("max_batch", None); o.pop("batch_rows", None); o.pop("profile", None)     # engine-level options (W4 scheduler)
+        batch = int(o.pop("max_batch", 1) or 1); o.pop("batch_rows", None); o.pop("profile", None)     # engine-level options (W4 scheduler)
         # W3 prefix cache (host snapshots of states): budget in MB, 0 = off (default until measured on the target machine)
         from .prefix import PrefixCache
         self.pcache = PrefixCache(float(o.pop("prefix_cache_mb", 0) or 0) * 1e6, min_tokens=int(o.pop("prefix_min_tokens", 32)))
+        # one conversation on the card at a time: resume points, the others wait in host memory (formic/api/ink_conv.py); 0: off
+        self.conv = None; pk = o.pop("park_gb", None); resume = bool(o.pop("resume", True))
+        if self.placement is not None and resume and not self.pcache.enabled() and not self.kv_paged and batch <= 1 and sys.platform != "darwin":
+            from .ink_conv import InkConversations
+            if pk is None:
+                from .. import planner
+                pk = min(8.0, 0.25 * (planner.memory()[1] or 0) / 1e9)
+            self.conv = InkConversations(self.m, float(pk) * 1e9)
         if o:
             raise EngineError(f"unknown Inkling load options: {sorted(o)}")
         self.eos = set(self.chat.eos) if self.chat else {InklingOutput.END_TURN}
@@ -125,6 +137,7 @@ class InkBackend:
     def release_session(self, sess):
         if sess in self.sessions:
             self.sessions.remove(sess)
+        if self.conv: self.conv.forget(sess)
         sess.st.free()
 
     def ctx(self):
@@ -221,9 +234,6 @@ class InkBackend:
     def prepare_state(self, req, sess, ids, snapshots=True):
         """bring the slot's state to the longest usable prefix of ids (live state, prefix cache) and snapshot on the way (W3);
         -> (tokens still to feed, how, tokens reused)"""
-        if len(ids) + req.max_tokens > self.max_ctx:
-            raise EngineError(f"prompt ({len(ids)} tokens) + max_tokens ({req.max_tokens}) > ctx {self.max_ctx}: refusing to truncate",
-                              code="context_length_exceeded")
         # reuse the state when the new prompt extends what was fed (multi-turn); otherwise the longest cached prefix (W3), else
         # start over
         live = ids[:len(sess.fed)] == sess.fed and len(ids) > len(sess.fed)
@@ -257,8 +267,31 @@ class InkBackend:
         ids = self.render(req)
         mm = self._mm
         parser = self.output_parser(req)
-        new, how, reused = self.prepare_state(req, sess, ids, snapshots=mm is None)
+        t_read = 0.0; room = self.max_ctx - len(ids)      # the answer goes up to the end of the context
+        if room < 1:
+            raise EngineError(f"prompt ({len(ids)} tokens) longer than the context ({self.max_ctx} tokens): refusing to truncate", code="context_length_exceeded")
+        max_new = min(req.max_tokens, room)
+        if self.conv is not None:
+            t0 = time.time(); reused, common, how = self.conv.place(sess, ids)
+            if mm is None:                              # read all but the last token here (the images go through the loop below)
+                last = [t0]
+
+                def progress(done):
+                    if time.time() - last[0] >= 1.0:
+                        last[0] = time.time(); on_events([dict(kind="progress", data=dict(total=len(ids), cache=reused, processed=done, time_ms=int(1e3 * (last[0] - t0))))])
+                try:
+                    self.conv.read(sess, ids, len(ids) - 1, common, cancelled, progress)
+                except RuntimeError as ex:
+                    self.conv.drop(sess); raise EngineError(str(ex), "server_error")
+            new = ids[len(sess.fed):]; t_read = time.time() - t0
+        else:
+            new, how, reused = self.prepare_state(req, sess, ids, snapshots=mm is None)
+        n_read = len(ids) - reused
         real_new = mm["real"][len(ids) - len(new):] if mm else new
+        if cancelled() and len(new) > 1:                # stopped while its prompt was read
+            parser = self.output_parser(req); parser.finish()
+            return [], dict(prompt_tokens=len(ids), prefix_reused=reused, prefix_mode=how, prefill_tokens=len(sess.fed) - reused, prefill_s=t_read, ttft_s=t_read,
+                            generated=0, gen_s=0.0, decode_tok_s=0.0, speculation=None, prompt_ids=ids), "cancelled", parser
         s = req.sampling
         temp = 0.0 if (s.greedy or s.temperature == 0) else (1.0 if s.temperature is None else float(s.temperature))
         top_p = 1.0 if s.top_p is None else float(s.top_p)
@@ -268,7 +301,7 @@ class InkBackend:
         drafter = None; gpu = self.placement is not None
         if spec in ("ngram", "dspark") and gpu:
             if sess.policy is None:
-                mx = self.spec_max or int(os.environ.get("FORMIC_INK_SPEC_MAX", "7" if spec == "dspark" else "8"))
+                mx = self.spec_max or int(os.environ.get("FORMIC_INK_SPEC_MAX", "7" if spec == "dspark" else "5"))
                 sess.policy = SpecPolicy(max_draft=mx)
             if spec == "dspark":
                 if not self.dspark:
@@ -276,7 +309,8 @@ class InkBackend:
                 from ..ink.dspark import DSparkDrafter
                 drafter = DSparkDrafter(self.m, sess.st)
             else:
-                drafter = NgramDrafter()
+                if getattr(sess, "ngram", None) is None: sess.ngram = NgramDrafter()
+                drafter = sess.ngram
         eos = set(self.eos) | set(req.stop_token_ids or [])
         lp, lps = self.processor(req, ids), None
         if s.logprobs:
@@ -291,13 +325,13 @@ class InkBackend:
         try:
             if mm:                                      # image vectors for the tokens of the prefill pass
                 self.m.mm_arm(mm["rows"], mm["map"][len(ids) - len(new):])
-            out, stt = generate(self.m, sess.st, real_new, mm["real"] if mm else ids, req.max_tokens, temp, top_p, sess.rng, eos, gpu, stream=stream,
+            out, stt = generate(self.m, sess.st, real_new, mm["real"] if mm else ids, max_new, temp, top_p, sess.rng, eos, gpu, stream=stream,
                                 drafter=drafter, policy=sess.policy if drafter else None,
                                 should_stop=lambda: parser.stopped or cancelled(), lp=lp, logprobs=lps,
                                 top_k=int(s.top_k or 0), min_p=float(s.min_p or 0.0),
                                 on_prefill=(lambda: self.m.mm_disarm()) if mm else None)
         except RuntimeError as ex:
-            sess.st.reset(); sess.fed = []
+            self.conv.drop(sess) if self.conv else sess.st.reset(); sess.fed = []
             raise EngineError(str(ex), "server_error")
         finally:
             if mm:
@@ -314,8 +348,8 @@ class InkBackend:
             finish = "tool_calls" if parser.calls else "stop"
         else:
             finish = "length"
-        st = dict(prompt_tokens=len(ids), prefix_reused=reused, prefix_mode=how, prefill_tokens=len(new), prefill_s=stt["prefill_s"],
-                  ttft_s=stt["prefill_s"], generated=len(out), gen_s=stt["decode_s"], decode_tok_s=stt["decode_tok_s"],
+        st = dict(prompt_tokens=len(ids), prefix_reused=reused, prefix_mode=how, prefill_tokens=n_read, prefill_s=stt["prefill_s"] + t_read,
+                  ttft_s=stt["prefill_s"] + t_read, generated=len(out), gen_s=stt["decode_s"], decode_tok_s=stt["decode_tok_s"],
                   speculation=dict(mode=spec, passes=stt["passes"], verify_passes=stt["verify_passes"], drafted=stt["drafted"],
                                    accepted=stt["accepted"]) if drafter is not None else None,
                   prompt_ids=ids)
@@ -361,6 +395,7 @@ class InkBackend:
     def load_state(self, sess, h):
         if h.get("model") != "inkling":
             raise EngineError("load_state: handle of another model")
+        if self.conv: self.conv.forget(sess)             # its resume points belong to the text it held before
         self.m.restore(sess.st, h["snap"]); sess.fed = list(h["fed"])
 
     def _snap_prompt(self, pc, sess, ids):
@@ -372,6 +407,7 @@ class InkBackend:
 
     def reset(self, sess=None):
         for s in ([sess] if sess else self.sessions):
+            if self.conv: self.conv.drop(s)
             s.st.reset(); s.fed = []
 
     def info(self):
@@ -379,6 +415,7 @@ class InkBackend:
                     sessions=len(self.sessions), dspark=bool(self.dspark), prefix_cache=self.pcache.info())
 
     def close(self):
+        if self.conv: self.conv.close()
         try:
             self.m.close()
         except Exception:

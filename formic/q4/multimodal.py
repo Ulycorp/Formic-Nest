@@ -286,6 +286,8 @@ class Multimodal:
     def __init__(self, model, tok, model_dir, max_pixels=None, cache_images=32, log=None):
         self.m, self.tok = model, tok; self.proc = ImageProcessor(model_dir, max_pixels); self.log = log or (lambda *a: None)
         self.cache = OrderedDict(); self.cache_images = int(cache_images); self.vision_s = 0.0; self.vision_tokens = 0
+        import threading
+        self.lock = threading.Lock()
 
     def has_media(self, messages):
         for m in messages or []:
@@ -338,15 +340,22 @@ class Multimodal:
         pos3, rdelta = mm_positions(types, [im["grid"] for im in images], merge)
         return Prompt(out, keys, pos3, rdelta, images)
 
-    def features(self, im):
-        k = im["key"]
-        if k in self.cache:
-            self.cache.move_to_end(k); return self.cache[k]
+    def cached(self, im):
+        """whether the features of an image are at hand"""
+        if "f" in im: return True
+        with self.lock:
+            f = self.cache.get(im["key"])
+            if f is None: return False
+            self.cache.move_to_end(im["key"]); im["f"] = f; return True
+
+    def features(self, im, gpu=None):
+        """the visual tokens of an image (kept for the next requests). gpu: Q4Model.vision_forward"""
+        if self.cached(im): return im["f"]
         import time
-        t0 = time.perf_counter(); f = self.m.vision_forward(im["patches"], [im["grid"]]); self.vision_s += time.perf_counter() - t0; self.vision_tokens += f.shape[0]
-        self.cache[k] = f
-        while len(self.cache) > self.cache_images:
-            self.cache.popitem(last=False)
+        t0 = time.perf_counter(); f = self.m.vision_forward(im["patches"], [im["grid"]], gpu); im["f"] = f
+        with self.lock:
+            self.vision_s += time.perf_counter() - t0; self.vision_tokens += f.shape[0]; self.cache[im["key"]] = f
+            while len(self.cache) > self.cache_images: self.cache.popitem(last=False)
         return f
 
     def arm(self, S, prompt, p0):

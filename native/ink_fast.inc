@@ -19,7 +19,7 @@ extern "C" __global__ void __launch_bounds__(256) ink_msg3_a(MsgP3 q) {
     const int t = blockIdx.x, half = blockIdx.y, H = p.H;
     const float* x = (half == 0 ? p.h : p.m) + (size_t)t * H;
     __shared__ float xs[4096]; __shared__ float rs;
-    for (int i = threadIdx.x; i < H; i += blockDim.x) xs[i] = x[i];
+    ld_sh(x, xs, H);
     __syncthreads();
     if (threadIdx.x < 32) { const float r = rinv(wss32(xs, H, threadIdx.x), H, p.eps); if (threadIdx.x == 0) rs = r; }
     __syncthreads();
@@ -30,29 +30,25 @@ extern "C" __global__ void __launch_bounds__(256) ink_msg3_b(MsgP3 q) {
     const MsgP& p = q.g[blockIdx.z];
     const int t = blockIdx.x, lane = threadIdx.x & 31, r = blockIdx.y * 8 + (threadIdx.x >> 5);
     if (r >= p.R) return;
-    const float d = cdot_w<float>(p.down + (size_t)r * 2 * p.H, p.tmp + (size_t)t * 2 * p.H, 2 * p.H, lane);
+    const float d = cdot_w<MGT>(p.down + (size_t)r * 2 * p.H, p.tmp + (size_t)t * 2 * p.H, 2 * p.H, lane);
     if (lane == 0) p.gd[(size_t)t * p.R + r] = rr(d, p.flow);
 }
-extern "C" __global__ void __launch_bounds__(256) ink_msg3_c(MsgP3 q) {
-    const MsgP& p = q.g[blockIdx.z];
-    const int t = blockIdx.x, H = p.H, lane = threadIdx.x & 31;
-    __shared__ float gd[128];
-    for (int r = threadIdx.x; r < p.R; r += blockDim.x) gd[r] = p.gd[(size_t)t * p.R + r];
-    __syncthreads();
-    const int i = blockIdx.y * 8 + (threadIdx.x >> 5); if (i >= H) return;
-    const float f = ink_tanhf(cdot_w<float>(p.fg + (size_t)i * p.R, gd, p.R, lane)), g = ink_tanhf(cdot_w<float>(p.mg + (size_t)i * p.R, gd, p.R, lane));
-    if (lane) return;
-    const float hv = p.h[(size_t)t * H + i], mv = p.m[(size_t)t * H + i];
-    p.out[(size_t)t * H + i] = __fadd_rn(__fmul_rn(__fsub_rn(1.0f, f), hv), __fmul_rn(g, mv));
-}
+extern "C" __global__ void __launch_bounds__(256) ink_msg3_c(MsgP3 q) { msg_c_body(q.g[blockIdx.z], blockIdx.x, blockIdx.y * 128); }
 
 // ---- block residual body shared by A2 / A4 (= ink_bar): normed states in tmp, scores, softmax; the caller writes the outputs
 __device__ __forceinline__ void bar_scores(const BarP& p, const float* Q, int t, float* tmp, float (*sc)[16]) {
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nw = blockDim.x >> 5, n = p.ns + 1, H = p.H;
     for (int j = warp; j < n; j += nw) {
         const float* x = (j < p.ns ? p.st[j] : p.part) + (size_t)t * H;
-        const float r = rinv(wss32(x, H, lane), H, 1e-6f);
-        for (int i = lane; i < H; i += 32) tmp[(size_t)j * H + i] = __fmul_rn(x[i], r);
+        const float r = rinv(wss32(x, H, lane), H, 1e-6f); int i = lane;
+        for (; i + 8 * 32 <= H; i += 8 * 32) {
+            float v[8];
+#pragma unroll
+            for (int k = 0; k < 8; k++) v[k] = x[i + 32 * k];
+#pragma unroll
+            for (int k = 0; k < 8; k++) tmp[(size_t)j * H + i + 32 * k] = __fmul_rn(v[k], r);
+        }
+        for (; i < H; i += 32) tmp[(size_t)j * H + i] = __fmul_rn(x[i], r);
     }
     __syncthreads();
     for (int k = warp; k < p.nq * n; k += nw) {
@@ -78,12 +74,17 @@ extern "C" __global__ void __launch_bounds__(1024) ink_bar_m(BarMP m) {
     float* tmp = p.tmp + ((size_t)l * gridDim.x + t) * 8 * H;
     __shared__ float sc[4][16];
     bar_scores(p, p.Q + (size_t)l * 4 * H, t, tmp, sc);
-    for (int i = threadIdx.x; i < H; i += blockDim.x)
+    for (int i = threadIdx.x; i < H; i += blockDim.x) {
+        float v[8];
+#pragma unroll
+        for (int j = 0; j < 8; j++) v[j] = j < n ? tmp[(size_t)j * H + i] : 0.f;
         for (int q = 0; q < p.nq; q++) {
             float o = 0.f;
-            for (int j = 0; j < n; j++) o = __fadd_rn(o, __fmul_rn(sc[q][j], tmp[(size_t)j * H + i]));
+#pragma unroll
+            for (int j = 0; j < 8; j++) if (j < n) o = __fadd_rn(o, __fmul_rn(sc[q][j], v[j]));
             p.out[0][(size_t)(l * 4 + q) * m.ostride + (size_t)t * H + i] = o;
         }
+    }
 }
 // ---- A4: block residual (nq <= 3) + RMSNorm of each output (= ink_bar then ink_rmsr); H <= 3072. A5a (T = 1 only):
 // cx != 0 -> first the post-attention short conv (= ink_pconv mode 0), its output written to cres = the partial state
@@ -202,7 +203,17 @@ __device__ __forceinline__ float attn_score(const AttnP& p, const float* qsh, co
     const size_t ko = kv_row(p.pt, p.psh, p.cap, kp) * KD + (size_t)g * p.hd;
     const float dq = p.kv16 ? cdot_kv(qsh, (const u16*)p.kc + ko, p.hd, 1) : cdot_kv(qsh, p.kc + ko, p.hd, 0);
     float s = rr(__fmul_rn(rr(dq, p.flow), p.scale), p.flow);
-    if (d < p.E) { float bb = 0.f; for (int r = 0; r < p.dr; r++) bb = __fadd_rn(bb, __fmul_rn(rs[r], p.proj[(size_t)r * p.E + d])); s = rr(__fadd_rn(s, rr(bb, p.flow)), p.flow); }
+    if (d < p.E) {
+        float bb = 0.f;
+        if (p.dr == 16) {
+            float a[16], b[16];
+#pragma unroll
+            for (int r = 0; r < 16; r++) { a[r] = rs[r]; b[r] = p.proj[(size_t)r * p.E + d]; }
+#pragma unroll
+            for (int r = 0; r < 16; r++) bb = __fadd_rn(bb, __fmul_rn(a[r], b[r]));
+        } else for (int r = 0; r < p.dr; r++) bb = __fadd_rn(bb, __fmul_rn(rs[r], p.proj[(size_t)r * p.E + d]));
+        s = rr(__fadd_rn(s, rr(bb, p.flow)), p.flow);
+    }
     return s;
 }
 // value block kb (keys kb*128 .. +127 of the query's range) of channel i: sum in key order, 8 values read ahead
@@ -228,15 +239,15 @@ __device__ __forceinline__ float attn_vblock(const AttnP& p, const float* S, int
         }
         return s;
     }
-    for (; j + 8 <= j1; j += 8) {
-        float v[8], pr[8];
+    for (; j + 16 <= j1; j += 16) {
+        float v[16], pr[16];
 #pragma unroll
-        for (int u = 0; u < 8; u++) {
+        for (int u = 0; u < 16; u++) {
             v[u] = p.kv16 ? ldw((const u16*)p.vc + vo, (int)((size_t)slot * KD)) : p.vc[vo + (size_t)slot * KD];
             pr[u] = S[j + u]; if (++slot == p.cap) slot = 0;
         }
 #pragma unroll
-        for (int u = 0; u < 8; u++) s = __fadd_rn(s, __fmul_rn(pr[u], v[u]));
+        for (int u = 0; u < 16; u++) s = __fadd_rn(s, __fmul_rn(pr[u], v[u]));
     }
     for (; j < j1; j++) {
         const float v = p.kv16 ? ldw((const u16*)p.vc + vo, (int)((size_t)slot * KD)) : p.vc[vo + (size_t)slot * KD];
@@ -263,7 +274,15 @@ extern "C" __global__ void __launch_bounds__(1024) ink_attn_v(AttnP p) {
     __syncthreads();
     if (threadIdx.x < 32) {
         const int lane = threadIdx.x; float pl = 0.f;
-        for (int j = lane; j < nk; j += 32) pl = __fadd_rn(pl, S[j]);
+        int j = lane;
+        for (; j + 16 * 32 <= ((nk + 31) & ~31) && j + 15 * 32 < nk; j += 16 * 32) {
+            float v[16];
+#pragma unroll
+            for (int k = 0; k < 16; k++) v[k] = S[j + 32 * k];
+#pragma unroll
+            for (int k = 0; k < 16; k++) pl = __fadd_rn(pl, v[k]);
+        }
+        for (; j < nk; j += 32) pl = __fadd_rn(pl, S[j]);
         float den = 0.f;
         for (int k = 0; k < 32; k++) { const float v = __shfl_sync(0xffffffffu, pl, k); den = k == 0 ? v : __fadd_rn(den, v); }
         if (lane == 0) sden = __fadd_rn(den, fm_expf(__fsub_rn(sink, mx)));
@@ -376,4 +395,8 @@ static int ink_fast_bits() {
 // phase 1b (ink_group.inc): stages of the cp.async expert kernel, 0 = off (FORMIC_INK_FWP; fm_ink_set_fwp)
 static int g_ink_fwp = -1;
 static int ink_fwp_stages() { if (g_ink_fwp < 0) { const char* e = getenv("FORMIC_INK_FWP"); g_ink_fwp = e ? atoi(e) : 0; } return g_ink_fwp; }
-static int ink_attn_bucket(int end) { if (!(ink_fast_bits() & 32)) return 0; return end > g_ink_fast.split ? 2 : end > 512 ? 1 : 0; }
+static bool g_ink_ag = false;                       // attention by groups of heads (ink_attng.inc): bucket = 3 + k for ends up to 1024 << k
+static int ink_attn_bucket(int end) {
+    if (g_ink_ag) { int k = 0; while ((1024 << k) < end) k++; return 3 + k; }
+    if (!(ink_fast_bits() & 32)) return 0; return end > g_ink_fast.split ? 2 : end > 512 ? 1 : 0;
+}

@@ -93,12 +93,18 @@ extern "C" __global__ void ink_red_comb_g(RedCombGP q) {
 // fw_dec_esc, fw_prod<1, false> are called unchanged, blocks in ascending order, same escape bookkeeping as its `one`)
 // -> bit-identical. What changes: each warp streams the 1 152-byte pairs of its units (whole pairs, 16-byte cp.async)
 // through an S-deep ring in shared memory, S pairs ahead, across unit boundaries, so many more loads are in flight.
+#if __CUDA_ARCH__ >= 800
 __device__ __forceinline__ void cpa4(void* dst, const void* src) {
     const unsigned s = (unsigned)__cvta_generic_to_shared(dst);
     asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" :: "r"(s), "l"(src) : "memory");
 }
 __device__ __forceinline__ void cpa_commit() { asm volatile("cp.async.commit_group;\n" ::: "memory"); }
 template <int N> __device__ __forceinline__ void cpa_wait() { asm volatile("cp.async.wait_group %0;\n" :: "n"(N) : "memory"); }
+#else                                                      // RTX 20 and GTX 16: no cp.async, the same words by ordinary loads
+__device__ __forceinline__ void cpa4(void* dst, const void* src) { *(u32*)dst = *(const u32*)src; }
+__device__ __forceinline__ void cpa_commit() {}
+template <int N> __device__ __forceinline__ void cpa_wait() {}
+#endif
 struct FwpCur { const u32* tb; int pp, pe; };              // producer cursor: tile base, next pair, end pair (exclusive)
 __device__ __forceinline__ void fwp_unit_range(const MkP& p, int g, const u32*& tb, int& j0, int& j1) {
     const int k = g / p.nunits, u = g - k * p.nunits;

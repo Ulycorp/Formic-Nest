@@ -53,15 +53,25 @@ def sample_topk(v, ix, temperature, top_p, min_p, u):
     return sample_topk_p(v, ix, temperature, top_p, min_p, u)[0]
 
 
-def sample_topk_p(v, ix, temperature, top_p, min_p, u):
-    """sample_topk, and the probability of the token read (under the law it was read from)."""
+def topk_law(v, ix, temperature, top_p, min_p):
+    """(probabilities, tokens) a position is drawn from: softmax over the top-k, then the top-p nucleus, then min-p."""
     z = v.astype(np.float64) / temperature; p = np.exp(z - z[0]); p /= p.sum(); idx = ix
     if top_p < 1.0:
         c = np.cumsum(p); keep = min(int(np.searchsorted(c, top_p) + 1), len(p)); idx, p = idx[:keep], p[:keep] / p[:keep].sum()
     if min_p > 0:
         keep = p >= min_p * p[0]; idx, p = idx[keep], p[keep] / p[keep].sum()
+    return p, idx
+
+
+def read_law(p, idx, u):
+    """the token read at the uniform u on the cumulative probabilities, and its probability"""
     c = np.cumsum(p); c /= c[-1]; k = min(int(np.searchsorted(c, u, side="right")), len(idx) - 1)
     return int(idx[k]), float(p[k])
+
+
+def sample_topk_p(v, ix, temperature, top_p, min_p, u):
+    """sample_topk, and the probability of the token read (under the law it was read from)."""
+    return read_law(*topk_law(v, ix, temperature, top_p, min_p), u)
 
 
 # ---- Gumbel coupling of the drafts (FORMIC_SAMPLER=gumbel). A token is drawn as the argmax of log p + G over the candidates,
@@ -74,26 +84,67 @@ def sample_topk_p(v, ix, temperature, top_p, min_p, u):
 _GM1, _GM2 = np.uint64(0x9E3779B97F4A7C15), np.uint64(0xD1B54A32D192ED03)
 
 
-def _gumbel(key, i, toks):
-    """Gumbel noise of the tokens `toks` at position i of the generation `key` (splitmix64 of the three: no state, no order)"""
+def _uniform(key, i, toks):
+    """uniform noise in (0, 1) of the tokens `toks` at position i of the generation `key` (splitmix64 of the three: no state, no order)"""
     with np.errstate(over="ignore"):
         x = np.uint64(key) + np.uint64(i) * _GM1 + np.asarray(toks, dtype=np.uint64) * _GM2
         x = (x ^ (x >> np.uint64(30))) * np.uint64(0xBF58476D1CE4E5B9); x = (x ^ (x >> np.uint64(27))) * np.uint64(0x94D049BB133111EB); x ^= x >> np.uint64(31)
-    u = ((x >> np.uint64(11)).astype(np.float64) + 0.5) / 9007199254740992.0
-    return -np.log(-np.log(u))
+    return ((x >> np.uint64(11)).astype(np.float64) + 0.5) / 9007199254740992.0
+
+
+def _gumbel(key, i, toks):
+    """Gumbel noise of the tokens `toks` at position i of the generation `key`"""
+    return -np.log(-np.log(_uniform(key, i, toks)))
+
+
+def read_law_g(p, idx, key, i):
+    """the token of position i under the law (p, idx) by the Gumbel-max trick, and its probability"""
+    with np.errstate(divide="ignore"):
+        k = int(np.argmax(np.log(p) + _gumbel(key, i, idx)))
+    return int(idx[k]), float(p[k])
 
 
 def sample_topk_g(v, ix, temperature, top_p, min_p, key, i):
     """The token of position i drawn from the law of sample_topk by the Gumbel-max trick (noise _gumbel(key, i, token)), and its
     probability under that law."""
-    z = v.astype(np.float64) / temperature; p = np.exp(z - z[0]); p /= p.sum(); idx = ix
-    if top_p < 1.0:
-        c = np.cumsum(p); keep = min(int(np.searchsorted(c, top_p) + 1), len(p)); idx, p = idx[:keep], p[:keep] / p[:keep].sum()
-    if min_p > 0:
-        keep = p >= min_p * p[0]; idx, p = idx[keep], p[keep] / p[keep].sum()
-    with np.errstate(divide="ignore"):
-        k = int(np.argmax(np.log(p) + _gumbel(key, i, idx)))
-    return int(idx[k]), float(p[k])
+    return read_law_g(*topk_law(v, ix, temperature, top_p, min_p), key, i)
+
+
+class Drawing:
+    """How the tokens of one answer are drawn from the best logits of their rows (v decreasing, ix their tokens). Token i is always
+    read with the noise of its position: the output does not depend on the drafts. temperature <= 0: the best token of the row.
+    guard (formic.q4.think.ThinkGuard): what it says of a position: nothing most of the time; a token to write; or the probability
+    of closing the reasoning there -- the token is drawn as usual, then replaced by </think> with the probability that is missing.
+    The answer is therefore the one drawn without the guard, up to the point where its reasoning is closed."""
+
+    def __init__(self, temperature, top_p, min_p, rng, guard=None):
+        self.T, self.top_p, self.min_p, self.rng, self.guard = float(temperature), top_p, min_p, rng, guard; self.U = []
+        self.key2 = int(rng.bit_generator.state["state"]["state"]) & (2 ** 63 - 1) if guard is not None else 0      # the noise of the closings: from the seed, without a draw
+        self.key = int(rng.integers(0, 2 ** 63 - 1)) if self.T > 0 and sampler_kind() == "gumbel" else None      # (the Gumbel coupling: see sample_topk_g)
+
+    def plain(self, v, ix, i, said=None):
+        """the token of position i and its probability; said: what the guard answered for this row (None: nothing)"""
+        if isinstance(said, int): return said, 1.0
+        p, idx = topk_law(v, ix, self.T, self.top_p, self.min_p) if self.T > 0 else topk_law(v, ix, 1.0, 1.0, 0.0)
+        if self.T <= 0: k = int(np.argmax(p)); t, q = int(idx[k]), float(p[k])
+        elif self.key is not None: t, q = read_law_g(p, idx, self.key, i)
+        else:
+            while len(self.U) <= i: self.U.append(float(self.rng.random()))
+            t, q = read_law(p, idx, self.U[i])
+        if said is None or t == self.guard.CLOSE: return t, q
+        w = np.flatnonzero(idx == self.guard.CLOSE); have = float(p[w[0]]) if len(w) else 0.0
+        if have < said and _uniform(self.key2, i, 0) < (said - have) / (1.0 - have): return self.guard.CLOSE, said
+        return t, q * (1.0 - max(said, have)) / max(1e-9, 1.0 - have)
+
+    def token(self, v, ix, i):
+        """a token of the answer (once per position, in order)"""
+        g = self.guard
+        if g is None or not g.open: return self.plain(v, ix, i)[0]
+        t = self.plain(v, ix, i, g.row(v, ix))[0]; g.push(t); return t
+
+    def draft(self, v, ix, i):
+        """the first draft of position i, and its probability: the law of the token itself, nothing remembered"""
+        g = self.guard; return self.plain(v, ix, i, g.row(v, ix, real=False) if g is not None and g.open else None)
 
 
 class ContextLookup:
@@ -128,23 +179,16 @@ def sampler_kind():
     return v if v in ("gumbel", "rank") else ("gumbel" if sys.platform == "darwin" else "rank")
 
 
-def _generation_topk(m, S, new_in, max_new, temperature, top_p, top_k, min_p, rng, depth, stop, on_token, draft_fn, cut, room, cancel=None, draft_min_prob=0.0, drafter=None, context=None):
+def _generation_topk(m, S, new_in, max_new, temperature, top_p, top_k, min_p, rng, depth, stop, on_token, draft_fn, cut, room, cancel=None, draft_min_prob=0.0, drafter=None, context=None, guard=None):
     """Sampled decoding with 0 < top_k <= TOPK_DEVICE: the engine returns the top_k best logits of each row (selected on the
     device), the tokens are drawn here. Token i of the output is always sample_topk(its row, U[i]) with U[i] the i-th uniform
     of the generator: the output does not depend on the drafts. The drafts are drawn from the MTP block's top-k with the
     uniform of their position. draft_min_prob > 0 (adaptive depth): a further draft is chained only while the product of
     the probabilities the MTP block gave to the drafts drawn so far stays above it -- a doubtful draft is not built on.
     drafter (formic.q4.dflash.Drafter): the drafts come from it instead (up to `depth`, at most 7), each drawn from its selector
-    with the uniform of its position -- the same coupling, the same exactness."""
-    U = []
-    if sampler_kind() == "gumbel":                           # (the Gumbel coupling: see sample_topk_g)
-        gkey = int(rng.integers(0, 2 ** 63 - 1))
-        def draw_p(v, ix, i): return sample_topk_g(v, ix, temperature, top_p, min_p, gkey, i)
-    else:
-        def draw_p(v, ix, i):
-            while len(U) <= i: U.append(float(rng.random()))
-            return sample_topk_p(v, ix, temperature, top_p, min_p, U[i])
-    def draw(v, ix, i): return draw_p(v, ix, i)[0]
+    with the uniform of its position -- the same coupling, the same exactness.
+    guard (formic.q4.think.ThinkGuard): see Drawing. temperature <= 0 (the greedy decoding of a guarded reasoning): the best token."""
+    D = Drawing(temperature, top_p, min_p, rng, guard); draw_p, draw, draft = D.plain, D.token, D.draft
     def drafts(row0, toks, base):
         """MTP entries of the rows whose next tokens are toks; then up to `depth` drafts of the tokens base, base + 1, ..."""
         if drafter is not None:
@@ -154,7 +198,7 @@ def _generation_topk(m, S, new_in, max_new, temperature, top_p, top_k, min_p, rn
         if lk is not None: lk.extend(toks)
         S.ple_prefetch([toks[-1]])                       # the rows of the next pass come from the disk while the drafts are computed
         if depth <= 0: S.spec_feed(row0, toks, 0); return []
-        t, joint = draw_p(*S.topk_feed(row0, toks, top_k), base); d = [t]; S.ple_prefetch([toks[-1], t], 1)
+        t, joint = draft(*S.topk_feed(row0, toks, top_k), base); d = [t]; S.ple_prefetch([toks[-1], t], 1)
         if lk is not None:
             # the context continues the same way as the MTP block's first draft: its next tokens are taken as the drafts (up to 7,
             # what a pass holds), instead of chaining the block on itself
@@ -210,29 +254,43 @@ def run_generation(m, S, new_in, max_new, *args, **kw):
     return out, st, fed
 
 
-def _run_generation(m, S, new_in, max_new, temperature=0.0, top_p=1.0, top_k=0, min_p=0.0, seed=None, depth=1, stop=(), on_token=None, draft_fn=None, cancel=None, draft_min_prob=0.0, drafter=None, context=None):
+def _run_generation(m, S, new_in, max_new, temperature=0.0, top_p=1.0, top_k=0, min_p=0.0, seed=None, depth=1, stop=(), on_token=None, draft_fn=None, cancel=None, draft_min_prob=0.0, drafter=None, context=None, guard=None):
     """The decoding loop on a model and a state (formic.q4.native): feed new_in, then generate up to max_new tokens.
     Greedy (temperature <= 0) or sampled; with the MTP block, `depth` drafts are verified per pass: a pass on [next token]
     + drafts gives the logits of every position, the tokens are chosen row after row (argmax, or one draw of the generator
     per row) and a draft is kept only if it is the token chosen for its position -- so the tokens, and the draws, are those
     of the decode without drafts. draft_fn (tests): replaces the drafts, called with the tokens generated so far.
+    guard (formic.q4.think.ThinkGuard): keeps the reasoning from going on for ever; it changes nothing as long as it does not.
     Returns (tokens, stats, the generated tokens that were fed to the state)."""
     stop = set(stop or ()); depth = depth if (m.mtp_on or drafter is not None) else 0; greedy = temperature <= 0; rng = np.random.default_rng(seed)
     out = []; fed = []; passes = drafted = accepted = 0
     cut = lambda d: d[:next((i + 1 for i, t in enumerate(d) if t in stop), len(d))]        # nothing is fed after a stop token
     room = lambda: max(0, S.max_ctx - S.pos - 2)
+    if guard is not None and not guard.open: guard = None
     if not greedy and 0 < top_k <= TOPK_DEVICE and top_k <= m.vocab:
-        return _generation_topk(m, S, new_in, max_new, temperature, top_p, top_k, min_p, rng, depth, stop, on_token, draft_fn, cut, room, cancel, draft_min_prob, drafter, context)
+        return _generation_topk(m, S, new_in, max_new, temperature, top_p, top_k, min_p, rng, depth, stop, on_token, draft_fn, cut, room, cancel, draft_min_prob, drafter, context, guard)
+    if greedy and guard is not None and m.vocab >= 20:          # the rows are needed: the 20 best logits, the best of them drawn
+        return _generation_topk(m, S, new_in, max_new, 0.0, 1.0, 20, 0.0, rng, depth, stop, on_token, draft_fn, cut, room, cancel, draft_min_prob, drafter, context, guard)
     t0 = time.perf_counter()
     mdepth = 0 if drafter is not None else depth                      # MTP drafts only without the drafter
     argmax_draw = lambda sc, ids, i: (int(ids[0]), 1.0)
     def ddrafts(anchor):
         if drafter is None or depth <= 0 or anchor in stop or S.pos + 8 > S.max_ctx: return None
         return drafter.drafts(S, anchor, argmax_draw if greedy else (lambda sc, ids, i: (int(ids[0]), 1.0)), n=depth)
+    def full(lg):
+        """a token from the logits of the whole vocabulary (top_k 0, or above TOPK_DEVICE)"""
+        if guard is not None and guard.open:
+            ix = np.argpartition(-lg, 64)[:64]; ix = ix[np.argsort(-lg[ix], kind="stable")]; said = guard.row(lg[ix], ix)
+            t = said if isinstance(said, int) else sample_logits(lg, temperature, top_p, top_k, min_p, rng)
+            if isinstance(said, float) and t != guard.CLOSE:    # (what is missing to reach the probability, from that of the row before the nucleus)
+                have = guard.pc
+                if have < said and float(rng.random()) < (said - have) / (1.0 - have): t = guard.CLOSE
+            guard.push(t); return t
+        return sample_logits(lg, temperature, top_p, top_k, min_p, rng)
     if greedy:
         nxt, dr = S.spec_prefill(new_in, mdepth)
     else:
-        lg, rows = S.spec_prefill_logits(new_in); nxt = sample_logits(lg, temperature, top_p, top_k, min_p, rng)
+        lg, rows = S.spec_prefill_logits(new_in); nxt = full(lg)
         dr = S.spec_feed(rows - 1, [nxt], mdepth) if m.mtp_on else []
     if drafter is not None: dr = ddrafts(nxt) or []
     t_pre = time.perf_counter() - t0; out.append(nxt)
@@ -246,7 +304,7 @@ def _run_generation(m, S, new_in, max_new, temperature=0.0, top_p=1.0, top_k=0, 
         else:
             lg = S.verify([out[-1]] + dr); new = []; n_acc = 0
             for i in range(len(dr) + 1):
-                t = sample_logits(lg[i], temperature, top_p, top_k, min_p, rng); new.append(t)
+                t = full(lg[i]); new.append(t)
                 if i < len(dr) and t == dr[i]: n_acc += 1
                 else: break
             S.commit(n_acc + 1); dr2 = S.spec_feed(0, new, mdepth) if m.mtp_on else []
@@ -279,6 +337,25 @@ def feed_prompt(m, S, toks, next_tok, cancel=None, chunk=256, on_progress=None):
 
 
 class Q4Engine:
+    def _read_embed(self, log=None):
+        """The rows of the token embedding (1 GB of file) go to the page cache once the model is loaded, beside the first request: each
+        word seen for the first time was a read from the disk in the middle of a pass, up to 0.4 s for every answer being written
+        (SATA disk just after a load, 2026-12-25)."""
+        if self.free_ram() < 3e9: return
+        import threading
+
+        def run():
+            t = time.time(); n = 0; b = bytearray(8 << 20)
+            try:
+                with open(self._embed_path, "rb", buffering=0) as f:
+                    while True:
+                        k = f.readinto(b)
+                        if not k: break
+                        n += k
+                if log: log(f"[token rows: {n / 1e9:.1f} GB read in {time.time() - t:.0f} s]")
+            except OSError: pass
+        threading.Thread(target=run, daemon=True, name="formic-embed").start()
+
     def __init__(self, pkg, cache, gpu=False, plan="auto", threads=0, ctx=4096, mtp=True, layers=None, counts=None, vram_gb=0.0, od_gb=0.0,
                  fixed_share=0.0, costs=None, device=0, ple_warm=None, log=None, vision=True, image_max_pixels=None, profile="auto", side_ctx=0, min_ctx=0,
                  drafter=None, side_n=1, experts=None, side_keep=False):
@@ -315,8 +392,9 @@ class Q4Engine:
                                    f"(only the views of the MTP block are rebuilt, about a minute) [{ex}]") from None
             raise
         if mdir: self._check_mtp_cache(mdir, cache)
-        T = PleTable(os.path.join(pkg, "table_ple_4bits"), cache_path=os.path.join(cache, "ple_codes_i8.bin")); T.open(); self.m.ple_open(T)
-        self.m.embed_cache()
+        tp = os.environ.get("FORMIC_Q4_PLE_TABLE") or os.path.join(cache, "ple_codes_i8.bin")      # (a copy of that file, and of its .json, on a faster disk)
+        T = PleTable(os.path.join(pkg, "table_ple_4bits"), cache_path=tp); T.open(); self.m.ple_open(T)
+        self._embed_path = self.m.embed_cache()
         self.tok = Q4Tokenizer(mdl); self.gen_cfg = {}; self.mm = None
         vdir = os.path.join(pkg, "annexes", "vision")
         if vision and os.path.isdir(vdir):                        # images and scanned PDF pages: the vision tower of the package (CPU)
@@ -324,7 +402,7 @@ class Q4Engine:
             vc = (json.load(open(cfg, encoding="utf-8")).get("vision_config") or {})
             nb = self.m.vision_open(vdir, int(vc.get("num_heads", 16)))
             self.mm = Multimodal(self.m, self.tok, mdl, max_pixels=image_max_pixels, log=log)
-            log(f"tour de vision : {nb} blocs")
+            log(f"vision tower: {nb} blocks")
         try: self.gen_cfg = json.load(open(os.path.join(mdl, "generation_config.json")))
         except Exception: pass
         try: tc = json.load(open(cfg, encoding="utf-8")); self.max_positions = int((tc.get("text_config") or tc).get("max_position_embeddings", 1 << 20))
@@ -508,6 +586,10 @@ class Q4Engine:
                 if off >= 0.005: self.m.set_top_k(self.m.top_k_model)
                 log(f"experts per token: {self.m.c['top_k']} " + ("(every expert on the card: 12 instead of the model's 8)" if off < 0.005 else
                     f"(the model's {self.m.top_k_model}: {100 * off:.1f} % of the expert uses are off the card, 12 would bring more of them over the bus)"))
+            # MTP drafts per pass without a machine profile: a further draft pays on a large card that holds every expert (formic.q4.tune)
+            if sys.platform != "darwin" and self.profile is None and layers is None:
+                self.depth_default, self.min_prob_default = tn.depth_for(int((self.fingerprint or {}).get("sms", 0)), sum((summary.get("share_of_uses") or {}).get(k, 0.0) for k in out) if out else 0.0)
+                if self.depth_default > 1: log(f"MTP drafts: {tn.depth_label(self.depth_default, self.min_prob_default)} (every expert on a card of {self.fingerprint['sms']} multiprocessors)")
             # Metal, fast reading: FORMIC_Q4_READ_EXPERTS=8 reads the prompts with the model's own experts per token while the answers
             # are written with 12 (a third less expert work when a prompt is read; measured on an Apple M5 Max with the 8-bit
             # products: 2 482 -> 3 124 tokens/s on 8 192 tokens, mean KL against the exact reading 0.006 -> 0.016). Default: as the
@@ -569,6 +651,7 @@ class Q4Engine:
             from . import dflash
             self.drafter = dflash.Drafter.open(self.m, self._df_path); self.depth_default = dflash.BLOCK - 1; self.min_prob_default = dflash.MIN_PROB
             log(f"drafter: {os.path.basename(self._df_path.rstrip('/'))} ({self.drafter.bytes / 1e9:.2f} GB on the card), up to {dflash.BLOCK - 1} drafts per pass")
+        self._read_embed(log)
         if ple_warm or (ple_warm is None and self.free_ram() > 2.2 * T.rows_total * T.dim): self.m.ple_warm(True)
         self.S = self.m.new_state(self.ctx); self.fed = []; self.load_s = time.perf_counter() - t0
         if gpu: log(self.read_mode_text())

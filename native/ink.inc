@@ -430,6 +430,8 @@ static int ink_forward_impl(void* p, void* s, const int32_t* tok, int n, float* 
 static bool ink_raw(const std::string& pkg, const std::string& param, std::vector<float>& dst, size_t expect, std::vector<uint16_t>* bits);
 VIS_MATH_FUNCS(static inline)
 #include "ink_vision_kernels.inc"   // W5: vision tower structure, CPU helpers and CUDA source
+static int ink_read_block(InkModel& m, InkState& S, const int32_t* tok, int n);      // block reading (ink_read_host.inc)
+static void ink_read_free(InkModel& m);
 #include "ink_gpu.inc"
 #include "ink_gpu_host.inc"
 InkState::~InkState() { delete g; }
@@ -589,7 +591,8 @@ FM_API void* fm_ink_load(const char* pkg_dir, const char* cache_dir, const fm_in
 FM_API void fm_ink_free(void* p) {
     if (!p) return;
     InkModel* m = &INK(p);
-    if (m->ig) { if (m->gpu) { for (auto q : m->ig->allocs) m->gpu->api.cuMemFree(q); for (auto h : m->ig->pinned) m->gpu->api.cuMemFreeHost(h); } delete m->ig; m->ig = nullptr; }
+    ink_read_free(*m);
+    if (m->ig) { if (m->gpu) { for (auto q : m->ig->allocs) m->gpu->api.cuMemFree(q); for (auto h : m->ig->pinned) m->gpu->api.cuMemFreeHost(h); } delete m->ig->ad; delete m->ig; m->ig = nullptr; }
     if (m->vis) { if (m->gpu) for (auto q : m->vis->dw) if (q) m->gpu->api.cuMemFree(q); delete m->vis; m->vis = nullptr; }
     if (m->gpu) { fm_gpu_setup(p, 0, 0, 0, 0); delete m->gpu; m->gpu = nullptr; }
     delete m;
@@ -615,6 +618,13 @@ FM_API void fm_ink_expert_counts_reset(void* p) {
     if (m.ig && m.ig->ready && m.gpu) for (auto& D : m.ig->L) m.gpu->api.cuMemsetD32(D.cnt, 0, m.c.n_exp);
 }
 
+// KV caches of the CPU graph in host memory: only made for a state the CPU graph uses (4 GB for 128K tokens)
+static void ink_host_kv(const InkModel& m, InkState& S) {
+    for (size_t a = 0; a < S.cap.size(); a++) {
+        const InkLayer& Ly = m.L[m.apps[a].layer]; const size_t n = (size_t)S.cap[a] * Ly.nkv * Ly.hd;
+        if (S.kv16) { if (S.kc16[a].size() != n) { S.kc16[a].assign(n, 0); S.vc16[a].assign(n, 0); } } else if (S.kc[a].size() != n) { S.kc[a].assign(n, 0.f); S.vc[a].assign(n, 0.f); }
+    }
+}
 FM_API void* fm_ink_state_new(void* p, int max_ctx) {
     InkModel& m = INK(p); const fm_ink_config& c = m.c;
     auto S = new InkState(); S->max_ctx = max_ctx; S->kv16 = c.bf16_flow != 0 && !m.kv32; const int K = std::max(1, c.conv_k - 1);
@@ -622,11 +632,11 @@ FM_API void* fm_ink_state_new(void* p, int max_ctx) {
         const InkLayer& Ly = m.L[ap.layer]; const int KD = Ly.nkv * Ly.hd;
         const int cap = Ly.sl ? std::min(max_ctx, c.window + c.chunk) : max_ctx;
         S->cap.push_back(cap);
-        if (S->kv16) { S->kc16.emplace_back((size_t)cap * KD, (uint16_t)0); S->vc16.emplace_back((size_t)cap * KD, (uint16_t)0); S->kc.emplace_back(); S->vc.emplace_back(); }
-        else { S->kc.emplace_back((size_t)cap * KD, 0.f); S->vc.emplace_back((size_t)cap * KD, 0.f); }
+        S->kc16.emplace_back(); S->vc16.emplace_back(); S->kc.emplace_back(); S->vc.emplace_back();
         S->kh.emplace_back((size_t)K * KD, 0.f); S->vh.emplace_back((size_t)K * KD, 0.f);
         S->pah.emplace_back((size_t)K * c.hidden, 0.f); S->pmh.emplace_back((size_t)K * c.hidden, 0.f);
     }
+    if (!m.use_gpu) ink_host_kv(m, *S);
     return S;
 }
 FM_API void fm_ink_state_free(void* s) { delete (InkState*)s; }
@@ -675,7 +685,9 @@ static int ink_forward_impl(void* p, void* s, const int32_t* tok, int n, float* 
         if (!S.g && !ink_gstate_alloc(m, S)) return -1;
         if (S.g_zero) { if (!ink_gstate_zero(m, S)) return -1; S.g_zero = false; }
         const int TG = S.g->tg;                        // tokens per pass of this state (FORMIC_INK_CHUNK)
-        for (int c0 = 0; c0 < n; c0 += TG) {
+        const int rb = all_logits || g_ink_mm || g_ink_segs ? 0 : ink_read_block(m, S, tok, n - 1);      // long inputs: by blocks, up to the last token
+        if (rb < 0) return -1;
+        for (int c0 = rb; c0 < n; c0 += TG) {
             const int T = std::min(TG, n - c0); const bool last = c0 + T >= n;
             float* lg = nullptr;
             if (logits && (all_logits || last)) lg = all_logits ? logits + (size_t)c0 * c.vocab_out : logits;
@@ -688,6 +700,7 @@ static int ink_forward_impl(void* p, void* s, const int32_t* tok, int n, float* 
         m.t_total += now_s() - t0; m.n_forward++; m.n_tokens += n;
         return 0;
     }
+    ink_host_kv(m, S);
     for (int c0 = 0; c0 < n; c0 += c.chunk) {
         const int T = std::min(c.chunk, n - c0); const bool last = c0 + T >= n;
         float* lg = nullptr; float* hd = nullptr;

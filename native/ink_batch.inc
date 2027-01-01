@@ -73,6 +73,7 @@ FM_API int fm_ink_batch2(void* p, void* owner, int ns, void** states, const int3
         if (S.pos + n > S.max_ctx) { set_err("context full"); return -1; }
         if (S.g && S.g->pend) { set_err("batch: a verification pass is pending"); return -1; }
         if (!S.g && !ink_gstate_alloc(m, S)) return -1;
+        if (S.g->kv8) { set_err("batch: this placement keeps one conversation (keys and values in 8 bits); FORMIC_INK_KV8=0 for several"); return -1; }
         if (S.g_zero) { if (!ink_gstate_zero(m, S)) return -1; S.g_zero = false; }
         if (m.ig && m.ig->ds && m.ig->ds->ready && n > S.g->tg) { set_err("batch: segment longer than the state's pass (DSpark context)"); return -1; }
         if (ver && (n > 16 || n > S.g->tg)) { set_err("batched verification: 1..16 rows per sequence (and <= its pass)"); return -1; }

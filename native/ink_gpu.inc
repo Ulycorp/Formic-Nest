@@ -47,6 +47,13 @@ template <typename TW>
 __device__ float cdot_w(const TW* a, const float* b, int n, int lane) {
     if (n & 7) { float s = 0.f; for (int i = 0; i < n; i++) s = __fadd_rn(s, __fmul_rn(ldw(a, i), b[i])); return s; }
     float s = 0.f; int i = 0;
+    for (; i + 384 <= n; i += 384) {                             // 12 pairs requested together, accumulated in order
+        float va[12], vb[12];
+#pragma unroll
+        for (int k = 0; k < 12; k++) { va[k] = ldw(a, i + 32 * k + lane); vb[k] = b[i + 32 * k + lane]; }
+#pragma unroll
+        for (int k = 0; k < 12; k++) s = __fmaf_rn(va[k], vb[k], s);
+    }
     for (; i + 32 <= n; i += 32) s = __fmaf_rn(ldw(a, i + lane), b[i + lane], s);
     for (; i < n; i += 8) if (lane < 8) s = __fmaf_rn(ldw(a, i + lane), b[i + lane], s);
     const int l = lane & 7;
@@ -57,10 +64,26 @@ __device__ float cdot_w(const TW* a, const float* b, int n, int lane) {
     for (int k = 0; k < 8; k++) L[k] = __shfl_sync(0xffffffffu, Lv, k);
     return hsum8_(L);
 }
+// the horizontal sum of cdot_w
+__device__ __forceinline__ float warp_hsum(const float s, const int lane) {
+    const int l = lane & 7;
+    const float v0 = __shfl_sync(0xffffffffu, s, l), v1 = __shfl_sync(0xffffffffu, s, 8 + l), v2 = __shfl_sync(0xffffffffu, s, 16 + l), v3 = __shfl_sync(0xffffffffu, s, 24 + l);
+    const float Lv = __fadd_rn(__fadd_rn(v0, v1), __fadd_rn(v2, v3)); float L[8];
+#pragma unroll
+    for (int k = 0; k < 8; k++) L[k] = __shfl_sync(0xffffffffu, Lv, k);
+    return hsum8_(L);
+}
 // CPU sumsq32: 32 interleaved partials (x_i^2 to partial i % 32), combined in ascending order; one warp, all lanes get it
 __device__ float wss32(const float* x, int n, int lane) {
-    float p = 0.f;
-    for (int i = lane; i < n; i += 32) p = __fadd_rn(p, __fmul_rn(x[i], x[i]));
+    float p = 0.f; int i = lane;
+    for (; i + 16 * 32 <= n; i += 16 * 32) {
+        float v[16];
+#pragma unroll
+        for (int k = 0; k < 16; k++) v[k] = x[i + 32 * k];
+#pragma unroll
+        for (int k = 0; k < 16; k++) p = __fadd_rn(p, __fmul_rn(v[k], v[k]));
+    }
+    for (; i < n; i += 32) p = __fadd_rn(p, __fmul_rn(x[i], x[i]));
     float s = 0.f;
     for (int k = 0; k < 32; k++) { const float pk = __shfl_sync(0xffffffffu, p, k); s = k == 0 ? pk : __fadd_rn(s, pk); }
     return s;
@@ -72,6 +95,16 @@ __device__ float ss32_serial(const float* x, int n) {
     float s = p[0]; for (int k = 1; k < 32; k++) s = __fadd_rn(s, p[k]);
     return s;
 }
+// x[0 .. H) -> shared memory by every thread of the block, up to 12 values per thread requested together
+__device__ __forceinline__ void ld_sh(const float* x, float* xs, const int H) {
+    for (int i = threadIdx.x; i < H; i += 12 * blockDim.x) {
+        float v[12];
+#pragma unroll
+        for (int k = 0; k < 12; k++) v[k] = i + k * blockDim.x < H ? x[i + k * blockDim.x] : 0.f;
+#pragma unroll
+        for (int k = 0; k < 12; k++) if (i + k * blockDim.x < H) xs[i + k * blockDim.x] = v[k];
+    }
+}
 __device__ __forceinline__ float rinv(float ss, int n, float eps) { return __fdiv_rn(1.0f, __fsqrt_rn(__fadd_rn(__fdiv_rn(ss, (float)n), eps))); }
 __device__ __forceinline__ float softcap_(float x, float c) { return __fmul_rn(ink_tanhf(__fdiv_rn(x, c)), c); }
 
@@ -82,12 +115,18 @@ extern "C" __global__ void __launch_bounds__(256) ink_rmsr(RmsP p) {
     const int t = blockIdx.x, k = blockIdx.y;
     const float* x = p.x[k] + (size_t)t * p.H; float* y = p.y[k] + (size_t)t * p.H; const float* w = p.w[k];
     __shared__ float xs[4096]; __shared__ float rs;
-    for (int i = threadIdx.x; i < p.H; i += blockDim.x) xs[i] = x[i];
+    ld_sh(x, xs, p.H);
     __syncthreads();
     if (threadIdx.x < 32) { const float r = rinv(wss32(xs, p.H, threadIdx.x), p.H, p.eps); if (threadIdx.x == 0) rs = r; }
     __syncthreads();
     const float r = rs;
-    for (int i = threadIdx.x; i < p.H; i += blockDim.x) y[i] = rr(__fmul_rn(w[i], __fmul_rn(xs[i], r)), p.flow);
+    for (int i = threadIdx.x; i < p.H; i += 12 * blockDim.x) {
+        float v[12];
+#pragma unroll
+        for (int k = 0; k < 12; k++) v[k] = i + k * blockDim.x < p.H ? w[i + k * blockDim.x] : 0.f;
+#pragma unroll
+        for (int k = 0; k < 12; k++) { const int j = i + k * blockDim.x; if (j < p.H) y[j] = rr(__fmul_rn(v[k], __fmul_rn(xs[j], r)), p.flow); }
+    }
 }
 // ---- block attention residual of each token (grid T, 256 threads); tmp: [T][8][H] scratch
 struct BarP { const float* st[8]; int ns; const float* part; const float* Q; int nq; float* out[4]; int H; float sc; float* tmp; };
@@ -97,8 +136,15 @@ extern "C" __global__ void __launch_bounds__(1024) ink_bar(BarP p) {
     __shared__ float sc[4][8];
     for (int j = warp; j < n; j += nw) {
         const float* x = (j < p.ns ? p.st[j] : p.part) + (size_t)t * H;
-        const float r = rinv(wss32(x, H, lane), H, 1e-6f);
-        for (int i = lane; i < H; i += 32) tmp[(size_t)j * H + i] = __fmul_rn(x[i], r);
+        const float r = rinv(wss32(x, H, lane), H, 1e-6f); int i = lane;
+        for (; i + 8 * 32 <= H; i += 8 * 32) {
+            float v[8];
+#pragma unroll
+            for (int k = 0; k < 8; k++) v[k] = x[i + 32 * k];
+#pragma unroll
+            for (int k = 0; k < 8; k++) tmp[(size_t)j * H + i + 32 * k] = __fmul_rn(v[k], r);
+        }
+        for (; i < H; i += 32) tmp[(size_t)j * H + i] = __fmul_rn(x[i], r);
     }
     __syncthreads();
     for (int k = warp; k < p.nq * n; k += nw) {
@@ -115,21 +161,27 @@ extern "C" __global__ void __launch_bounds__(1024) ink_bar(BarP p) {
         for (int j = 0; j < n; j++) sc[q][j] = __fdiv_rn(sc[q][j], den);
     }
     __syncthreads();
-    for (int i = threadIdx.x; i < H; i += blockDim.x)
+    for (int i = threadIdx.x; i < H; i += blockDim.x) {
+        float v[8];
+#pragma unroll
+        for (int j = 0; j < 8; j++) v[j] = j < n ? tmp[(size_t)j * H + i] : 0.f;
         for (int q = 0; q < p.nq; q++) {
             float o = 0.f;
-            for (int j = 0; j < n; j++) o = __fadd_rn(o, __fmul_rn(sc[q][j], tmp[(size_t)j * H + i]));
+#pragma unroll
+            for (int j = 0; j < 8; j++) if (j < n) o = __fadd_rn(o, __fmul_rn(sc[q][j], v[j]));
             p.out[q][(size_t)t * H + i] = o;
         }
+    }
 }
 // ---- message gate of each token: (1 - tanh(F g)) h + tanh(M g) m, g = round(down(round([unw(h), unw(m)]))); three
 // kernels so that the 64 down rows and the H outputs run on many SMs (same operations as the CPU, same order)
-struct MsgP { const float* h; const float* m; float* out; const float* down; const float* fg; const float* mg; int H, R; float eps; int flow; float* tmp; float* gd; };
+typedef unsigned short MGT;                    // the gates are BF16 values, read as their bits (checked at the upload)
+struct MsgP { const float* h; const float* m; float* out; const MGT* down; const MGT* fg; const MGT* mg; int H, R; float eps; int flow; float* tmp; float* gd; };
 extern "C" __global__ void __launch_bounds__(256) ink_msg_a(MsgP p) {   // grid (T, 2), 256 threads: the two normed, rounded halves of g
     const int t = blockIdx.x, half = blockIdx.y, H = p.H;
     const float* x = (half == 0 ? p.h : p.m) + (size_t)t * H;
     __shared__ float xs[4096]; __shared__ float rs;
-    for (int i = threadIdx.x; i < H; i += blockDim.x) xs[i] = x[i];
+    ld_sh(x, xs, H);
     __syncthreads();
     if (threadIdx.x < 32) { const float r = rinv(wss32(xs, H, threadIdx.x), H, p.eps); if (threadIdx.x == 0) rs = r; }
     __syncthreads();
@@ -139,21 +191,40 @@ extern "C" __global__ void __launch_bounds__(256) ink_msg_a(MsgP p) {   // grid 
 extern "C" __global__ void __launch_bounds__(256) ink_msg_b(MsgP p) {   // grid (T, R / 8): one warp per down row
     const int t = blockIdx.x, lane = threadIdx.x & 31, r = blockIdx.y * 8 + (threadIdx.x >> 5);
     if (r >= p.R) return;
-    const float d = cdot_w<float>(p.down + (size_t)r * 2 * p.H, p.tmp + (size_t)t * 2 * p.H, 2 * p.H, lane);
+    const float d = cdot_w<MGT>(p.down + (size_t)r * 2 * p.H, p.tmp + (size_t)t * 2 * p.H, 2 * p.H, lane);
     if (lane == 0) p.gd[(size_t)t * p.R + r] = rr(d, p.flow);
 }
 // grid (T, H / 8): one warp per output (cdot_w = the same 4 x 8 lanes as cdot_s, coalesced row reads)
-extern "C" __global__ void __launch_bounds__(256) ink_msg_c(MsgP p) {
-    const int t = blockIdx.x, H = p.H, lane = threadIdx.x & 31;
-    __shared__ float gd[128];
+// rows [r0, r0 + 128) of token t: one warp per 16 rows for the two products, then one thread per row (same operations per row)
+__device__ __forceinline__ void msg_c_body(const MsgP& p, const int t, const int r0) {
+    const int H = p.H, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    __shared__ float gd[128], fs[128], gs[128];
+    if (r0 >= H) return;
     for (int r = threadIdx.x; r < p.R; r += blockDim.x) gd[r] = p.gd[(size_t)t * p.R + r];
     __syncthreads();
-    const int i = blockIdx.y * 8 + (threadIdx.x >> 5); if (i >= H) return;
-    const float f = ink_tanhf(cdot_w<float>(p.fg + (size_t)i * p.R, gd, p.R, lane)), g = ink_tanhf(cdot_w<float>(p.mg + (size_t)i * p.R, gd, p.R, lane));
-    if (lane) return;
+    if (p.R == 64) {
+        for (int a = 16 * warp; a < 16 * warp + 16; a += 4) {
+            float vf[4][2], vm[4][2]; const float g0 = gd[lane], g1 = gd[32 + lane];
+#pragma unroll
+            for (int k = 0; k < 4; k++) { const int i = min(r0 + a + k, H - 1); const MGT* f = p.fg + (size_t)i * 64 + lane; const MGT* m = p.mg + (size_t)i * 64 + lane; vf[k][0] = ldw(f, 0); vf[k][1] = ldw(f, 32); vm[k][0] = ldw(m, 0); vm[k][1] = ldw(m, 32); }
+#pragma unroll
+            for (int k = 0; k < 4; k++) {
+                const float f = warp_hsum(__fmaf_rn(vf[k][1], g1, __fmaf_rn(vf[k][0], g0, 0.f)), lane), m = warp_hsum(__fmaf_rn(vm[k][1], g1, __fmaf_rn(vm[k][0], g0, 0.f)), lane);
+                if (lane == 0) { fs[a + k] = f; gs[a + k] = m; }
+            }
+        }
+    } else
+        for (int a = 16 * warp; a < 16 * warp + 16; a++) {
+            const int i = min(r0 + a, H - 1); const float f = cdot_w<MGT>(p.fg + (size_t)i * p.R, gd, p.R, lane), m = cdot_w<MGT>(p.mg + (size_t)i * p.R, gd, p.R, lane);
+            if (lane == 0) { fs[a] = f; gs[a] = m; }
+        }
+    __syncthreads();
+    const int k = threadIdx.x, i = r0 + k; if (k >= 128 || i >= H) return;
+    const float f = ink_tanhf(fs[k]), g = ink_tanhf(gs[k]);
     const float hv = p.h[(size_t)t * H + i], mv = p.m[(size_t)t * H + i];
     p.out[(size_t)t * H + i] = __fadd_rn(__fmul_rn(__fsub_rn(1.0f, f), hv), __fmul_rn(g, mv));
 }
+extern "C" __global__ void __launch_bounds__(256) ink_msg_c(MsgP p) { msg_c_body(p, blockIdx.x, blockIdx.y * 128); }
 // ---- small dense products: Y[t * ldy + r] = round?(W_r . X_t), W f32 or bf16 bits; one warp per (row, token)
 struct DenseP { const void* W; int bf; int rows, n; const float* X; int ldx, T; float* Y; int ldy, round, flow; };
 __device__ __forceinline__ void dense_one(const DenseP& p, int k, int lane) {
@@ -213,8 +284,36 @@ extern "C" __global__ void __launch_bounds__(512) ink_kv(KVP p) {
     const int g = blockIdx.x, i = threadIdx.x, c = g * p.hd + i, K = p.K, C = p.KD;
     __shared__ float sk[512], sv[512], sf[2];
     if (p.klog) for (int j = 0; j < K - 1; j++) { p.klog[(size_t)j * C + c] = p.kh[(size_t)j * C + c]; p.vlog[(size_t)j * C + c] = p.vh[(size_t)j * C + c]; }
+    const bool k4 = K == 4;                                 // K = 4: weights and history requested together, history kept in registers
+    float hh[2][3], ww[2][4];
+    if (k4) {
+#pragma unroll
+        for (int j = 0; j < 3; j++) { hh[0][j] = p.kh[(size_t)j * C + c]; hh[1][j] = p.vh[(size_t)j * C + c]; }
+#pragma unroll
+        for (int j = 0; j < 4; j++) { const size_t o = p.dyn ? (size_t)j * C + c : (size_t)c * 4 + j; ww[0][j] = p.kw[o]; ww[1][j] = p.vw[o]; }
+    }
     for (int t = 0; t < p.T; t++) {
         float out[2];
+        if (k4) {
+            const float x0 = p.Kp[(size_t)t * C + c], x1 = p.Vp[(size_t)t * C + c]; float dy[2][4];
+            if (p.dyn) {
+                const size_t o = (size_t)t * p.nkv * 4 + (size_t)g * 4;
+#pragma unroll
+                for (int j = 0; j < 4; j++) { dy[0][j] = p.DK[o + j]; dy[1][j] = p.DV[o + j]; }
+            }
+            if (p.klog) { p.klog[(size_t)(3 + t) * C + c] = x0; p.vlog[(size_t)(3 + t) * C + c] = x1; }
+#pragma unroll
+            for (int u = 0; u < 2; u++) {
+                const float x = u ? x1 : x0; const float* h = hh[u]; const float* w = ww[u]; float s;
+                if (!p.dyn) s = __fadd_rn(__fadd_rn(__fadd_rn(__fadd_rn(0.f, __fmul_rn(w[0], h[0])), __fmul_rn(w[1], h[1])), __fmul_rn(w[2], h[2])), __fmul_rn(w[3], x));
+                else { const float* d = dy[u]; s = __fadd_rn(__fadd_rn(__fadd_rn(__fadd_rn(0.f, __fmul_rn(x, __fadd_rn(w[0], d[0]))), __fmul_rn(h[2], __fadd_rn(w[1], d[1]))), __fmul_rn(h[1], __fadd_rn(w[2], d[2]))), __fmul_rn(h[0], __fadd_rn(w[3], d[3]))); }
+                out[u] = rr(__fdiv_rn(__fadd_rn(s, x), p.dv), p.flow);
+                hh[u][0] = hh[u][1]; hh[u][1] = hh[u][2]; hh[u][2] = x;
+            }
+            if (t == p.T - 1)
+#pragma unroll
+                for (int j = 0; j < 3; j++) { p.kh[(size_t)j * C + c] = hh[0][j]; p.vh[(size_t)j * C + c] = hh[1][j]; }
+        } else
         for (int u = 0; u < 2; u++) {
             const float x = (u ? p.Vp : p.Kp)[(size_t)t * C + c]; const float* w = u ? p.vw : p.kw; float* hist = u ? p.vh : p.kh;
             if (p.klog) (u ? p.vlog : p.klog)[(size_t)(K - 1 + t) * C + c] = x;
@@ -317,6 +416,15 @@ extern "C" __global__ void ink_pconv(PConvP p) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x; if (c >= p.C) return;
     const int K = p.K;
     if (p.log) for (int j = 0; j < K - 1; j++) p.log[(size_t)j * p.C + c] = p.hist[(size_t)j * p.C + c];     // same log as ink_kv
+    if (K == 4 && p.T == 1) {
+        const float h0 = p.hist[c], h1 = p.hist[p.C + c], h2 = p.hist[2 * p.C + c], x = p.x[c], base = p.mode == 0 ? (p.boundary ? 0.f : p.h[c]) : p.res[c]; const float4 w = *(const float4*)(p.w + (size_t)c * 4);
+        const float s = __fadd_rn(__fadd_rn(__fadd_rn(__fadd_rn(0.f, __fmul_rn(w.x, h0)), __fmul_rn(w.y, h1)), __fmul_rn(w.z, h2)), __fmul_rn(w.w, x));
+        const float v = rr(__fdiv_rn(__fadd_rn(s, x), p.dv), p.flow);
+        if (p.log) p.log[3 * (size_t)p.C + c] = x;
+        p.hist[c] = h1; p.hist[p.C + c] = h2; p.hist[2 * p.C + c] = x;
+        p.out[c] = p.mode == 0 ? (p.boundary ? v : __fadd_rn(base, v)) : rr(__fadd_rn(base, v), p.flow);
+        return;
+    }
     for (int t = 0; t < p.T; t++) {
         const float x = p.x[(size_t)t * p.C + c]; float s = 0.f;
         if (p.log) p.log[(size_t)(K - 1 + t) * p.C + c] = x;
@@ -342,20 +450,21 @@ extern "C" __global__ void __launch_bounds__(128) ink_topk(TopP p) {
     __syncthreads();
     // one pass: the rank of expert e in the strict order (score + bias descending, then lower id) is its round number in the
     // round-by-round selection above, so idx[rank] = e gives the same list
-    (void)rv; (void)ri;
+    (void)ri;
     for (int e = tid; e < p.NE; e += blockDim.x) {
         const float v = bb[e]; int rank = 0;
         for (int f = 0; f < p.NE; f++) { const float w = bb[f]; rank += (w > v) || (w == v && f < e); }
         if (rank < p.KK) idx[rank] = e;
     }
     __syncthreads();
-    if (tid == 0) {
-        float sum = 0.f; for (int k = 0; k < p.KK; k++) sum = __fadd_rn(sum, s[idx[k]]);
-        for (int k = 0; k < p.KK; k++) { p.sel[t * p.KK + k] = idx[k]; p.wt[t * p.KK + k] = __fmul_rn(__fdiv_rn(s[idx[k]], __fadd_rn(sum, 1e-20f)), p.scale); if (p.cnt) atomicAdd(p.cnt + idx[k], 1); }
-        for (int r = 0; r < p.KK; r++) {                    // ord[r] = slot of the r-th smallest expert id
-            int bs = -1; for (int k = 0; k < p.KK; k++) { int rank = 0; for (int q = 0; q < p.KK; q++) rank += idx[q] < idx[k]; if (rank == r) bs = k; }
-            p.ord[t * p.KK + r] = bs;
-        }
+    if (tid == 0) { float sum = 0.f; for (int k = 0; k < p.KK; k++) sum = __fadd_rn(sum, s[idx[k]]); rv[0] = sum; }
+    __syncthreads();
+    if (tid < p.KK) {                                       // ord[r] = slot of the r-th smallest expert id
+        const int k = tid, e = idx[k];
+        p.sel[t * p.KK + k] = e; p.wt[t * p.KK + k] = __fmul_rn(__fdiv_rn(s[e], __fadd_rn(rv[0], 1e-20f)), p.scale);
+        if (p.cnt) atomicAdd(p.cnt + e, 1);
+        int rank = 0; for (int j = 0; j < p.KK; j++) rank += idx[j] < e;
+        p.ord[t * p.KK + rank] = k;
     }
 }
 // sampling on the device: max, then the candidates with (x - max) / T >= -cut (index, logit; order of arrival) and the
@@ -441,10 +550,16 @@ extern "C" __global__ void __launch_bounds__(256, FW_MINB) ink_fwm(MkP p) {
 }
 // value of row i of pair k: the fx output, or the ordered reduction of its K-segment partials (= ink_red)
 __device__ __forceinline__ float pair_row(const MkP& p, int k, int i) {
-    const int nseg = p.tmpl[p.sel[k]].nseg;
-    if (nseg <= 1 || !p.P) return p.Y[(size_t)k * p.m + i];
-    const float* P = p.P + (size_t)k * p.pstride; float s = P[i];
-    for (int q = 1; q < nseg; q++) s = __fadd_rn(s, P[(size_t)q * p.m + i]);
+    if (!p.P) return p.Y[(size_t)k * p.m + i];
+    const int nseg = p.pstride / p.m;                      // every expert of a layer has the same K segments
+    const float* P = p.P + (size_t)k * p.pstride + i; float s = 0.f;
+    for (int q = 0; q < nseg; q += 12) {
+        float v[12];
+#pragma unroll
+        for (int u = 0; u < 12; u++) v[u] = q + u < nseg ? P[(size_t)(q + u) * p.m] : 0.f;
+#pragma unroll
+        for (int u = 0; u < 12; u++) if (q + u < nseg) s = q + u ? __fadd_rn(s, v[u]) : v[u];
+    }
     return bf16r(s);
 }
 // w13 reduction + softcapped SwiGLU (= ink_red then ink_act); grid ((I + 255) / 256, npair)
@@ -456,11 +571,33 @@ extern "C" __global__ void ink_red_act(RedActP q) {
 }
 // w2 reduction + combine of the pairs of each token in ascending expert order (= ink_red then ink_combine); grid ((H + 255) / 256, T)
 struct RedCombP { MkP p; const float* wt; const int* ord; int KK, H; float* out; int flow; };
+__device__ __forceinline__ float comb_row(const RedCombP& q, const int t, const int i) {
+    float acc = 0.f; const int nseg = q.p.P ? q.p.pstride / q.p.m : 0;
+    if (q.KK == 8 && nseg > 0) {                           // the 8 experts of the token advance together, segment by segment
+        int od[8]; float w[8], s[8], v[8];
+#pragma unroll
+        for (int r = 0; r < 8; r++) od[r] = q.ord[t * 8 + r];
+#pragma unroll
+        for (int r = 0; r < 8; r++) w[r] = q.wt[t * 8 + od[r]];
+        const float* P = q.p.P + (size_t)t * 8 * q.p.pstride + i;
+#pragma unroll
+        for (int r = 0; r < 8; r++) s[r] = P[(size_t)od[r] * q.p.pstride];
+        for (int g = 1; g < nseg; g++) {
+#pragma unroll
+            for (int r = 0; r < 8; r++) v[r] = P[(size_t)od[r] * q.p.pstride + (size_t)g * q.p.m];
+#pragma unroll
+            for (int r = 0; r < 8; r++) s[r] = __fadd_rn(s[r], v[r]);
+        }
+#pragma unroll
+        for (int r = 0; r < 8; r++) acc = __fadd_rn(acc, __fmul_rn(bf16r(s[r]), w[r]));
+        return acc;
+    }
+    for (int r = 0; r < q.KK; r++) { const int s = q.ord[t * q.KK + r], k = t * q.KK + s; acc = __fadd_rn(acc, __fmul_rn(pair_row(q.p, k, i), q.wt[k])); }
+    return acc;
+}
 extern "C" __global__ void ink_red_comb(RedCombP q) {
     const int t = blockIdx.y, i = blockIdx.x * blockDim.x + threadIdx.x; if (i >= q.H) return;
-    float acc = 0.f;
-    for (int r = 0; r < q.KK; r++) { const int s = q.ord[t * q.KK + r], k = t * q.KK + s; acc = __fadd_rn(acc, __fmul_rn(pair_row(q.p, k, i), q.wt[k])); }
-    q.out[(size_t)t * q.H + i] = rr(acc, q.flow);
+    q.out[(size_t)t * q.H + i] = rr(comb_row(q, t, i), q.flow);
 }
 // ordered reduction of the K-segment partials of each pair (T = 1): y = bf16(((p_0 + p_1) + p_2) + ...), fk_reduce order
 extern "C" __global__ void ink_red(const FXJob* jobs, int nj) {
@@ -575,14 +712,21 @@ struct RedCombPH { MkPH p; CUdeviceptr wt, ord; int KK, H; CUdeviceptr out; int 
 
 #include "ink_fast.inc"                             // session "vitesse 3090": kernels A / B + host mirrors + switches
 #include "ink_group.inc"                            // session "vitesse 2": experts grouped by expert (T > 1 passes)
+#include "ink_f3.inc"                               // F3 experts (3 bits per weight)
+#include "ink_read.inc"                             // block reading of the prompts
+#include "ink_attng.inc"                            // attention of the token passes by groups of heads
+#include "ink_hcache.inc"                           // VRAM cache of the experts kept in host memory
+#include "ink_vec.inc"                              // the vector steps of a layer in one launch
 #include "ink_dspark.inc"                           // session "vitesse 2", phase 4: DSpark drafter (kernels + structs)
 
 struct InkGLayer {
     CUdeviceptr qscale = 0, relscale = 0, relproj = 0, sink = 0, ogate = 0, kconv = 0, vconv = 0, kstat = 0, vstat = 0, kwp = 0, vwp = 0;
     CUdeviceptr in_ln = 0, q_ln = 0, k_ln = 0, v_ln = 0, post_ln = 0, pa_conv = 0, pm_conv = 0, attn_q = 0, mlp_q = 0, router = 0, ebias = 0;
     CUdeviceptr mg[4][3] = { { 0 } };
+    CUdeviceptr og8 = 0, og8s = 0;                   // output gate in 8 bits and its scales (ink_attng.inc)
     CUdeviceptr t13 = 0, t2 = 0;                     // job templates of the experts (F1X4, or FV2 when fk)
-    bool fk = false; int mode = 0;                  // experts: 0 all F1X4, 1 all FV2, 2 mixed
+    bool fk = false; int mode = 0;                  // experts: 0 all F1X4, 1 all FV2, 2 mixed, 3 F3 (and FV2 for the experts that do not fit)
+    int nfv2 = 0;                                    // mode 3: number of FV2 experts of the layer
     CUdeviceptr tk13 = 0, tk2 = 0, kind = 0;         // mixed: FV2 templates and kind per expert
     CUdeviceptr cnt = 0;                             // expert selection counters (int32 per expert)
 #if defined(__APPLE__) && defined(FORMIC_METAL)
@@ -610,6 +754,18 @@ struct InkGpu {
                f_attn_v = nullptr, f_attn_sc = nullptr, f_attn_den = nullptr, f_attn_val = nullptr, f_attn_fin = nullptr;   // ink_fast.inc
     CUfunction f_grp_build = nullptr, f_grp_gather = nullptr, f_fwg[4] = { nullptr, nullptr, nullptr, nullptr }, f_red_act_g = nullptr, f_red_comb_g = nullptr;
     int fwg_grid[4] = { 0, 0, 0, 0 };                // ink_group.inc (resident blocks of each class kernel)
+    int ag_segk = 64;      // positions per warp in the sliding layers
+    CUfunction f_vec = nullptr; bool vec = false; int vec_W = 0, vec_nb = 0, vec_n = 0; CUdeviceptr vec_cnt = 0, vec_px = 0;      // ink_vec.inc: channels per block, blocks, passes since the counter was cleared
+    CUfunction f_f3t = nullptr; int f3t_slots = 0;          // products by tables (ink_f3t): blocks resident on the card
+    CUfunction f_f3m = nullptr, f_fks = nullptr, f_f3g[4] = { nullptr, nullptr, nullptr, nullptr }, f_fksg[4] = { nullptr, nullptr, nullptr, nullptr };   // F3 experts (ink_f3.inc)
+    struct HostX { int layer, e; uint8_t* at; size_t bytes, cap; }; struct InkAdapt* ad = nullptr;      // experts in host memory, and their VRAM cache (ink_hcache.inc)
+    CUfunction f_hcp = nullptr, f_hcc = nullptr; std::vector<HostX> hostx; std::vector<CUdeviceptr> hid; CUdeviceptr hc_mem = 0, hc_x = 0, hc_slots = 0, hc_plan = 0; size_t hc_slotb = 0; int hc_n = 0;
+    CUfunction f_gate8 = nullptr, f_ung8 = nullptr; int g8 = 0;                              // output gate in 8 bits: 0 no, 1 yes, 2 both kept (tests)
+    CUfunction f_ag[2] = { nullptr, nullptr }, f_agq[2] = { nullptr, nullptr }, f_kvq = nullptr; bool kv8 = false, flex = false; CUdeviceptr ag_part = 0, ag_cnt = 0; bool ag = false;      // attention by groups of heads (ink_attng.inc)
+    CUfunction f_x3 = nullptr, f_ratt = nullptr, f_rattq = nullptr, f_rd_tobf = nullptr, f_rd_b2h = nullptr, f_rd_q = nullptr, f_rd_kv = nullptr, f_rd_hist = nullptr, f_rd_pconv = nullptr, f_rd_msg = nullptr, f_rd_act = nullptr, f_rd_comb = nullptr,
+               f_rd_grp = nullptr, f_rd_unpack = nullptr; int x3_grid = 0; bool rd_on = true; struct InkRead* rd = nullptr;      // block reading (ink_read.inc)
+    bool bfw = false;                                // router, sinks, message gates and dynamic conv projections held as bf16 bits (exact)
+    bool f3_req = false, f3_table = false; int f3_table_T = 16; int f3_grid = 0, f3g_grid[4] = { 0, 0, 0, 0 }, sbpj13 = 0, sbpj2 = 0;       // sbpj: blocks of one FV2 expert beside F3 experts (K segments)
     CUfunction f_fwp[3] = { nullptr, nullptr, nullptr }; int fwp_grid[3] = { 0, 0, 0 };   // phase 1b, 2 / 3 / 4 stages
     CUevent ev_fork = nullptr, ev_join = nullptr;        // phases 2-3 (FORMIC_INK_PAR): branches on the side stream
     InkDS* ds = nullptr;                                // DSpark drafter (fm_ink_dspark_setup)
@@ -628,6 +784,7 @@ static const int INK_TG = 64;                        // most tokens per GPU pass
 
 struct InkGState {
     GpuBackend* G = nullptr; int max_ctx = 0, maxk = 0, nbmax = 0, tg = 16; bool kv16 = false;   // tg: tokens per pass
+    bool kv8 = false, flex = false; int nfull = 0, npt = 0; CUdeviceptr ftab = 0; std::vector<unsigned long long> ftab_h; std::vector<InkPl> places; InkAdapt* ad = nullptr;   // KV in 8 bits; global KV in the places of the experts (ink_flex.inc)
     std::vector<CUdeviceptr> kc, vc, kh, vh, pah, pmh;
     CUdeviceptr sbuf = 0;                      // device sampling output (INK_SCAP candidates)
     CUdeviceptr pos = 0, arg = 0, apart = 0, X0 = 0, bar_tmp = 0, msg_tmp = 0, scores = 0, logits = 0, logit_out = 0;
@@ -658,6 +815,7 @@ struct InkGState {
         for (auto& g : graph_v) if (g.ex) G->api.cuGraphExecDestroy(g.ex);
         delete ds;
         if (pool) for (int pg : pages) pool->free.push_back(pg);
+        if (flex && ad) for (auto& q : places) ad->vfree.push_back(q);
         for (auto p : allocs) G->api.cuMemFree(p);
     }
 };

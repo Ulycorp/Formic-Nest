@@ -15,55 +15,59 @@ import numpy as np
 
 
 class NgramDrafter:
-    """Prompt-lookup drafts: the longest suffix (max_n .. min_n tokens) of the context that occurred before; the drafts are
-    the tokens that followed its most recent earlier occurrence."""
+    """Prompt-lookup drafts: the longest suffix (at least min_n tokens, counted up to max_n) of the context that occurred before; the
+    drafts are the tokens that followed its most recent occurrence. One table: 3 tokens -> their last position, chained to the
+    earlier ones, so that a step costs the same whatever the length of the context. Kept from one turn to the next: only the
+    new part of the context is indexed."""
+    CHAIN = 24                                       # earlier occurrences looked at
+    PRIOR = {3: 0.35, 4: 0.45, 5: 0.5, 6: 0.55, 7: 0.6, 8: 0.75, 16: 0.88, 32: 0.95}      # acceptance expected before any measurement
 
-    def __init__(self, max_n=6, min_n=2):
-        self.max_n, self.min_n = int(max_n), int(min_n)
-        self.idx = {n: {} for n in range(self.min_n, self.max_n + 1)}
-        self.ins = 0                       # keys ending before this position are indexed
-        self.toks = []
+    def __init__(self, max_n=32, min_n=3):
+        self.max_n, self.min_n = int(max_n), max(3, int(min_n)); self.reset()
 
     def reset(self):
-        self.__init__(self.max_n, self.min_n)
+        self.last = {}; self.prev = []; self.toks = []; self.src = None
 
-    def _index(self, upto):
-        t = self.toks
-        for e in range(self.ins, upto):            # e = end position of the key (inclusive)
-            for n, d in self.idx.items():
-                if e + 1 >= n:
-                    d[tuple(t[e + 1 - n:e + 1])] = e
-        self.ins = max(self.ins, upto)
+    def _extend(self, new):
+        t = self.toks; last = self.last; prev = self.prev; a = len(t); t.extend(new)
+        for e in range(a, len(t)):                   # prev[e] = the earlier end position of the same 3 tokens
+            if e < 2:
+                prev.append(-1); continue
+            k = (t[e - 2], t[e - 1], t[e]); prev.append(last.get(k, -1)); last[k] = e
 
     def propose(self, context, k):
         """context: every token so far (prompt + generated). Returns (drafts, n of the matched suffix)."""
-        if len(context) < len(self.toks) or context[:len(self.toks)] != self.toks:
-            self.reset()
-        self.toks.extend(context[len(self.toks):])
-        L = len(self.toks)
-        if k <= 0 or L < self.min_n + 1:
-            return [], 0
-        self._index(L - 1)                         # every key except the one ending at the last token (the suffix itself)
-        for n in range(min(self.max_n, L - 1), self.min_n - 1, -1):
-            e = self.idx[n].get(tuple(self.toks[L - n:]))
-            if e is not None and e + 1 < L:
-                return list(self.toks[e + 1:min(L, e + 1 + k)]), n
-        return [], 0
+        n = len(self.toks)
+        if context is not self.src or len(context) < n:       # another turn: keep what agrees with it
+            if len(context) < n or context[:n] != self.toks: self.reset(); n = 0
+            self.src = context
+        if len(context) > n: self._extend(context[n:])
+        t = self.toks; L = len(t)
+        if k <= 0 or L < self.min_n + 1: return [], 0
+        e = self.prev[L - 1]; be, bn, c = -1, 0, 0
+        while e >= 0 and c < self.CHAIN:
+            m = 3
+            while m < self.max_n and e - m >= 0 and t[e - m] == t[L - 1 - m]: m += 1
+            if m > bn: be, bn = e, m
+            if m >= self.max_n: break
+            e = self.prev[e]; c += 1
+        if bn >= 8: bn = 8 if bn < 16 else 16 if bn < 32 else 32      # classes of the policy: a long match is nearly always a copy
+        return (t[be + 1:be + 1 + k], bn) if bn >= self.min_n else ([], 0)
 
 
 class SpecPolicy:
     """Draft length B maximising E(B) / c(B+1), E(B) = 1 + a + ... + a^B (a = per-draft acceptance, estimated online per
     match length), c(T) = cost of a T-token verification pass relative to a one-token step (measured online; prior from
-    FORMIC_INK_SPEC_COST="c1,c2,...,c16" or 1 + 0.15 (T - 1), a projection until measured on the target card)."""
+    FORMIC_INK_SPEC_COST="c1,c2,...,c16" or 1 + 0.5 (T - 1), measured on an RTX 3060: 1.48 for T = 2, 2.6 for T = 4)."""
 
     def __init__(self, max_draft=8, prior_a=0.6, decay=0.98):
         self.max_draft = int(max_draft)
         env = os.environ.get("FORMIC_INK_SPEC_COST")
-        prior = [float(x) for x in env.split(",")] if env else [1.0 + 0.15 * (T - 1) for T in range(1, 17)]
+        prior = [float(x) for x in env.split(",")] if env else [1.0 + 0.5 * (T - 1) for T in range(1, 17)]
         self.prior = (prior + [prior[-1]] * 16)[:16]
         self.t = {}                                  # T -> [ewma seconds, samples]
         self.acc = {}                                # match n -> [accepted, rejected] (decayed)
-        self.prior_a, self.decay = prior_a, decay
+        self.prior_a, self.decay = prior_a, decay; self.prior_n = {}
         self.idle = 0
         # drafters with a cost of their own (DSpark: a model pass per window): its time relative to a one-token step,
         # measured online (prior FORMIC_INK_SPEC_DRAFT_COST, default 0.15 = a projection for the RTX 3090)
@@ -76,7 +80,7 @@ class SpecPolicy:
 
     def a(self, n):
         ac, rj = self.acc.get(n, (0.0, 0.0))
-        return (ac + 4 * self.prior_a) / (ac + rj + 4)
+        return (ac + 4 * self.prior_n.get(n, self.prior_a)) / (ac + rj + 4)
 
     def dcost(self):
         if not self.charge_draft:
@@ -153,6 +157,7 @@ def generate(m, st, new_ids, context, max_new, temperature, top_p, rng, eos, gpu
         drafter = None                               # verification passes need the GPU graph
     if drafter is not None and policy is None:
         policy = SpecPolicy()
+    if drafter is not None: policy.prior_n = getattr(drafter, "PRIOR", {})
 
     def armed(rows_extra, fn):
         if not lp_on:

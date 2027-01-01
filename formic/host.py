@@ -94,7 +94,7 @@ def use_gpu(s, con, model=None):
         else: con.say("No NVIDIA GPU found (the CUDA driver is missing or reports no card): running on the CPU, which is very slow.\n"
                       "  With an NVIDIA card: install its driver, then check with `formic doctor`.")
         return False
-    need = {"q4": 24, "f1": 16, "inkling": 12}.get(model.family if model else "q4", 24)
+    need = {"q4": 24, "f1": 16, "inkling": 12, "muse": 12}.get(model.family if model else "q4", 24)
     if sys.platform == "darwin" and (model is None or model.family == "q4"):
         if c["vram_total_mib"] < 22 * 1024:                    # Formic V2 Flash on a Mac whose GPU share is under ~22 GB (Macs of 16 to 24 GB)
             con.say(f"Note: macOS gives the GPU {c['vram_total_mib'] * 2 ** 20 / 1e9:.1f} GB of this Mac's memory; Formic V2 Flash needs about 22 GB to keep every "
@@ -176,7 +176,7 @@ def load_model(model, s, con, log):
         con.say("Note: --exact-read only applies to Formic V2 Flash; ignored.")
     con.say(f"Loading {model.name}" + (" on the GPU" if gpu else " on the CPU") + " (about a minute)...")
     t0 = time.time()
-    loader = {"q4": _load_q4, "f1": _load_f1, "inkling": _load_ink}.get(model.family)
+    loader = {"q4": _load_q4, "f1": _load_f1, "inkling": _load_ink, "muse": _load_muse}.get(model.family)
     if loader is None: raise StoreError(f"{model.name}: unknown model family {model.family!r}")
     api, summary = loader(model, s, gpu, ctx, floor, log)
     summary.setdefault("load_seconds", round(time.time() - t0, 1))
@@ -200,7 +200,8 @@ def _load_q4(model, s, gpu, ctx, floor, log):
                                 layers=getattr(s, "test_layers", None), model_id=model.served_as, profile="auto", auto_tune=bool(getattr(s, "tune", False)),
                                 min_ctx=floor, side_ctx=None if side == "auto" else int(side), drafter=drafter,
                                 slots=getattr(s, "slots", None), slot_ctx=getattr(s, "slot_ctx", None), park_gb=getattr(s, "park_gb", None), experts=getattr(s, "experts", None),
-                                parallel=getattr(s, "parallel", None),
+                                parallel=getattr(s, "parallel", None), group=bool(getattr(s, "group", False)), min_speed=getattr(s, "min_speed", None),
+                                think_guard=getattr(s, "think_guard", None), think_budget=getattr(s, "think_budget", None),
                                 park_dir=getattr(s, "park_dir", None)), log=log)
     try:
         api = Engine.from_backend(be, log=log, options=dict(profile="off"))
@@ -237,15 +238,31 @@ def _load_f1(model, s, gpu, ctx, floor, log):
 
 def _load_ink(model, s, gpu, ctx, floor, log):
     from .api.engine import Engine
-    api = Engine(model.package, model="inkling", backend="auto" if gpu else "cpu", cache_dir=model.cache, ctx_size=ctx,
-                 threads=getattr(s, "threads", 0), options=dict(profile="auto"), log=log)
+    # (a card was asked for: when the model cannot be placed on it, that is said -- never a silent answer at the speed of the processor)
+    api = Engine(model.package, model="inkling", backend=("metal" if sys.platform == "darwin" else "cuda") if gpu else "cpu", cache_dir=model.cache, ctx_size=ctx,
+                 threads=getattr(s, "threads", 0), log=log,
+                 options=dict(profile="auto", speculation="ngram", vram_gb=getattr(s, "vram_gb", 0.0), grow_ctx=model.info.get("grow_ctx", 0) if str(getattr(s, "ctx", "auto")).lower() in ("auto", "fit", "0") else 0))
     api.be.model_id = model.served_as
-    pl = api.plan(); where = pl.get("placement") or "cpu"
+    pl = api.plan(); where = pl.get("placement") or "cpu"; d = pl.get("placement_detail") or {}
     c = card(s) if gpu else None
-    device = c["name"] if (c and where != "cpu") else "CPU"
-    return api, dict(device=device, ctx=int(pl.get("ctx", ctx)), experts=None,
-                     weights=("every matrix on the GPU" if where == "f1x4" else "CPU" if where == "cpu" else f"{where} placement"),
-                     reading=None, tuned=True, mtp=False)
+    device = c["name"] if (c and where != "cpu") else "CPU"; off = int(d.get("host_experts", 0))
+    weights = {"f1x4": "every matrix on the GPU", "f3": "every matrix on the GPU", "cpu": "CPU"}.get(where, f"{where} placement")
+    if where == "f3" and off:
+        weights = (f"{100 * d.get('score_share_in_f3', 1):.1f} % of expert calls served from the GPU; the {off} least used experts ({d.get('host_bytes', 0) / 1e9:.1f} GB) "
+                   f"in host memory, with a cache on the GPU")
+    note = "the context takes room on the GPU as the conversation grows (its keys and values are kept in 8 bits)" if d.get("context_grows") else None
+    return api, dict(device=device, ctx=int(pl.get("ctx", ctx)), experts=None, weights=weights, note=note,
+                     reading="fast (by blocks; not bit-identical to the reference)" if d.get("read_rows") else None, tuned=True, mtp=False)
+
+
+def _load_muse(model, s, gpu, ctx, floor, log):
+    from .api.engine import Engine
+    from .api.backend_muse import MuseBackend
+    if not gpu or sys.platform == "darwin": raise StoreError(f"{model.title} needs an NVIDIA card (RTX 30 or later) in this version of the engine")
+    be = MuseBackend(model.package, ctx, options=dict(park_gb=getattr(s, "park_gb", None), no_drafter=bool(getattr(s, "no_mtp", False)), vram_gb=getattr(s, "vram_gb", 0.0)), log=log, model_id=model.served_as)
+    api = Engine.from_backend(be, log=log, options=dict(profile="off")); pl = be.plan(); w = be.e.placement
+    return api, dict(device=pl["gpu"], ctx=pl["ctx"], experts=None, weights=w, reading="fast (by blocks; not bit-identical to the reference)" if pl["block"] else "exact", tuned=True, mtp=pl["drafter"],
+                     note=(f"the card has no room for the {pl['ctx'] + pl['ctx_short']:,} tokens of context asked for" if pl["ctx_short"] else None))
 
 
 def summary_lines(ld):

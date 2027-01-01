@@ -91,7 +91,7 @@ class Engine:
             self.be = None
         self._ids = itertools.count(1); self._streams = {}; self._cancelled = set(); self._lock = threading.Lock()
         self._q = queue.Queue(); self._worker = None; self._extra = []; self.sessions = {}
-        self.batcher = None
+        self.batcher = None; self._deferred = []
         self.counters = dict(requests=0, completed=0, cancelled=0, errors=0, prompt_tokens=0, generated_tokens=0)
         self.load_seconds = 0.0
         if load:
@@ -142,6 +142,11 @@ class Engine:
         if self._worker is None:
             self._worker = threading.Thread(target=self._run, name="formic-engine", daemon=True); self._worker.start()
         self.session("default")
+        # Formic V2 on a card that does not hold every expert: one thread writes and reads for every request (formic/api/q4_multi.py)
+        mk = getattr(self.be, "group_server", None)
+        if mk is not None and self.batcher is None:
+            bt = mk(self)
+            if bt is not None and self._call(bt.open): self.batcher = bt
         # parallel agents (Formic V2): more workers, each request in its own decoding state on its own CUDA stream
         npar = int(getattr(self.be, "parallel", 1) or 1)
         while len(self._extra) < npar - 1:
@@ -225,6 +230,7 @@ class Engine:
         with self._lock:
             self._streams[rid] = st
         self.counters["requests"] += 1
+        if hasattr(self.batcher, "prepare"): self.batcher.prepare(req)     # (tokenised here, on the thread of the caller: the card goes on)
         self._q.put(("req", req, st))
         return st
 
@@ -280,13 +286,14 @@ class Engine:
         return box["r"]
 
     def _run(self):
-        bound = False; deferred = []
+        bound = False; deferred = self._deferred
         while True:
             bt = self.batcher
             active = bt is not None and bool(bt.jobs)
             if active:
                 try:
-                    job = self._q.get_nowait()
+                    k = next((i for i, x in enumerate(deferred) if x is None or x[0] == "call"), None)     # (calls and the stop do not wait for the batch)
+                    job = deferred.pop(k) if k is not None else self._q.get_nowait()
                 except queue.Empty:
                     job = None
                 if job is None:                       # no new request: one batch pass
@@ -302,6 +309,7 @@ class Engine:
                 job = self._q.get()
             if job is None:
                 return
+            bt = self.batcher                         # (it may have been made while this thread was waiting)
             if not bound and self.be is not None:
                 try:
                     self.be.bind(); bound = True

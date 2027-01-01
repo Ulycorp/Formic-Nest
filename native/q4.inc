@@ -132,6 +132,8 @@ struct Q4State {
     // pending speculative verification (fm_q4_verify): what is needed to keep only the first n tokens of the pass
     int spec_n = 0; std::vector<std::vector<float>> s_conv, s_ssm; std::vector<Q4Trace> tr; std::vector<float> plog; std::vector<int32_t> s_tok;
     Q4GState* g = nullptr;                                     // device copy (GPU graph): authoritative when present
+    struct Q4VmState* vm = nullptr;                            // the blocks of its caches (q4_vm.inc)
+    bool light = false;                                        // a conversation decoded in group passes: its state only, no pass buffers (q4_multi.inc)
     // one snapshot (fm_q4_state_snapshot): position, MTP entries, n-gram context; host copies of the recurrent states when the
     // CPU graph holds them (the GPU graph keeps its copies on the device)
     int sn_pos = -1, sn_mtp = 0; int32_t sn_ctx[4] = { 0, 0, 0, 0 }; size_t sn_mp = 0; int sn_rdelta = 0; std::vector<std::vector<float>> sn_conv, sn_ssm; std::vector<float> sn_pconv;
@@ -354,12 +356,12 @@ static void q4_row_ranges(const Q4PleTable& t, const int64_t* idx, size_t n, std
 // the concatenated n-gram rows of T tokens [T x ple_embed] (bf16 values); ctx = previous tokens before tok[0]. The table
 // (20 GB) is read through the page cache: a row that is not in memory costs a disk read. When the reads are slow (measured),
 // the heads x T pages are first touched in parallel by the pool, so the reads overlap instead of following one another.
-static void q4_ple_rows(Q4Model& m, const int32_t* tok, int T, const int32_t* ctx0, float* rows) {
+static void q4_ple_rows(Q4Model& m, const int32_t* tok, int T, const int32_t* ctx0, float* rows, bool asked = false) {     // asked: q4_ple_ask was called for them
     const Q4PleTable& t = m.ple; int32_t ctx[4] = { ctx0[0], ctx0[1], ctx0[2], ctx0[3] }; const int nh = t.heads;
     std::vector<int64_t> idx((size_t)T * nh);
     for (int i = 0; i < T; i++) { q4_ple_indices(t, tok[i], ctx, idx.data() + (size_t)i * nh); for (int k = 3; k > 0; k--) ctx[k] = ctx[k - 1]; ctx[0] = tok[i]; }
     const double t0 = now_s(); const bool ahead = q4_ple_ahead(m);
-    if (ahead) { std::vector<Q4PageIO::Range> r; q4_row_ranges(t, idx.data(), idx.size(), r); Q4PageIO::fetch(r.data(), r.size()); }   // what was not asked ahead: all at once
+    if (ahead && !asked) { std::vector<Q4PageIO::Range> r; q4_row_ranges(t, idx.data(), idx.size(), r); Q4PageIO::fetch(r.data(), r.size()); }   // what was not asked ahead: all at once
     // more than 25 us per row: page faults, read in parallel. A parallel read hides the latency of the rows, so one call in 32
     // reads them one after the other again and its time replaces the estimate (a table that is now in memory goes back to the
     // serial read: waking the pool costs more than 16 rows that are there).
@@ -374,6 +376,16 @@ static void q4_ple_rows(Q4Model& m, const int32_t* tok, int T, const int32_t* ct
     const double per_row = (now_s() - t0) / (double)(T * nh);
     if (probe) m.ple_ema = per_row;
     else if (!par) m.ple_ema = m.ple_ema == 0 ? per_row : 0.9 * m.ple_ema + 0.1 * per_row;
+}
+// the rows of several conversations (T[i] tokens after ctx[i]) asked from the disk in one go: their waits overlap instead of adding up
+static void q4_ple_ask(Q4Model& m, int n, const int32_t* const* tok, const int* T, const int32_t* const* ctx0) {
+    if (!q4_ple_ahead(m)) return;
+    const Q4PleTable& t = m.ple; std::vector<Q4PageIO::Range> r; std::vector<int64_t> idx((size_t)t.heads);
+    for (int i = 0; i < n; i++) {
+        int32_t ctx[4] = { ctx0[i][0], ctx0[i][1], ctx0[i][2], ctx0[i][3] };
+        for (int k = 0; k < T[i]; k++) { q4_ple_indices(t, tok[i][k], ctx, idx.data()); q4_row_ranges(t, idx.data(), idx.size(), r); for (int j = 3; j > 0; j--) ctx[j] = ctx[j - 1]; ctx[0] = tok[i][k]; }
+    }
+    Q4PageIO::fetch(r.data(), r.size());
 }
 // The tokens tok[0 .. T) will follow the tokens fed to the state so far: the pages of the PLE rows (and of the embedding) of
 // tok[from .. T) are asked from the disk now, in the background, while the GPU works on something else. Changes no result.
@@ -889,7 +901,7 @@ static void q4_read_fit(Q4Model& m, Q4State& S); static int q4_read_layers_of(co
 static int q4_read_block(const Q4Model& m); static int q4_read_block_of(const Q4Model& m, const Q4State& S); static int q4_gblock(Q4Model& m, Q4State& S, const int32_t* tok, int N, const int32_t* nxt); static void q4_gblock_rows(Q4State& S, int ch, bool on);
 static bool q4_gblk_mtp_take(Q4State& S);
 static bool q4_gblock_fits(const Q4Model& m, const Q4State& S, int pos, int N); static int q4_read_layers(const Q4Model& m);
-static int q4_gsuper(Q4Model& m, Q4State& S, const int32_t* tok, const std::vector<int>& Ns, const int32_t* nxt); static void q4_gsuper_rows(Q4State& S, int ch, bool on);
+struct Q4Sweep; static int q4_gsuper(Q4Model& m, Q4State& S, const int32_t* tok, const std::vector<int>& Ns, const int32_t* nxt, Q4Sweep* sw = nullptr); static void q4_gsuper_rows(Q4State& S, int ch, bool on);
 FM_API int fm_q4_state_fork(void* p, void* src, void* dst, int n) {
     Q4Model& m = Q4(p); Q4State& A = *(Q4State*)src; Q4State& B = *(Q4State*)dst; const fm_q4_config& c = m.c;
     if (&A == &B || n < 0 || n > A.max_ctx || n > B.max_ctx) { set_err("fork: bad range"); return -1; }
@@ -1588,3 +1600,7 @@ FM_API int fm_q4_times(void* p, double* out, int reset) {
     if (reset) m.t_hc = m.t_gdn = m.t_attn = m.t_moe = m.t_ple = m.t_head = 0;
     return 6;
 }
+#include "q4_xh.inc"
+#include "q4_vm.inc"
+#include "q4_multi.inc"
+#include "q4_vision.inc"

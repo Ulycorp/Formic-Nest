@@ -32,7 +32,8 @@ def lib():
             "fm_ink_forward": ([vp, vp, vp, i32, vp, i32, vp], i32), "fm_ink_forward_greedy": ([vp, vp, vp, i32, vp], i32),
             "fm_ink_group_stats": ([vp, vp, vp, i32], i32), "fm_ink_set_fwp": ([vp, i32], None), "fm_ink_taps": ([vp, vp, i32, vp, i32, vp], i32),
             "fm_ink_dspark_setup": ([vp, vp, vp, vp, vp, vp, i32, vp, vp, i32], i32), "fm_ink_dspark_draft": ([vp, vp, i32, vp], i32),
-            "fm_ink_bench_experts": ([vp, vp, i32, i32, i32, vp], i32),
+            "fm_ink_bench_experts": ([vp, vp, i32, i32, i32, vp], i32), "fm_fx3_stats": ([vp, i32, vp], i32), "fm_ink_dup": ([vp, ctypes.c_char_p], None), "fm_ink_set_table": ([vp, i32], None), "fm_ink_set_vec": ([vp, i32], i32), "fm_ink_set_read": ([vp, i32], None), "fm_ink_set_kv8": ([vp, i32], None), "fm_ink_hcache_info": ([vp, ctypes.POINTER(ctypes.c_double)], i32), "fm_ink_read_info": ([vp, ctypes.POINTER(ctypes.c_double)], i32),
+            "fm_ink_gpu_setup_f3": ([vp, ctypes.c_char_p, i32, ctypes.c_double, vp, i32, i32, ctypes.c_double, vp], i32),
             "fm_ink_forward_sample": ([vp, vp, vp, i32, ctypes.c_float, ctypes.c_float, vp, vp, vp, vp], i32),
             "fm_ink_times": ([vp, dp, i32], i32), "fm_ink_reset_times": ([vp], None),
             "fm_ink_gpu_setup": ([vp, ctypes.c_char_p, i32, ctypes.c_double, ctypes.c_char_p], i32),
@@ -54,7 +55,7 @@ def lib():
             "fm_ink_vision_setup": ([vp, vp, vp, vp, vp, i32], i32), "fm_ink_vision_forward": ([vp, i32, vp, vp, vp, i32], i32),
             "fm_vis_erf": ([ctypes.c_float], ctypes.c_float),
             "fm_ink_mm_arm": ([vp, vp, i32, vp, i32], i32), "fm_ink_mm_disarm": ([vp], None),
-            "fm_ink_snap_save": ([vp, vp], vp), "fm_ink_snap_restore": ([vp, vp, vp], i32), "fm_ink_snap_free": ([vp], None),
+            "fm_ink_mark_save": ([vp, vp], vp), "fm_ink_snap_save": ([vp, vp], vp), "fm_ink_snap_restore": ([vp, vp, vp], i32), "fm_ink_snap_free": ([vp], None),
             "fm_ink_snap_bytes": ([vp], ctypes.c_double), "fm_ink_snap_pos": ([vp], i32), "fm_ink_state_fork": ([vp, vp, vp], i32),
         }.items():
             fn = getattr(L, name, None)
@@ -79,11 +80,16 @@ def make_config(pkg_dir, bf16_flow=True, chunk=64):
     return cfg, c
 
 
+def _fkdir(cache):
+    """Resume index of the K segments: fk2 (segments of whole 64-column pairs, F3 view) when it was prepared, else fk1."""
+    d = os.path.join(cache, "fk2"); return d if os.path.exists(os.path.join(d, "fk1_report.json")) else os.path.join(cache, "fk1")
+
+
 class InkModel(qn.Model):
     """Inkling engine. Same cache layout as the Qwen runtime: <cache>/fe8_index_v1.bin, <cache>/fv1/ (verified FV2 views)."""
 
     def __init__(self, pkg_dir, cache_dir, threads=0, page_bytes=65536, check_crc=False, fastview=True, bf16_flow=True, chunk=64, fk=False):
-        self.pkg = pkg_dir; self.cache = cache_dir
+        self.pkg = pkg_dir; self.cache = cache_dir; self.vram_limit = 0.0             # bytes of the card to stay under (0: all of it)
         self.cfg, self.c = make_config(pkg_dir, bf16_flow, chunk)
         os.makedirs(cache_dir, exist_ok=True)
         self.h = lib().fm_ink_load(pkg_dir.encode("utf-8"), cache_dir.encode("utf-8"), ctypes.byref(self.cfg), int(threads),
@@ -101,8 +107,8 @@ class InkModel(qn.Model):
                     self.fv_detach(); self.fastview = 0
                     raise RuntimeError("fast-view files present that were not verified: run `python -m formic.ink.prepare`")
                 self.fk_attached = 0
-                if fk and self.fastview and os.path.isdir(os.path.join(cache_dir, "fk1")):
-                    self.fk_attached = self.fk_attach(os.path.join(cache_dir, "fk1"))
+                if fk and self.fastview and os.path.isdir(_fkdir(cache_dir)):
+                    self.fk_attached = self.fk_attach(_fkdir(cache_dir))
 
     def close(self):
         if getattr(self, "h", None):
@@ -152,6 +158,18 @@ class InkModel(qn.Model):
         lib().fm_ink_gpu_use(self.h, 1)
         self._gpu_on = True
 
+    def gpu_setup_f3(self, budget_bytes, scores=None, max_f3=-1, device=0, host=False, kv_full=0.0, kv8=False):
+        """Everything in VRAM: attention and head in F1X4, experts in F3 (3 bits per weight) by decreasing score, the ones that do not
+        fit in FV2, or (host=True) in F3 in page-locked host memory, read over PCIe. scores: [n_layers, n_exp]."""
+        sc = None
+        if scores is not None:
+            sc = np.ascontiguousarray(scores, dtype=np.float32).reshape(-1); assert sc.size == self.c["n_layers"] * self.c["n_exp"]
+        rep = (ctypes.c_double * 13)()
+        if lib().fm_ink_gpu_setup_f3(self.h, qn.nvrtc_path().encode("utf-8"), int(device), float(budget_bytes), sc.ctypes.data if sc is not None else None, int(max_f3), (1 if host else 0) | (2 if kv8 else 0), float(kv_full), rep):
+            raise RuntimeError("fm_ink_gpu_setup_f3 failed: " + qn._err())
+        lib().fm_ink_gpu_use(self.h, 1); self._gpu_on = True
+        return dict(zip(("f3_experts", "fv2_experts", "f3_bytes", "fv2_bytes", "score_share_in_f3", "seconds", "host_experts", "host_bytes", "small_bytes", "cache_slots", "expert_min", "expert_max", "expert_place"), list(rep)))
+
     def gpu_setup_hybrid(self, budget_bytes, reserve_bytes=1.5e9, scores=None, device=0, expert_cap_bytes=0.0, mixed=False):
         """GPUs that cannot hold every expert: FV2 everywhere, the most used experts in VRAM, the others in page-locked host
         memory read over PCIe by the kernels (bit-identical results). scores: [n_layers, n_exp] (e.g. expert_counts())."""
@@ -169,23 +187,90 @@ class InkModel(qn.Model):
         self._gpu_on = True
         return dict(zip(("resident_experts", "streamed_experts", "resident_expert_bytes", "streamed_bytes", "score_share_in_vram", "vram_free"), list(rep)))
 
-    def state_vram_bytes(self, max_ctx):
-        """VRAM of one GPU state of max_ctx positions (bf16 KV caches, histories, attention scratch, pass buffers)."""
+    def state_vram_bytes(self, max_ctx, grouped=False, kv8=False):
+        """VRAM of one GPU state of max_ctx positions (bf16 KV caches, histories, attention scratch, pass buffers).
+        grouped: attention by groups of heads (F3 placement), without scratch per key. kv8: keys and values in 8 bits, without those
+        of the global layers (global_kv_bytes)."""
         c = self.c; KD = c["n_kv"] * c["head_dim"]; nh = max(c["n_heads"], c["swa_heads"]); hd = c["head_dim"]
         napps = c["loop_start"] + c["passes"] * (c["loop_end"] - c["loop_start"]) + c["n_layers"] - c["loop_end"]
         loop_full = sum(1 for i in range(c["loop_start"], c["loop_end"]) if not c["sliding"][i])
         full = sum(1 for i in range(c["n_layers"]) if not c["sliding"][i]) + (c["passes"] - 1) * loop_full
         kv = (napps - full) * min(max_ctx, c["window"] + self.chunk) * KD * 2 * 2 + full * max_ctx * KD * 2 * 2
-        scratch = 16 * nh * max_ctx * 4 + 16 * nh * (max_ctx // 128 + 1) * hd * 4 + 2 * 16 * (c["vocab_out"] + 8) * 4
-        return kv + scratch + napps * 16 * c["hidden"] * 4 + 64e6
+        if kv8:
+            kv = (napps - full) * ((min(max_ctx, c["window"] + self.chunk) + 31) // 32) * 33792 * 2
+        keys = 128 if grouped else max_ctx
+        scratch = 16 * nh * keys * 4 + 16 * nh * (keys // 128 + 1) * hd * 4 + 2 * 16 * (c["vocab_out"] + 8) * 4
+        return kv + scratch + napps * 16 * c["hidden"] * 4 + (160e6 if grouped else 64e6)
 
-    def gpu_auto(self, max_ctx=8192, device=0, margin=0.5e9, scores=None):
-        """Best placement that fits the free VRAM: F1X4 everywhere (fastest), else FV2 everywhere, else hybrid (most used
-        experts in VRAM -- <cache>/expert_counts.npy from tools/ink_expert_stats.py if present -- the rest over PCIe)."""
-        self.gpu_init(device)
-        reserve = self.state_vram_bytes(max_ctx) + margin
+    def global_kv_bytes(self, max_ctx):
+        """keys and values of max_ctx positions in the global layers, in 8 bits (pages of 2976 rows, native/ink_flex.inc)"""
+        c = self.c; full = sum(1 for i in range(c["n_layers"]) if not c["sliding"][i]) + (c["passes"] - 1) * sum(1 for i in range(c["loop_start"], c["loop_end"]) if not c["sliding"][i])
+        return full * 2 * ((max_ctx + 2975) // 2976) * 93 * 33792
+
+    def gpu_info(self):
+        g = super().gpu_info()
+        if self.vram_limit and g.get("total"): g["free"] = max(0.0, min(g["free"], self.vram_limit - (g["total"] - g["free"]))); g["total"] = min(g["total"], self.vram_limit)
+        return g
+
+    def read_info(self):
+        a = (ctypes.c_double * 4)(); lib().fm_ink_read_info(self.h, a)
+        return dict(rows=int(a[0]), bytes=a[1], blocks=int(a[2]), tokens=int(a[3]))
+
+    def hcache_info(self):
+        a = (ctypes.c_double * 12)(); lib().fm_ink_hcache_info(self.h, a)
+        return dict(slots=int(a[0]), slot_bytes=a[1], host_experts=int(a[2]), copies=int(a[3]), hits=int(a[4]), rounds=int(a[5]), exchanges=int(a[6]), exchange_ms=a[7],
+                    evicted=int(a[8]), filled=int(a[9]), free_places=int(a[10]), context_grows=bool(a[11]))
+
+    def expert_scores(self):
+        """How often each expert is chosen [n_layers, n_exp]: <cache>/expert_counts.npy (measured on this machine), else the counts
+        shipped with the engine (Formic V1.5: code, prose and conversations), else None."""
+        shape = (self.c["n_layers"], self.c["n_exp"])
+        for p in (os.path.join(self.cache, "expert_counts.npy"), os.path.join(os.path.dirname(os.path.abspath(__file__)), "expert_use_v15.npy")):
+            if os.path.exists(p):
+                a = np.load(p)
+                if a.shape == shape:
+                    return a
+        return None
+
+    def context_grows(self):
+        """True when gpu_auto will let the context grow in the places of the experts (native/ink_flex.inc): a long context then costs nothing
+        until it is used. CUDA, a cache prepared by this version."""
+        if sys.platform == "darwin" or not self.fastview or os.environ.get("FORMIC_INK_PLACE", "f3") == "exact" or os.environ.get("FORMIC_NO_FK") == "1":
+            return False
+        off = any(os.environ.get(k, "1")[:1] == "0" for k in ("FORMIC_INK_KV8", "FORMIC_INK_AG", "FORMIC_INK_TABLE"))
+        return not off and os.path.exists(os.path.join(self.cache, "fk2", "fk1_report.json"))
+
+    def _auto_f3(self, max_ctx, margin, scores, states):
+        """CUDA: attention and head in F4S (4 bits), experts in F3 (3 bits), read directly by kernels on tables of sums; prompts read by blocks. The
+        experts the card cannot hold beside the context stay in host memory with a cache in VRAM. None: not possible here."""
+        fk2 = os.path.join(self.cache, "fk2")
+        if not self.fastview or not os.path.exists(os.path.join(fk2, "fk1_report.json")) or os.environ.get("FORMIC_NO_FK") == "1":
+            return None
+        if not getattr(self, "fk_attached", 0):
+            self.fk_attached = self.fk_attach(fk2)
+        os.environ.setdefault("FORMIC_CUBLAS", qn.cublas_path())       # block reading of the prompts: the core loads cuBLAS from there
+        kv8 = states == 1 and self.context_grows()
+        if kv8: os.environ.setdefault("FORMIC_INK_READ_ROWS", "1024")          # blocks of 1,024 tokens (+17 % over 512 on an RTX 3060): the experts give the room
+        rows = int(os.environ.get("FORMIC_INK_READ_ROWS", "512") or 512)
+        reserve = states * self.state_vram_bytes(max_ctx, grouped=True, kv8=kv8) + margin + (0.08e9 + 0.37e6 * rows if self.gpu_info()["cc"] >= 75 else 0.0)      # the blocks of the reading: RTX 20 and later
         budget = self.gpu_info()["free"] - reserve
-        fkdir = os.path.join(self.cache, "fk1")
+        rep = self.gpu_setup_f3(budget, self.expert_scores() if scores is None else scores, host=True, kv8=kv8, kv_full=self.global_kv_bytes(max_ctx) if kv8 else 0.0)
+        if not any(k in os.environ for k in ("FORMIC_INK_FAST", "FORMIC_INK_MSG3", "FORMIC_INK_MBAR")): self.set_fast(3)      # merged launches, same bits (-7 % per token on an RTX 3060)
+        rep.update(placement="f3", budget=budget, reserve=reserve, read_rows=self.read_info()["rows"], context_grows=self.hcache_info()["context_grows"])
+        return rep
+
+    def gpu_auto(self, max_ctx=8192, device=0, margin=0.5e9, scores=None, states=1):
+        """Best placement for the free VRAM. CUDA: F3 experts (_auto_f3), the fastest, not bit-identical to the reference. FORMIC_INK_PLACE=exact
+        (or a cache prepared by an older version): the bit-identical kernels -- F1X4 everywhere, else FV2 everywhere, else hybrid
+        (most used experts in VRAM, the rest over PCIe). states: conversations held at the same time."""
+        self.gpu_init(device)
+        if sys.platform != "darwin" and os.environ.get("FORMIC_INK_PLACE", "f3") != "exact":
+            rep = self._auto_f3(max_ctx, margin, scores, states)
+            if rep is not None:
+                return rep
+        reserve = states * self.state_vram_bytes(max_ctx) + margin
+        budget = self.gpu_info()["free"] - reserve
+        fkdir = _fkdir(self.cache)
         # F1X4 everywhere with the FV2-K segments (rows split in K segments: many more parallel units on a big GPU)
         if self.fastview and os.path.isdir(fkdir) and os.environ.get("FORMIC_NO_FK") != "1":
             self.fk_attached = self.fk_attach(fkdir)
@@ -204,10 +289,9 @@ class InkModel(qn.Model):
             raise RuntimeError(f"weights do not fit the unified-memory budget ({budget / 1e9:.1f} GB after reserving {reserve / 1e9:.1f} GB "
                                "for the states): neither F1X4 nor FV2 fits; the PCIe hybrid placement does not exist on Apple Silicon")
         if scores is None:
-            p = os.path.join(self.cache, "expert_counts.npy")
-            scores = np.load(p) if os.path.exists(p) else None
+            scores = self.expert_scores()
         rep = self.gpu_setup_hybrid(64e9, reserve_bytes=reserve, scores=scores)
-        rep.update(placement="hybrid", reserve=reserve, scores="expert_counts.npy" if scores is not None else "uniform")
+        rep.update(placement="hybrid", reserve=reserve, scores="measured" if scores is not None else "uniform")
         return rep
 
     def set_kv32(self, on=True):
@@ -233,7 +317,7 @@ class InkModel(qn.Model):
     @staticmethod
     def prof(on=True):
         """Per-kernel GPU timing (CUDA events, one synchronisation per launch): use with gpu_graphs(False)."""
-        lib().fm_ink_prof(1 if on else 0)
+        lib().fm_ink_prof(int(on))
 
     @staticmethod
     def prof_get():
@@ -428,6 +512,13 @@ class InkModel(qn.Model):
         z = lib().fm_ink_snap_save(self.h, state.h)
         if not z:
             raise RuntimeError("fm_ink_snap_save failed: " + qn._err())
+        return InkSnapshot(z)
+
+    def mark(self, state):
+        """-> InkSnapshot: a resume point of this state (sliding windows and convolution histories; the global KV rows stay on the card)"""
+        z = lib().fm_ink_mark_save(self.h, state.h)
+        if not z:
+            raise RuntimeError("fm_ink_mark_save failed: " + qn._err())
         return InkSnapshot(z)
 
     def restore(self, state, snap):

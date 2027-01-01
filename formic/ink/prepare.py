@@ -99,11 +99,11 @@ def prepare(pkg, cache, threads=0, rebuild=False, log=print):
 def prepare_fk(pkg, cache, threads=0, rebuild=False, min_cols=256, log=print):
     """FV2-K resume index of every matrix (exact decoder states at K-segment boundaries; FV2 payload unchanged): the GPU then
     splits each row in K segments computed in parallel and reduced in a fixed order (+ the CPU folds them in the same order).
-    -> <cache>/fk1/<name>.fk1. Small matrices (few 32-row tiles) get the most segments."""
+    -> <cache>/fk2/<name>.fk1. Small matrices (few 32-row tiles) get the most segments."""
     from ..prepare import seg_cols_for
     t0 = time.time()
     m = inkn.InkModel(pkg, cache, threads=threads, fastview=True, fk=False)
-    fkdir = os.path.join(cache, "fk1"); os.makedirs(fkdir, exist_ok=True)
+    fkdir = os.path.join(cache, "fk2"); os.makedirs(fkdir, exist_ok=True)
     rep_path = os.path.join(fkdir, "fk1_report.json")
     report = json.load(open(rep_path)) if (os.path.exists(rep_path) and not rebuild) else {}
     tot = 0; hist = {}
@@ -113,6 +113,8 @@ def prepare_fk(pkg, cache, threads=0, rebuild=False, min_cols=256, log=print):
         i = m.matrix_id(name); inf = m.matrix_info(i); ex = "experts" in name
         # measured on the RTX 3090: experts 2048 units / 256 columns, other matrices 4096 units / 128 columns (+5 %)
         sc = seg_cols_for(inf["m"], inf["n"], target_units=2048 if ex else 4096, min_cols=min_cols if ex else min_cols // 2)
+        if ex and sc < inf["n"] and sc % 64:          # F3 view: segments of whole 64-column pairs, all of the same width
+            sc = max(d for d in range(64, inf["n"], 64) if inf["n"] % d == 0 and d <= sc)
         path = os.path.join(fkdir, name + ".fk1"); r = report.get(name)
         if r and r.get("seg_cols") == sc and (sc >= inf["n"] or os.path.exists(path)) and not rebuild:
             tot += r.get("bytes", 0); continue

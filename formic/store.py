@@ -22,7 +22,8 @@ import hashlib, json, os, re, shutil, sys, tarfile, time
 
 DEFAULT_MODEL = "formic-v2-flash"
 # name -> what the command needs to know. `repo` can be overridden with FORMIC_REPO_<NAME> (upper case, - and . become _), for
-# instance FORMIC_REPO_FORMIC_V1_5=org/name. default_ctx: context of `--ctx auto` on a GPU (V2 Flash computes its own).
+# instance FORMIC_REPO_FORMIC_V1_5=org/name. default_ctx: context of `--ctx auto` on a GPU (V2 Flash computes its own);
+# grow_ctx: the one taken when the context only uses the room it needs (V1.5, CUDA).
 REGISTRY = {
     "formic-v2-flash": dict(
         repo="Ulycorp/Formic-V2-Flash", family="q4", title="Formic V2 Flash", base="Qwen4-35B-A3B",
@@ -39,12 +40,23 @@ REGISTRY = {
     "formic-v1.5": dict(
         repo="YnsELY/Formic-V1.5", family="inkling", title="Formic V1.5", base="Inkling 2 Mini", experimental=True,
         summary="Inkling 2 Mini (mixture of experts) in 8.86 GB; vision. Experimental",
-        archives=("package.tar",), sums="SHA256SUMS.txt", default_ctx=16384,
+        archives=("package.tar",), sums="SHA256SUMS.txt", default_ctx=16384, grow_ctx=131072,
         download_gb=8.86, package_gb=8.86, cache_gb=9.5, aliases=("v1.5", "v15", "formic-v15", "formic-v1-5", "inkling", "formic-v1.5")),
+    # one package per version: the matrices in the FG format, the files of the model, the drafter (drafter/); nothing to prepare
+    "formic-muse-1.5": dict(
+        repo="Ulycorp/Formic-Muse-1.5", family="muse", title="Formic Muse 1.5", base="Muse Glimmer 1.5 30B", experimental=True,
+        summary="Muse Glimmer 1.5 (dense, 30B) in 12.9 GB, the closest to the original; vision, DFlash2 drafter. Experimental",
+        archives=("package.tar",), sums="SHA256SUMS.txt", default_ctx=131072,
+        download_gb=16.0, package_gb=16.0, cache_gb=0.0, aliases=("muse", "muse-1.5", "formic-muse", "formic-muse-1.5")),
+    "formic-muse-1.5-mini": dict(
+        repo="Ulycorp/Formic-Muse-1.5-Mini", family="muse", title="Formic Muse 1.5 Mini", base="Muse Glimmer 1.5 30B", experimental=True,
+        summary="Muse Glimmer 1.5 (dense, 30B) in 8.9 GB, the fastest on small cards; vision, DFlash2 drafter. Experimental",
+        archives=("package.tar",), sums="SHA256SUMS.txt", default_ctx=131072,
+        download_gb=12.1, package_gb=12.1, cache_gb=0.0, aliases=("muse-mini", "muse-1.5-mini", "formic-muse-mini", "formic-muse-1.5-mini")),
 }
 ALIASES = {a: n for n, i in REGISTRY.items() for a in i["aliases"]}
-FAMILY_MODEL = {i["family"]: n for n, i in REGISTRY.items()}         # family of a package -> the model it is
-FAMILY_TITLE = {"q4": "Formic V2 Flash", "f1": "Formic V1", "inkling": "Formic V1.5"}
+FAMILY_MODEL = {i["family"]: n for n, i in reversed(REGISTRY.items())}         # family of a package -> the model it is
+FAMILY_TITLE = {"q4": "Formic V2 Flash", "f1": "Formic V1", "inkling": "Formic V1.5", "muse": "Formic Muse 1.5"}
 PACKAGE_DIRS = ("coeur", "table_ple_4bits", "annexes")                # Formic V2 Flash; V1 and V1.5 are flat directories with aux.config.json
 
 
@@ -53,6 +65,7 @@ def detect_family(path):
     package directory holds; None when it is not a Formic package."""
     if not path or not os.path.isdir(path): return None
     if all(os.path.isdir(os.path.join(path, d)) for d in PACKAGE_DIRS): return "q4"
+    if os.path.isfile(os.path.join(path, "index.json")) and os.path.isfile(os.path.join(path, "tables.safetensors")): return "muse"
     cfg = os.path.join(path, "aux.config.json")
     if os.path.isfile(cfg):
         try: mt = str(json.load(open(cfg, encoding="utf-8")).get("model_type", ""))
@@ -60,6 +73,16 @@ def detect_family(path):
         if mt.startswith("inkling"): return "inkling"
         if mt.startswith("qwen3"): return "f1"
     return None
+
+
+def package_model(path, family):
+    """the model of the store a package directory is: its family, and for Formic Muse 1.5 the size of its matrices"""
+    if family == "muse":
+        try:
+            ix = json.load(open(os.path.join(path, "index.json"), encoding="utf-8")); v = next(m["version"] for n, m in ix["matrices"].items() if n.endswith("down_proj.weight") and "vision" not in n)
+            if ix["versions"][v]["MOTS"] < 28: return "formic-muse-1.5-mini"
+        except (OSError, ValueError, KeyError, StopIteration): pass
+    return FAMILY_MODEL[family]
 
 
 class StoreError(RuntimeError):
@@ -154,6 +177,7 @@ class Model:
     def prepared(self):
         """the execution cache is complete: every view was built and verified (and, for V2 Flash, the PLE table and the
         embedding rows are there)"""
+        if self.family == "muse": return self.downloaded()                # read as it is
         need = [os.path.join("fv1", "fv1_report.json")] + (["ple_codes_i8.bin.json", "embed_bf16.bin"] if self.family == "q4" else [])
         if not all(os.path.exists(os.path.join(self.cache, f)) for f in need):
             return False
@@ -175,7 +199,7 @@ def resolve(spec=None, cache_dir=None):
                              f"a Formic V1 or V1.5 package holds aux.config.json and the .fe8 files")
         tag = hashlib.sha256(p.encode("utf-8")).hexdigest()[:12]
         c = os.path.abspath(cache_dir) if cache_dir else os.path.join(home(), "caches", os.path.basename(p.rstrip("/\\")) + "-" + tag)
-        info = dict(REGISTRY[FAMILY_MODEL[fam]], served_as=FAMILY_MODEL[fam], title=f"{FAMILY_TITLE[fam]} (package {p})")
+        name = package_model(p, fam); info = dict(REGISTRY[name], served_as=name, title=f"{REGISTRY[name]['title']} (package {p})")
         return Model(os.path.basename(p.rstrip("/\\")) or "local", info, p, c, state_path=os.path.join(c, "model.json"), local=True)
     name = canonical(spec)
     if name in REGISTRY:
@@ -351,8 +375,8 @@ def pull(model, con=None, token=None, force=False):
         try: desc = json.load(open(dp, encoding="utf-8"))
         except ValueError: raise StoreError(f"formic.json of {repo} is not valid JSON") from None
         desc = {k: (tuple(v) if k == "archives" else v) for k, v in desc.items() if k in ("family", "archives", "sums", "title", "summary")}
-        if desc.get("family") not in (None, "q4", "f1", "inkling"):
-            raise StoreError(f"formic.json of {repo}: unknown family {desc.get('family')!r} (this version of formic knows q4, f1, inkling)")
+        if desc.get("family") not in (None, "q4", "f1", "inkling", "muse"):
+            raise StoreError(f"formic.json of {repo}: unknown family {desc.get('family')!r} (this version of formic knows q4, f1, inkling, muse)")
         info.update(desc); model.save_state(descriptor={k: (list(v) if isinstance(v, tuple) else v) for k, v in desc.items()}, family=info.get("family", "q4"))
     sums = {}
     for line in open(fetch(info["sums"]), encoding="utf-8"):
@@ -459,8 +483,10 @@ def prepare(model, con=None, threads=0, rebuild=False):
             if old is None: os.environ.pop("FORMIC_NO_FK", None)
             else: os.environ["FORMIC_NO_FK"] = old
     elif model.family == "inkling":
-        from .ink.prepare import prepare as ink_prepare
+        from .ink.prepare import prepare as ink_prepare, prepare_fk as ink_prepare_fk
         s = ink_prepare(model.package, model.cache, threads, rebuild, log=log)
+        if not s.get("failures") and sys.platform != "darwin":           # index of the K segments: the 3-bit experts of the NVIDIA cards need it
+            ink_prepare_fk(model.package, model.cache, threads, rebuild, log=lambda *a: None)
     else:
         raise StoreError(f"{model.name}: unknown model family {model.family!r}")
     con.done()

@@ -43,6 +43,7 @@ struct CudaApi {
     CUresult (*cuMemcpyDtoDAsync)(CUdeviceptr, CUdeviceptr, size_t, CUstream) = nullptr;   // W4 (batch gather)
     CUresult (*cuMemcpyDtoHAsync)(void*, CUdeviceptr, size_t, CUstream);
     CUresult (*cuMemsetD32)(CUdeviceptr, unsigned, size_t);
+    CUresult (*cuMemsetD32Async)(CUdeviceptr, unsigned, size_t, CUstream);
     CUresult (*cuStreamCreate)(CUstream*, unsigned);
     CUresult (*cuStreamSynchronize)(CUstream);
     CUresult (*cuStreamWaitEvent)(CUstream, CUevent, unsigned);
@@ -63,6 +64,12 @@ struct CudaApi {
     CUresult (*cuGraphLaunch)(CUgraphExec, CUstream) = nullptr;
     CUresult (*cuGraphExecDestroy)(CUgraphExec) = nullptr;
     CUresult (*cuGraphDestroy)(CUgraph) = nullptr;
+    CUresult (*cuStreamQuery)(CUstream) = nullptr;        // optional: on Windows it hands the launches made so far over to the card
+    // virtual memory (optional, q4_vm.inc)
+    CUresult (*cuMemAddressReserve)(CUdeviceptr*, size_t, size_t, CUdeviceptr, unsigned long long) = nullptr; CUresult (*cuMemAddressFree)(CUdeviceptr, size_t) = nullptr;
+    CUresult (*cuMemCreate)(unsigned long long*, size_t, const void*, unsigned long long) = nullptr; CUresult (*cuMemRelease)(unsigned long long) = nullptr;
+    CUresult (*cuMemMap)(CUdeviceptr, size_t, size_t, unsigned long long, unsigned long long) = nullptr; CUresult (*cuMemUnmap)(CUdeviceptr, size_t) = nullptr; CUresult (*cuCtxSynchronize)() = nullptr;
+    CUresult (*cuMemSetAccess)(CUdeviceptr, size_t, const void*, size_t) = nullptr; CUresult (*cuMemGetAllocationGranularity)(size_t*, const void*, int) = nullptr; CUresult (*cuCtxGetDevice)(CUdevice*) = nullptr;
     CUresult (*cuModuleUnload)(CUmodule) = nullptr;       // optional: a module recompiled live frees the old one
     CUresult (*cuOccupancyMaxActiveBlocksPerMultiprocessor)(int*, CUfunction, int, size_t) = nullptr;   // session 8 (optional)
     int (*nvrtcCreateProgram)(void**, const char*, const char*, int, const char* const*, const char* const*);
@@ -75,6 +82,13 @@ struct CudaApi {
     int (*nvrtcVersion)(int*, int*);
 };
 
+// kernel development: FORMIC_KSRC_DIR = a folder whose <name>.cu files replace the built-in kernel sources (no rebuild of the library)
+static std::string fm_ksrc(const char* name, const char* dflt) {
+    const char* d = getenv("FORMIC_KSRC_DIR"); if (!d || !*d) return dflt;
+    FILE* f = fopen((std::string(d) + "/" + name + ".cu").c_str(), "rb"); if (!f) return dflt;
+    std::string s; char b[4096]; size_t n; while ((n = fread(b, 1, sizeof b, f)) > 0) s.append(b, n); fclose(f); return s;
+}
+#define FM_KSRC(X) fm_ksrc(#X, X)
 static const char* FV2_KERNEL_SRC = R"KERNEL(
 typedef unsigned int u32; typedef unsigned short u16; typedef unsigned char u8; typedef unsigned long long u64;
 struct FVDev {
@@ -237,8 +251,21 @@ __device__ __forceinline__ void renorm(KLane& L, u32 nx, bool active, int gbase,
 // per warp: 32 rows x 8 columns (one E8 block) of decoded BF16 weights, 16 B per row (conflict-free ldmatrix), 512 B
 __shared__ __align__(16) u32 s_tc[8][32 * 4];
 __device__ __forceinline__ u32 pk2(float lo, float hi) { return (__float_as_uint(lo) >> 16) | (__float_as_uint(hi) & 0xffff0000u); }
+// RTX 20 (TC_HALF, sm_75): Tensor Cores for fp16, not for bf16. The same bf16 values go through them written in fp16, which holds their 8
+// significant bits from 2^-17 to 65504 (smaller values: multiples of 2^-24). tc_h: a value; tc_b2h: a pair of bf16 values
+#ifndef TC_HALF
+#define TC_HALF (__CUDA_ARCH__ >= 750 && __CUDA_ARCH__ < 800)
+#endif
+#if TC_HALF
+__device__ __forceinline__ u32 tc_h(const float v) { unsigned short r; asm("cvt.rn.f16.f32 %0, %1;" : "=h"(r) : "f"(fminf(fmaxf(v, -65504.f), 65504.f))); return (u32)r; }
+__device__ __forceinline__ u32 tc_b2h(const u32 w) { return tc_h(__uint_as_float(w << 16)) | (tc_h(__uint_as_float(w & 0xffff0000u)) << 16); }
+__device__ __forceinline__ void mma_f16_k8(float* d, u32 a0, u32 a1, u32 b0) {
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]) : "r"(a0), "r"(a1), "r"(b0));
+}
+#endif
 __device__ __forceinline__ void ldsm_x2(u32& r0, u32& r1, const void* p) {
-#if __CUDA_ARCH__ >= 800
+#if __CUDA_ARCH__ >= 750
     const u32 a = (u32)__cvta_generic_to_shared(p);
     asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];" : "=r"(r0), "=r"(r1) : "r"(a));
 #else
@@ -246,7 +273,9 @@ __device__ __forceinline__ void ldsm_x2(u32& r0, u32& r1, const void* p) {
 #endif
 }
 __device__ __forceinline__ void mma_bf16_k8(float* d, u32 a0, u32 a1, u32 b0) {
-#if __CUDA_ARCH__ >= 800
+#if TC_HALF
+    mma_f16_k8(d, tc_b2h(a0), tc_b2h(a1), tc_b2h(b0));
+#elif __CUDA_ARCH__ >= 800
     asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
                  : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]) : "r"(a0), "r"(a1), "r"(b0));
 #else
@@ -825,8 +854,22 @@ extern "C" __global__ void fk_reduce(const FKLaunch Ls, int T) {
     const int r0 = 8 * J.g0, nrow = 8 * J.ng;
     for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < T * nrow; idx += gridDim.x * blockDim.x) {
         const int t = idx / nrow, row = r0 + idx % nrow;
-        float s = J.P[(size_t)t * J.m + row];
-        for (int q = 1; q < J.nseg; q++) s = __fadd_rn(s, J.P[((size_t)q * T + t) * J.m + row]);
+        const float* P = J.P + (size_t)t * J.m + row; const size_t st = (size_t)T * J.m;
+        float s = P[0]; int q = 1;
+        for (; q + 8 <= J.nseg; q += 8) {                       // 8 partials requested together, added in order
+            float v[8];
+#pragma unroll
+            for (int k = 0; k < 8; k++) v[k] = P[(q + k) * st];
+#pragma unroll
+            for (int k = 0; k < 8; k++) s = __fadd_rn(s, v[k]);
+        }
+        if (q < J.nseg) {
+            float v[8]; const int r = J.nseg - q;
+#pragma unroll
+            for (int k = 0; k < 8; k++) v[k] = k < r ? P[(q + k) * st] : 0.f;
+#pragma unroll
+            for (int k = 0; k < 8; k++) if (k < r) s = __fadd_rn(s, v[k]);
+        }
         J.Y[(size_t)t * J.ldy + row] = bf16r(s);
     }
 }
@@ -1712,6 +1755,7 @@ extern "C" __global__ void g_exact_rows(const FXJob J, const float* X, int H, fl
 
 #include "gpu_graph_kernels.inc"
 #include "f1_paged_kernels.inc"                     // R1: paged-KV variants of the attention kernels (F1)
+#include "fx4s_kernels.inc"
 static const std::string FM_MATH_SRC = FM_STR(FM_MATH_FUNCS(__device__ __forceinline__, __int_as_float(0x7f800000)));
 
 struct FVDevHost {           // must match struct FVDev in the kernel source (layout checked at init)
@@ -1724,6 +1768,9 @@ struct FVGpu {                // per matrix
     bool tc = false;          // fk products on the Tensor Cores (fixed per matrix, see GpuBackend::use_tc)
     // R0 v3 F1X4 view (fixed width, kernel fx): the whole matrix resident in this form, no FV2 data on the GPU
     bool fx = false; CUdeviceptr fxdata = 0, fxexc = 0, fxexcb = 0; int fx_nseg = 1, fx_sbk = 0, fx_npairs = 0; uint64_t fx_bytes = 0;
+    bool arena = false;       // placed in a GpuArena: not freed matrix by matrix
+    bool fx4s = false;        // F4S view (fx4s.inc)
+    bool fx3 = false; int fx3_rec0 = 0;   // F3 view (3 bits per weight, fx3.inc; routed experts of Inkling)
     bool fx8 = false;         // A8: the fixed-width view is FX8 (8-bit codes, MTP block; kernel fx8, FFMA only)
     CUdeviceptr data = 0, grpoff = 0, sym = 0, fc = 0, hs = 0;
     CUdeviceptr vtab = 0, ksym = 0, kfc = 0, res = 0;     // "fk" kernel tables + FV2-K resume index
@@ -1768,7 +1815,7 @@ static thread_local CUstream fm_tl_stream = nullptr;
 static thread_local bool fm_tl_capturing = false;
 #define FM_SCOMP(G) (fm_tl_stream ? fm_tl_stream : (G).s_comp)
 struct GpuBackend {
-    CudaApi api; bool ready = false; std::string name; int cc_major = 0, cc_minor = 0, sms = 0;
+    CudaApi api; bool ready = false; std::string name; int cc_major = 0, cc_minor = 0, sms = 0, arch = 0;
     size_t total = 0; CUcontext ctx = nullptr; CUmodule mod = nullptr; CUfunction fn[9] = { nullptr };
     CUstream s_comp = nullptr, s_copy = nullptr; CUevent ev_copied[2] = { nullptr, nullptr }, ev_done[2] = { nullptr, nullptr };
     CUdeviceptr dX = 0, dY = 0, dErr = 0, dStage[2] = { 0, 0 }; size_t capX = 0, capY = 0, capStage = 0;
@@ -1796,6 +1843,7 @@ struct GpuBackend {
     //  (FORMIC_PRECAPTURE=1, fixed_grid); commit_async = GDN replay of a commit on a second stream, overlapped with the
     //  next MTP drafts (FORMIC_COMMIT_ASYNC=1); mtp_graph = CUDA graph of an MTP draft step (FORMIC_MTP_GRAPH=1);
     //  prune = exact pruned verification lm_head (FORMIC_PRUNE=1, addendum G).
+    CUfunction fs[9] = { nullptr }; int fs_occ[9] = { 0 };      // F4S view: 1 to 8 tokens per launch
     CUfunction fw[2][17] = { { nullptr } }, fw8[9] = { nullptr }; int fw_occ[2][17] = { { 0 } }, fw8_occ[9] = { 0 };
     bool use_fw = false, fixed_grid = false, commit_async = false, mtp_graph = false, prune = false;
     bool fw_tc8 = false;            // fw also for Tensor-Core launches of 2..8 tokens (FORMIC_FW_TC8=1; default fx there)
@@ -1857,6 +1905,7 @@ static bool cuda_load(GpuBackend& G, const char* nvrtc_path) {
     LOADSYM(api.hcu, cuMemcpyHtoD, "cuMemcpyHtoD_v2"); LOADSYM(api.hcu, cuMemcpyDtoH, "cuMemcpyDtoH_v2"); LOADSYM(api.hcu, cuMemcpyDtoD, "cuMemcpyDtoD_v2");
     LOADSYM(api.hcu, cuMemcpyHtoDAsync, "cuMemcpyHtoDAsync_v2"); LOADSYM(api.hcu, cuMemcpyDtoDAsync, "cuMemcpyDtoDAsync_v2"); LOADSYM(api.hcu, cuMemcpyDtoHAsync, "cuMemcpyDtoHAsync_v2");
     LOADSYM(api.hcu, cuMemsetD32, "cuMemsetD32_v2");
+    LOADSYM(api.hcu, cuMemsetD32Async, "cuMemsetD32Async");
     LOADSYM(api.hcu, cuStreamCreate, "cuStreamCreate"); LOADSYM(api.hcu, cuStreamSynchronize, "cuStreamSynchronize");
     LOADSYM(api.hcu, cuStreamWaitEvent, "cuStreamWaitEvent"); LOADSYM(api.hcu, cuEventCreate, "cuEventCreate"); LOADSYM(api.hcu, cuEventRecord, "cuEventRecord");
     LOADSYM(api.hcu, cuEventElapsedTime, "cuEventElapsedTime"); LOADSYM(api.hcu, cuEventSynchronize, "cuEventSynchronize");
@@ -1870,6 +1919,11 @@ static bool cuda_load(GpuBackend& G, const char* nvrtc_path) {
     *(void**)&api.cuGraphExecDestroy = dl_sym(api.hcu, "cuGraphExecDestroy");
     *(void**)&api.cuGraphDestroy = dl_sym(api.hcu, "cuGraphDestroy");
     *(void**)&api.cuModuleUnload = dl_sym(api.hcu, "cuModuleUnload");
+    *(void**)&api.cuStreamQuery = dl_sym(api.hcu, "cuStreamQuery");
+    *(void**)&api.cuMemAddressReserve = dl_sym(api.hcu, "cuMemAddressReserve"); *(void**)&api.cuMemAddressFree = dl_sym(api.hcu, "cuMemAddressFree");
+    *(void**)&api.cuMemCreate = dl_sym(api.hcu, "cuMemCreate"); *(void**)&api.cuMemRelease = dl_sym(api.hcu, "cuMemRelease");
+    *(void**)&api.cuMemMap = dl_sym(api.hcu, "cuMemMap"); *(void**)&api.cuMemUnmap = dl_sym(api.hcu, "cuMemUnmap"); *(void**)&api.cuMemSetAccess = dl_sym(api.hcu, "cuMemSetAccess");
+    *(void**)&api.cuMemGetAllocationGranularity = dl_sym(api.hcu, "cuMemGetAllocationGranularity"); *(void**)&api.cuCtxGetDevice = dl_sym(api.hcu, "cuCtxGetDevice"); *(void**)&api.cuCtxSynchronize = dl_sym(api.hcu, "cuCtxSynchronize");
     *(void**)&api.cuOccupancyMaxActiveBlocksPerMultiprocessor = dl_sym(api.hcu, "cuOccupancyMaxActiveBlocksPerMultiprocessor");
     std::string rp = nvrtc_path && *nvrtc_path ? nvrtc_path :
 #ifdef _WIN32
@@ -1896,6 +1950,47 @@ static bool cuda_load(GpuBackend& G, const char* nvrtc_path) {
     return true;
 }
 
+// Tensor Cores: every card from RTX 30 on; among the cards of architecture 7.5 the RTX 20, TITAN RTX, Quadro RTX and T4, not the GTX 16 nor the
+// small professional ones (T400 to T1200), whose instructions the compiler accepts and the card does not have
+static bool cuda_tensor_cores(const GpuBackend& G) {
+    if (G.cc_major >= 8) return true;
+    if (G.cc_major != 7 || G.cc_minor != 5) return false;
+    const size_t t = G.name.find("T4");
+    return G.name.find("RTX") != std::string::npos || (t != std::string::npos && (t + 2 == G.name.size() || !isdigit((unsigned char)G.name[t + 2])));
+}
+// FORMIC_ARCH_CHECK=75,80,89,120 (tests only): the module is also compiled for these architectures, the result of each goes to stderr.
+// Shows that the kernels build for the cards that are not at hand; what is loaded is still the module of this card.
+static void cuda_arch_check(GpuBackend& G, const char* what, const char* src, int nopt, const char* const* opts) {
+    if (const char* d = getenv("FORMIC_KERNEL_DUMP")) {       // the source and its options in a file: a kernel can then be measured alone
+        if (FILE* f = fopen((std::string(d) + "/" + what).c_str(), "wb")) { for (int i = 0; i < nopt; i++) fprintf(f, "// %s\n", opts[i]); fputs(src, f); fclose(f); }
+    }
+    const char* e = getenv("FORMIC_ARCH_CHECK"); if (!e || !*e) return;
+    std::string s = std::string(e) + ",", cur;
+    for (char ch : s) {
+        if (ch != ',') { cur += ch; continue; }
+        if (cur.empty()) continue;
+        const std::string arch = "--gpu-architecture=sm_" + cur; std::vector<const char*> o(opts, opts + nopt);
+        for (auto& x : o) if (!strncmp(x, "--gpu-architecture=", 19)) x = arch.c_str();
+        void* p = nullptr; std::string log; int rc = G.api.nvrtcCreateProgram(&p, src, what, 0, nullptr, nullptr);
+        if (rc == 0) { rc = G.api.nvrtcCompileProgram(p, nopt, o.data()); size_t n = 0; G.api.nvrtcGetProgramLogSize(p, &n); log.assign(n, '\0'); if (n) G.api.nvrtcGetProgramLog(p, &log[0]); G.api.nvrtcDestroyProgram(&p); }
+        fprintf(stderr, "[arch %s] %s: %s\n", cur.c_str(), what, rc == 0 ? "ok" : log.substr(0, 1500).c_str()); fflush(stderr); cur.clear();
+    }
+}
+// FORMIC_SM_LIMIT=N (measurements only): the engine runs on N multiprocessors of the card, a CUDA green context turned into the current
+// context. Timings at several N give, for each kernel, the part that a larger card shortens and the part that it does not.
+// The structures are those of cuda.h (CUdevResource, 144 bytes, the number of multiprocessors at byte 96).
+static bool cuda_sm_limit(GpuBackend& G, CUdevice dev, int n) {
+    typedef CUresult (*FGet)(CUdevice, void*, int); typedef CUresult (*FSplit)(void*, unsigned*, const void*, void*, unsigned, unsigned);
+    typedef CUresult (*FDesc)(void**, void*, unsigned); typedef CUresult (*FNew)(void**, void*, CUdevice, unsigned); typedef CUresult (*FCtx)(CUcontext*, void*);
+    FGet get = nullptr; FSplit split = nullptr; FDesc gen = nullptr; FNew mk = nullptr; FCtx conv = nullptr; auto h = G.api.hcu;
+    *(void**)&get = dl_sym(h, "cuDeviceGetDevResource"); *(void**)&split = dl_sym(h, "cuDevSmResourceSplitByCount"); *(void**)&gen = dl_sym(h, "cuDevResourceGenerateDesc");
+    *(void**)&mk = dl_sym(h, "cuGreenCtxCreate"); *(void**)&conv = dl_sym(h, "cuCtxFromGreenCtx");
+    if (!get || !split || !gen || !mk || !conv) { G.err = "FORMIC_SM_LIMIT: this driver has no green contexts"; return false; }
+    alignas(8) unsigned char all[512] = {}, part[512] = {}, rest[512] = {}; unsigned ng = 1; void *desc = nullptr, *gc = nullptr; int got = 0;
+    if (!G.check(get(dev, all, 1), "SM resource") || !G.check(split(part, &ng, all, rest, 0, (unsigned)n), "SM split") || !G.check(gen(&desc, part, 1), "SM descriptor")
+        || !G.check(mk(&gc, desc, dev, 1), "green context") || !G.check(conv(&G.ctx, gc), "green context") || !G.check(G.api.cuCtxSetCurrent(G.ctx), "context")) return false;
+    memcpy(&got, part + 96, 4); G.sms = got > 0 ? got : n; return true;
+}
 static bool cuda_init(GpuBackend& G, const char* nvrtc_path, int device) {
     if (!cuda_load(G, nvrtc_path)) return false;
     CudaApi& a = G.api;
@@ -1905,14 +2000,17 @@ static bool cuda_init(GpuBackend& G, const char* nvrtc_path, int device) {
     CUdevice dev; a.cuDeviceGet(&dev, device);
     char nm[256] = { 0 }; a.cuDeviceGetName(nm, 255, dev); G.name = nm;
     a.cuDeviceGetAttribute(&G.cc_major, 75, dev); a.cuDeviceGetAttribute(&G.cc_minor, 76, dev); a.cuDeviceGetAttribute(&G.sms, 16, dev);
+    G.arch = G.cc_major * 10 + G.cc_minor;
+    if (const char* e = getenv("FORMIC_CC_LIMIT")) if (atoi(e) >= 50 && atoi(e) < G.arch) { G.cc_major = atoi(e) / 10; G.cc_minor = atoi(e) % 10; }   // tests: the choices made on an older card (75: RTX 20), kernels of this one
     a.cuDeviceTotalMem(&G.total, dev);
     if (!G.check(a.cuDevicePrimaryCtxRetain(&G.ctx, dev), "context") || !G.check(a.cuCtxSetCurrent(G.ctx), "context")) { set_err(G.err); return false; }
+    if (const char* e = getenv("FORMIC_SM_LIMIT")) if (atoi(e) > 0 && !cuda_sm_limit(G, dev, atoi(e))) { set_err(G.err); return false; }
     // compile the kernels for this exact architecture (cubin), IEEE-exact arithmetic
     void* prog = nullptr;
     // FV2_KERNEL_SRC defines bf16r used by the others; the portable math (fm_math.h) is shared with the CPU graph
-    const std::string full_src = std::string("typedef unsigned int u32;\n") + FM_MATH_SRC + "\n" + FV2_KERNEL_SRC + "\n" + GRAPH_KERNEL_SRC + "\n" + GRAPH_KERNEL_SRC2 + "\n" + LP_KERNEL_SRC + "\n" + KV_PAGED_SRC;
+    const std::string full_src = std::string("typedef unsigned int u32;\n") + FM_MATH_SRC + "\n" + FM_KSRC(FV2_KERNEL_SRC) + "\n" + FM_KSRC(FS_KERNEL_SRC) + "\n" + GRAPH_KERNEL_SRC + "\n" + GRAPH_KERNEL_SRC2 + "\n" + LP_KERNEL_SRC + "\n" + KV_PAGED_SRC;
     if (a.nvrtcCreateProgram(&prog, full_src.c_str(), "fv2.cu", 0, nullptr, nullptr) != 0) { set_err("nvrtcCreateProgram failed"); return false; }
-    std::string arch = "--gpu-architecture=sm_" + std::to_string(G.cc_major) + std::to_string(G.cc_minor);
+    std::string arch = "--gpu-architecture=sm_" + std::to_string(G.arch);
     std::vector<std::string> ov = { arch, "--std=c++17", "--fmad=false", "--ftz=false", "--prec-div=true", "--prec-sqrt=true", "-default-device" };
     {   // f3 kernel configuration (block warps, last-coordinate tables in shared memory or through L1)
         if (const char* e = getenv("FORMIC_F3_WARPS")) G.f3_warps = std::max(1, std::min(32, atoi(e)));
@@ -1930,6 +2028,7 @@ static bool cuda_init(GpuBackend& G, const char* nvrtc_path, int device) {
         std::string s = ex, cur; for (char ch : s + " ") { if (ch == ' ') { if (!cur.empty()) ov.push_back(cur); cur.clear(); } else cur += ch; }
     }
     std::vector<const char*> opts; for (auto& o : ov) opts.push_back(o.c_str());
+    cuda_arch_check(G, "fv2.cu", full_src.c_str(), (int)opts.size(), opts.data());
     int rc = a.nvrtcCompileProgram(prog, (int)opts.size(), opts.data());
     size_t ls = 0; a.nvrtcGetProgramLogSize(prog, &ls); std::string log(ls, '\0'); if (ls) a.nvrtcGetProgramLog(prog, &log[0]);
     if (rc != 0) { a.nvrtcDestroyProgram(&prog); set_err("NVRTC compilation failed: " + log); return false; }
@@ -1975,6 +2074,8 @@ static bool cuda_init(GpuBackend& G, const char* nvrtc_path, int device) {
                 if (!G.check(a.cuModuleGetFunction(&G.fw[0][t], G.mod, ("fw_t" + std::to_string(t)).c_str()), "get function")
                     || !G.check(a.cuModuleGetFunction(&G.fw8[t], G.mod, ("fw8_t" + std::to_string(t)).c_str()), "get function")) { set_err(G.err); return false; }
                 G.fw_occ[0][t] = occ(G.fw[0][t]); G.fw8_occ[t] = occ(G.fw8[t]);
+                if (!G.check(a.cuModuleGetFunction(&G.fs[t], G.mod, ("fs_t" + std::to_string(t)).c_str()), "get function")) { set_err(G.err); return false; }
+                G.fs_occ[t] = occ(G.fs[t]);
             }
             if (G.use_tc) {
                 if (!G.check(a.cuModuleGetFunction(&G.fw[1][t], G.mod, ("fw_ct" + std::to_string(t)).c_str()), "get function")) { set_err(G.err); return false; }
@@ -2032,6 +2133,15 @@ static bool gpu_ensure(GpuBackend& G, CUdeviceptr& p, size_t& cap, size_t need) 
 
 // upload the per-matrix constant data (tables, half steps, group offsets) and a resident prefix of `groups` groups
 static bool gpu_upload_matrix_f3(GpuBackend& G, FVGpu& D, const FE8& M, uint32_t rows);
+// VRAM of a matrix: its own allocations, or (arena set by the caller) consecutive places of one block already allocated: thousands of
+// small allocations are slow and waste memory under WDDM. A matrix placed in an arena is never freed by itself (D.arena).
+struct GpuArena { CUdeviceptr at = 0, end = 0; };
+static thread_local GpuArena* g_arena = nullptr;
+static int gpu_dalloc(CudaApi& a, CUdeviceptr* p, size_t bytes) {
+    if (!g_arena) return a.cuMemAlloc(p, bytes);
+    const size_t b = (bytes + 255) & ~(size_t)255; if (g_arena->at + b > g_arena->end) return 2;      // CUDA_ERROR_OUT_OF_MEMORY
+    *p = g_arena->at; g_arena->at += b; return 0;
+}
 static bool gpu_upload_matrix(GpuBackend& G, FVGpu& D, const FE8& M, uint32_t groups) {
     if (G.use_f3 && M.fv3) return gpu_upload_matrix_f3(G, D, M, groups * 8);
     const FV& F = *M.fv; CudaApi& a = G.api;
@@ -2042,11 +2152,11 @@ static bool gpu_upload_matrix(GpuBackend& G, FVGpu& D, const FE8& M, uint32_t gr
             uint32_t e = F.slot[(size_t)t * 4096 + s]; uint32_t sy = e & 255, f = (e >> 8) & 4095, k = e >> 20;
             sym[(size_t)t * 4096 + s] = (uint8_t)sy; fc[(size_t)t * 256 + sy] = f | ((uint32_t)(s - k) << 16);   // cum = slot - bias
         }
-    bool ok = G.check(a.cuMemAlloc(&D.hs, (size_t)M.m * 4), "alloc") && G.check(a.cuMemcpyHtoD(D.hs, M.half_step.data(), (size_t)M.m * 4), "copy")
-           && G.check(a.cuMemAlloc(&D.grpoff, ((size_t)ng + 1) * 8), "alloc") && G.check(a.cuMemcpyHtoD(D.grpoff, F.grpoff, ((size_t)ng + 1) * 8), "copy");
+    bool ok = G.check(gpu_dalloc(a, &D.hs, (size_t)M.m * 4), "alloc") && G.check(a.cuMemcpyHtoD(D.hs, M.half_step.data(), (size_t)M.m * 4), "copy")
+           && G.check(gpu_dalloc(a, &D.grpoff, ((size_t)ng + 1) * 8), "alloc") && G.check(a.cuMemcpyHtoD(D.grpoff, F.grpoff, ((size_t)ng + 1) * 8), "copy");
     if (ok && !G.use_fk)                     // R0 v2 kernel tables
-        ok = G.check(a.cuMemAlloc(&D.sym, sym.size()), "alloc") && G.check(a.cuMemcpyHtoD(D.sym, sym.data(), sym.size()), "copy")
-          && G.check(a.cuMemAlloc(&D.fc, fc.size() * 4), "alloc") && G.check(a.cuMemcpyHtoD(D.fc, fc.data(), fc.size() * 4), "copy");
+        ok = G.check(gpu_dalloc(a, &D.sym, sym.size()), "alloc") && G.check(a.cuMemcpyHtoD(D.sym, sym.data(), sym.size()), "copy")
+          && G.check(gpu_dalloc(a, &D.fc, fc.size() * 4), "alloc") && G.check(a.cuMemcpyHtoD(D.fc, fc.data(), fc.size() * 4), "copy");
     if (!ok) return false;
     D.resident_bytes = (size_t)M.m * 4 + ((size_t)ng + 1) * 8 + (G.use_fk ? 0 : sym.size() + fc.size() * 4);
     if (G.use_fk) {   // "fk" tables: coordinate tables 1, 2 as packed entries; last-coordinate tables 3..6 as symbol bytes + f | cum << 16;
@@ -2059,20 +2169,20 @@ static bool gpu_upload_matrix(GpuBackend& G, FVGpu& D, const FE8& M, uint32_t gr
         for (int s = 0; s < 4096; s++) { uint32_t e = F.slot[s], sy = e & 255; if (sy < 3) { f3[sy] = (e >> 8) & 4095; c3[sy] = s - (e >> 20); } }
         (void)c3;
         D.c_f0 = f3[0]; D.c_f1 = f3[1]; D.c_f2 = f3[2]; D.c_cum1 = f3[0]; D.c_cum2 = f3[0] + f3[1];   // symbols 0, 1, 2 in order
-        ok = G.check(a.cuMemAlloc(&D.vtab, vt.size() * 4), "alloc") && G.check(a.cuMemcpyHtoD(D.vtab, vt.data(), vt.size() * 4), "copy")
-          && G.check(a.cuMemAlloc(&D.ksym, ks.size()), "alloc") && G.check(a.cuMemcpyHtoD(D.ksym, ks.data(), ks.size()), "copy")
-          && G.check(a.cuMemAlloc(&D.kfc, kf.size() * 4), "alloc") && G.check(a.cuMemcpyHtoD(D.kfc, kf.data(), kf.size() * 4), "copy");
+        ok = G.check(gpu_dalloc(a, &D.vtab, vt.size() * 4), "alloc") && G.check(a.cuMemcpyHtoD(D.vtab, vt.data(), vt.size() * 4), "copy")
+          && G.check(gpu_dalloc(a, &D.ksym, ks.size()), "alloc") && G.check(a.cuMemcpyHtoD(D.ksym, ks.data(), ks.size()), "copy")
+          && G.check(gpu_dalloc(a, &D.kfc, kf.size() * 4), "alloc") && G.check(a.cuMemcpyHtoD(D.kfc, kf.data(), kf.size() * 4), "copy");
         if (!ok) return false;
         D.resident_bytes += vt.size() * 4 + ks.size() + kf.size() * 4;
         if (F.nseg > 1 && !F.res.empty()) {
-            if (!G.check(a.cuMemAlloc(&D.res, F.res.size() * 4), "alloc") || !G.check(a.cuMemcpyHtoD(D.res, F.res.data(), F.res.size() * 4), "copy")) return false;
+            if (!G.check(gpu_dalloc(a, &D.res, F.res.size() * 4), "alloc") || !G.check(a.cuMemcpyHtoD(D.res, F.res.data(), F.res.size() * 4), "copy")) return false;
             D.index_bytes = F.res.size() * 4; D.resident_bytes += D.index_bytes;
         }
     }
     groups = std::min(groups, ng);
     if (groups) {
         size_t bytes = F.grpoff[groups];
-        if (!G.check(a.cuMemAlloc(&D.data, bytes + 64), "weights alloc (VRAM)")) return false;
+        if (!G.check(gpu_dalloc(a, &D.data, bytes + 64), "weights alloc (VRAM)")) return false;
         if (!G.check(a.cuMemcpyHtoD(D.data, F.data, bytes), "weights upload")) return false;
         D.resident_bytes += bytes;
     }
@@ -2082,8 +2192,9 @@ static bool gpu_upload_matrix(GpuBackend& G, FVGpu& D, const FE8& M, uint32_t gr
 
 static void gpu_free_matrix(GpuBackend& G, FVGpu& D) {
     CudaApi& a = G.api;
+    if (D.arena) { D = FVGpu(); return; }
     for (CUdeviceptr* p : { &D.data, &D.sym, &D.fc, &D.hs, &D.grpoff, &D.vtab, &D.ksym, &D.kfc, &D.res, &D.f3data, &D.f3rowoff, &D.f3vt, &D.f3ks, &D.f3kf, &D.fxdata, &D.fxexc, &D.fxexcb }) { if (*p) a.cuMemFree(*p); *p = 0; }
-    D.f3 = false; D.fx = false; D.fx8 = false;
+    D.f3 = false; D.fx = false; D.fx8 = false; D.fx3 = false;
     if (D.pinned) { a.cuMemFreeHost(D.pinned); D.pinned = nullptr; D.pinned_bytes = 0; }
 }
 
@@ -2193,7 +2304,9 @@ static FXJobHost fxjob(const FVGpu& D, const FE8& M, CUdeviceptr X, int ldx, CUd
     FXJobHost h{};
     h.data = D.fxdata; h.exc = D.fxexc; h.excb = D.fxexcb; h.hs = D.hs; h.X = X; h.Y = Y;
     h.n = (int32_t)M.n; h.m = (int32_t)M.m; h.ldx = ldx; h.ldy = ldy; h.nseg = D.fx_nseg; h.sbk = D.fx_sbk; h.npairs = D.fx_npairs;
+    if (D.fx3) { h.pad0 = 3; h.pad1 = D.fx3_rec0; return h; }          // F3 (fx3.inc): kernels of ink_f3.inc only
     h.pad0 = D.fx8 ? 1 : 0;                       // A8: FX8 job (kernel fx8); gpu_run_fx splits the list
+    if (D.fx4s) { h.pad0 = 4; h.pad1 = D.fx3_rec0; }
     return h;
 }
 // prefill: 9 <= T <= 64 tokens per launch, kernel fxp (per-token operations of fx; partials [seg][T][m] -> fk_reduce)
@@ -2234,7 +2347,7 @@ static bool gpu_launch_fxp(GpuBackend& G, std::vector<FXJobHost>& jobs, int T, b
     return true;
 }
 // fw: true = session 8 kernels fw / fw8 (grid-stride over the units, grid = occupancy x SMs)
-static bool gpu_launch_fx(GpuBackend& G, std::vector<FXJobHost>& jobs, int T, bool tc, bool w8 = false, bool fy = false, bool fw = false) {
+static bool gpu_launch_fx(GpuBackend& G, std::vector<FXJobHost>& jobs, int T, bool tc, bool w8 = false, bool fy = false, bool fw = false, bool fs = false) {
     for (size_t j0 = 0; j0 < jobs.size(); j0 += 6) {
         FXLaunchHost L{}; L.njobs = (int32_t)std::min<size_t>(6, jobs.size() - j0);
         uint64_t units_total = 0;
@@ -2252,7 +2365,7 @@ static bool gpu_launch_fx(GpuBackend& G, std::vector<FXJobHost>& jobs, int T, bo
             L.job[k] = h;
         }
         if (fw) {                                     // session 8: every warp of an occupancy-sized grid strides over the units
-            const int occ = w8 ? G.fw8_occ[T] : G.fw_occ[tc ? 1 : 0][T];
+            const int occ = fs ? G.fs_occ[T] : w8 ? G.fw8_occ[T] : G.fw_occ[tc ? 1 : 0][T];
             blocks = (int)std::min<uint64_t>((uint64_t)std::max(1, G.sms) * std::max(1, occ), (units_total + 7) / 8);
             for (int k = 0; k < L.njobs; k++) { L.job[k].upw = 1; L.job[k].block0 = 0; }
         }
@@ -2270,7 +2383,7 @@ static bool gpu_launch_fx(GpuBackend& G, std::vector<FXJobHost>& jobs, int T, bo
             for (int k = 0; k < L.njobs; k++) { const FXJobHost& h = L.job[k]; G.defer->push_back(RedInHost{ h.nseg > 1 ? h.P : 0ull, h.Y, h.nseg, h.m, h.ldy, T }); }
         if (!blocks) continue;
         void* args[] = { &L };
-        CUfunction f = fw ? (w8 ? G.fw8[T] : G.fw[tc ? 1 : 0][T]) : fy ? G.fy[tc ? 1 : 0][T] : (w8 ? G.fx8[T] : G.fx[tc ? 1 : 0][T]);
+        CUfunction f = fs ? G.fs[T] : fw ? (w8 ? G.fw8[T] : G.fw[tc ? 1 : 0][T]) : fy ? G.fy[tc ? 1 : 0][T] : (w8 ? G.fx8[T] : G.fx[tc ? 1 : 0][T]);
         if (!G.check(G.launch(f, blocks, 1, 1, 256, 1, 1, 0, FM_SCOMP(G), args), "fx launch")) return false;
         G.n_launch++;
         if (pneed && !G.defer) {
@@ -2287,6 +2400,16 @@ static int fy_chunk(bool tc) { static const int f = [] { const char* e = getenv(
 static bool fw_ok(const GpuBackend& G, bool tc) { return G.use_fw && G.fw[tc ? 1 : 0][1]; }
 static int fx_chunk(const GpuBackend& G, bool tc) { return fw_ok(G, tc) ? (tc ? 16 : 8) : (G.use_fy ? fy_chunk(tc) : 8); }
 static bool gpu_run_fx(GpuBackend& G, const std::vector<FXJobHost>& jobs, int T, bool tc) {
+    {   // F4S jobs: their own kernel, 8 tokens per launch
+        std::vector<FXJobHost> js, jr; for (auto& h : jobs) (h.pad0 == 4 ? js : jr).push_back(h);
+        if (!js.empty()) {
+            for (int t0 = 0; t0 < T; t0 += 8) {
+                std::vector<FXJobHost> v(js); for (auto& h : v) { h.X += (unsigned long long)t0 * h.ldx * 4; h.Y += (unsigned long long)t0 * h.ldy * 4; }
+                if (!gpu_launch_fx(G, v, std::min(8, T - t0), false, false, false, true, true)) return false;
+            }
+            return jr.empty() ? true : gpu_run_fx(G, jr, T, tc);
+        }
+    }
     bool any8 = false, any4 = false;
     for (auto& h : jobs) { if (h.pad0) any8 = true; else any4 = true; }
     if (any8 && any4) {                                  // A8: FX8 and F1X4 jobs go to their own kernels

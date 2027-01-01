@@ -35,6 +35,7 @@ a client that alternates between two models makes the server switch back and for
 | `max_tokens` / `max_completion_tokens` | Reasoning included. Default: up to the end of the context. |
 | `temperature`, `top_p`, `top_k`, `min_p`, `seed` | Defaults are the model's: temperature 1.0, top-p 0.95, top-k 20. `temperature: 0` is greedy. A given seed gives the same answer on the same machine and settings. |
 | `reasoning_effort` (or `reasoning: {"effort": ...}`) | `off`, `low`, `high` (default), `xhigh`. The reasoning comes back in `reasoning_content`, the answer in `content`. |
+| `thinking_budget` | V2 Flash: longest reasoning in tokens; it is then closed at the end of a sentence and the answer is written. `0`: no budget. Default: `--think-budget`. Also read: `thinking: {"budget_tokens": N}`, `reasoning: {"max_tokens": N}`. |
 | `stream`, `stream_options.include_usage` | SSE chunks; while a long prompt is being read the stream carries empty chunks with the reading progress, so clients do not time out. |
 | `tools`, `tool_choice` | Function calling. Calls come back in `tool_calls` (arguments as a JSON string), streamed as they are written. |
 | `stop` | Stop strings. |
@@ -58,7 +59,8 @@ video and audio parts. Neutral values (`0`, `{}`, `{"type": "text"}`) are accept
 ## Response extras
 
 Besides the OpenAI fields, responses carry `usage.prompt_tokens_details.cached_tokens` (tokens of the prompt that were not
-read again) and `formic_stats` (reading and writing times, tokens per second, how the prefix was reused).
+read again) and `formic_stats` (reading and writing times, tokens per second, how the prefix was reused; `reasoning`: its length in tokens and what closed
+it: `model`, or the guard: `announcements`, `repetition`, `repeated sentences`, `limit`, `budget`).
 
 ## Long conversations and agents
 

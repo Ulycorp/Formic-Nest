@@ -10,6 +10,7 @@ Qwen (F1): `<think>\\n reasoning \\n</think>\\n\\n answer`, tool calls as
 The parsers are fed token by token; they never look ahead, so feeding a whole output at once or one token at a time gives the
 same events (criterion AG1)."""
 import codecs
+import html
 import json
 import re
 import uuid
@@ -241,6 +242,66 @@ class InklingOutput(_Base):
             self.state = "between"
         else:
             self._close()
+
+
+class MuseOutput(_Base):
+    """Formic Muse 1.5: a turn is a sequence of messages, `<|start|>assistant to=RECIPIENT<|message|>body<|eom|>`, the last one closed by <|eot|>; the
+    prompt ends with `<|start|>assistant`. RECIPIENT: self (reasoning), user or commentary (text), else the name of a tool, whose call is the body:
+    <atem:function_calls><atem:invoke name="NAME"><atem:parameter name="KEY">VALUE</atem:parameter>...</atem:invoke></atem:function_calls>"""
+    START, MESSAGE, EOM, EOT, END = 200022, 200023, 200007, 200008, 200001
+
+    def __init__(self, decode, stops=None, tools=None, to=None):
+        super().__init__(decode, stops, tools); self.state = "header"; self.head = []; self.body = []; self.kind = None; self.to = None; self.dt = None; self.n_text = 0
+        if to: self._open(to)
+
+    def _open(self, to):
+        self.to = to; self.kind = {"self": "reasoning", "user": "content", "commentary": "content", "": "content"}.get(to, "tool"); self.body = []; self.state = "body"; self.dt = IncrementalDetok(self.decode)
+        if self.kind == "content" and self._parts["content"]: self._text("content", "\n\n", -1)      # an update before the tools, then the answer
+
+    def _feed(self, t):
+        if t == self.MESSAGE and self.state == "header":
+            h = self.decode(self.head); m = re.search(r"to=(\S+)", h); self.head = []; self._open(m.group(1) if m else "")
+        elif t == self.START: self._close(); self.state = "header"; self.head = []
+        elif t in (self.EOM, self.EOT, self.END): self._close(); self.state = "between"
+        elif self.state == "header": self.head.append(t)
+        elif self.state == "body":
+            if self.kind == "tool": self.body.append(t)
+            else: self._text(self.kind, self.dt.push(t), t)
+
+    def _close(self):
+        if self.state != "body": return
+        if self.kind != "tool": self._text(self.kind, self.dt.flush(), -1)
+        else: self._calls(self.decode(self.body), True)
+        self.state = "between"
+
+    def _calls(self, raw, closed):
+        n = 0
+        for m in re.finditer(r'<atem:invoke name="([^"]*)">(.*?)(</atem:invoke>|$)', raw, re.S):
+            n += 1; name = html.unescape(m.group(1)).strip(); sch = self.schemas.get(name) or {}; props = sch.get("properties") or {}; args = {}
+            for k, v in re.findall(r'<atem:parameter name="([^"]*)">(.*?)</atem:parameter>', m.group(2), re.S):
+                k = html.unescape(k); args[k] = self._value(v, props.get(k) or {})
+            call = dict(id=_call_id(), name=name, arguments=args, raw=raw, valid=False, error=None, format="atem")
+            if not m.group(3): call["error"] = "unterminated tool call (generation ended inside it)"; call["arguments"] = None if not closed else args
+            elif self.schemas and name not in self.schemas: call["error"] = f"unknown tool {name!r}"
+            else: call["error"] = validate_args(args, sch)
+            call["valid"] = call["error"] is None; self.calls.append(call); self.events.append(dict(kind="tool_call", data=dict(call)))
+        if not n:
+            call = dict(id=_call_id(), name=None, arguments=None, raw=raw, valid=False, error="unparsable tool call: no <atem:invoke> block", format="atem"); self.calls.append(call); self.events.append(dict(kind="tool_call", data=dict(call)))
+
+    @staticmethod
+    def _value(v, schema):
+        """a value is written as it is when it is a text, in JSON otherwise: the schema of the tool says which one"""
+        t = schema.get("type"); t = t if isinstance(t, list) else [t] if t else []
+        if not t:
+            for k in ("anyOf", "oneOf"): t += [x.get("type") for x in schema.get(k) or [] if isinstance(x, dict) and x.get("type")]
+        if t == ["string"]: return v
+        try: x = json.loads(v)
+        except ValueError: return v
+        return v if isinstance(x, str) or ("string" in t and not (x is None and "null" in t)) else x
+
+    def _finish(self):
+        if self.state == "body" and self.kind == "tool": self._calls(self.decode(self.body), False)
+        else: self._close()
 
 
 class QwenOutput(_Base):

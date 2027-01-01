@@ -50,6 +50,7 @@ class Request:
     stop: Optional[List[str]] = None              # stop strings (the matched string is not returned)
     stop_token_ids: Optional[List[int]] = None    # extra stop tokens (on top of the template's end tokens)
     reasoning: Optional[str] = None               # None = template default; "off" or an effort: "low" | "medium" | "high" | "xhigh" (model-specific names accepted)
+    thinking_budget: Optional[int] = None         # longest reasoning in tokens (Formic V2 Flash): it is then closed and the answer written; None: the server's, 0: none
     speculation: str = "auto"                     # "auto" (backend's choice), "off", or a drafter: F1 "lookup" | "mtp"; Inkling "ngram" | "dspark"
     response_format: Optional[Dict[str, Any]] = None   # {"type": "json_object"} or {"type": "json_schema", "json_schema": {...}} (W2)
     constrain_tools: bool = False                 # W2: tool-call arguments decoded under the tools' JSON schemas (masked tokens)

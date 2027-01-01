@@ -37,6 +37,14 @@ SWITCH_ORDER = ["FORMIC_Q4_LIN_WARPS", "FORMIC_Q4_EXP_WARPS", "FORMIC_Q4_PF_LIN_
 COMPILED = ("FORMIC_Q4_GDN_BATCH", "FORMIC_Q4_FWV_RA")             # macros of the kernel source
 
 
+def depth_for(sms, off):
+    """MTP drafts per pass, and the joint probability that keeps them going, for a card without a profile. sms: its multiprocessors; off: share of the
+    expert uses that are off the card. Sampled writing measured by `formic tune` on six cards (tokens/s with 1 draft -> with the setting kept here):
+    RTX 5090 (170) 195 -> 227, RTX 3090 (82) 124 -> 129 and 124 -> 137; no gain on RTX 3060 (28); RTX 3080 10 GB (68) and 3060 Ti 8 GB (38), experts
+    partly in host memory: 45 -> 42 and 44 -> 44, 1 draft kept"""
+    return (1, 0.0) if off >= 0.005 or sms < 60 else (3, 0.5) if sms >= 120 else (3, 0.75)
+
+
 def compiled(name):
     """a switch that is a macro of the kernel source: one compilation of the module per value (the Metal kernel variants too)"""
     return name in COMPILED or name.startswith("FORMIC_METAL_")

@@ -373,7 +373,7 @@ FM_API int fm_q4_df_load(void* p, const char* nvrtc, const int32_t* cfg, int ncf
     // module
     const std::string src = Q4DF_KERNEL_SRC; void* prog = nullptr;
     if (a.nvrtcCreateProgram(&prog, src.c_str(), "q4df.cu", 0, nullptr, nullptr) != 0) { set_err("nvrtcCreateProgram failed (drafter)"); return -1; }
-    const std::string arch = "--gpu-architecture=sm_" + std::to_string(G.cc_major) + std::to_string(G.cc_minor);
+    const std::string arch = "--gpu-architecture=sm_" + std::to_string(G.arch);
     D->mr = std::max(1, std::min(16, q4_env_int("FORMIC_Q4_DF_MR", 4))); const std::string mr = "-DDF_MR=" + std::to_string(D->mr);
     const char* opts[] = { arch.c_str(), "--std=c++17", "-default-device", "--use_fast_math", mr.c_str() };
     const int rc = a.nvrtcCompileProgram(prog, 5, opts);

@@ -40,6 +40,8 @@ formic chat       # or talk to the model in the terminal
 | [`formic-v2-flash`](https://huggingface.co/Ulycorp/Formic-V2-Flash) | Qwen4-35B-A3B (mixture of experts, about 3 billion active parameters per token), text and images | 24.6 GB (14 GB core) | GPQA Diamond **86.9 %** (original: 86.9 %), MMMU-Pro **77.0 %** (original: 76 %) | default |
 | `formic-v1` | Qwen3.8-27B (dense), text and images | 9.97 GB | KL divergence 0.0596 from the original | available |
 | `formic-v1.5` | Inkling 2 Mini (mixture of experts), text and images | 8.86 GB | KL divergence 0.0584 from the original | experimental |
+| [`formic-muse-1.5`](https://huggingface.co/Ulycorp/Formic-Muse-1.5) | Muse Glimmer 1.5 30B (dense), text and images | 16.0 GB (12.9 GB of text weights) | KL divergence 0.019 from the original | experimental |
+| [`formic-muse-1.5-mini`](https://huggingface.co/Ulycorp/Formic-Muse-1.5-Mini) | the same model, smaller and faster on small cards | 12.1 GB (8.9 GB of text weights) | KL divergence 0.079 from the original | experimental |
 
 GPQA Diamond: 198 questions, 2 passes, reasoning `xhigh`. MMMU-Pro: 10 options, 500 random questions, reasoning `xhigh`
 (the score of the original is the one published by Artificial Analysis, on 1,730 questions).
@@ -48,21 +50,57 @@ GPQA Diamond: 198 questions, 2 passes, reasoning `xhigh`. MMMU-Pro: 10 options, 
 download is the n-gram memory table it looks words up in (10.2 GB) and, for 0.7 GB, the draft-token block, the image part
 and the tokenizer files. Plan for the full 24.6 GB, plus the cache built on your machine (see [Requirements](#requirements)).
 
-> **Formic V2 Flash is published on Hugging Face: [Ulycorp/Formic-V2-Flash](https://huggingface.co/Ulycorp/Formic-V2-Flash).**
-> `formic pull` and the first `formic serve` download it from there. Formic V1 and V1.5 are not published yet: for them these
-> commands answer that the repository was not found.
+> **Published on Hugging Face: [Formic V2 Flash](https://huggingface.co/Ulycorp/Formic-V2-Flash),
+> [Formic Muse 1.5](https://huggingface.co/Ulycorp/Formic-Muse-1.5) and [Formic Muse 1.5 Mini](https://huggingface.co/Ulycorp/Formic-Muse-1.5-Mini).**
+> `formic pull` and the first `formic serve` download them from there. Formic V1 and V1.5 are not published yet: for them these commands
+> answer that the repository was not found.
+
+**Formic Muse 1.5 or Mini.** With 16 GB of graphics memory or more, take `formic-muse-1.5`: it is the closest to the original
+and is entirely on the card. With 12 GB, the Mini is entirely on the card with 131,072 tokens of context; `formic-muse-1.5`
+runs there too, but some of its matrices stay in the memory of the computer, cross to the card at each pass, and the processor
+computes a part of them. The share left out follows the length of the conversation. Measured with `formic serve --ctx 131072`
+on an RTX 3060 (12 GB, Windows, PCIe 3.0, Ryzen 9 5900X), one conversation at a time:
+
+| | Muse 1.5 Mini | Muse 1.5 |
+|---|---|---|
+| Writing, short conversation | 83.8 tokens/s \* | up to 37 tokens/s |
+| Writing, four ordinary answers of 400 tokens, average | 55 tokens/s | 22 tokens/s |
+| Writing, about 90,000 tokens of context | 53 to 68 tokens/s | 27 to 32 tokens/s |
+| Reading a prompt | 804 tokens/s \* | 758 tokens/s |
+
+\* the full speed test of the Uly app: 10 questions and a long message.
+
+Writing speed depends on the text: code and repeated passages are faster, because more draft tokens are kept.
+
+**Which model on which card.** Writing speed in tokens/s, one conversation, short context. The engine places the model by itself
+for the memory of the card; what does not fit stays in the memory of the computer.
+
+| Graphics memory | V2 Flash | V1.5 | Muse 1.5 Mini | Muse 1.5 |
+|---|---|---|---|---|
+| 8 GB | 44 (RTX 3060 Ti) | 44 * | 22 * | |
+| 10 GB | 45 (RTX 3080) | 52 * | 44 * | |
+| 12 GB (RTX 3060) | 43 to 53 | 73 | 84 | 37 |
+| 24 GB (RTX 3090) | 124 to 137 | | | |
+| 32 GB (RTX 5090) | up to 290 | | | |
+
+\* measured on an RTX 3060 held to that memory with `--vram-gb` (PCIe 3.0). An empty cell was not measured on such a card.
 
 ## Requirements
 
 | | Minimum | Recommended |
 |---|---|---|
-| Graphics card | NVIDIA, 12 GB | **NVIDIA, 24 GB or more** (RTX 3090 / 4090 / 5090, A5000...) |
+| Graphics card | NVIDIA RTX 20 or later, 8 GB (12 GB for Muse 1.5) | **NVIDIA, 24 GB or more** (RTX 3090 / 4090 / 5090, A5000...) |
 | Driver | a recent NVIDIA driver (tested: 576, 580 and 595) | |
 | System | Linux x86-64 (glibc 2.28 or later), or 64-bit Windows (directly, or through WSL 2) | |
 | Processor | x86-64 with AVX2 and FMA | |
 | System memory | 16 GB | 32 GB or more |
 | Free disk | 25 GB (V1, V1.5), 80 GB (V2 Flash) | 100 GB (V2 Flash) |
 | Software | Python 3.11 or later, `g++` 9 or later (to build the engine core; not needed with the Windows package) | |
+
+**Generations of cards.** The engine chooses its kernels for the card it finds: RTX 30, 40 and 50 cards run the same ones. RTX 20
+cards have Tensor Cores without the bf16 format, so the same values go through them in another one (fp16): same quality, close
+speed. That path was checked on an RTX 3060 made to play an RTX 20, not yet on a real one. The GTX cards have no Tensor Cores:
+V2 Flash and V1.5 can run on them but read prompts slowly, and Muse 1.5 refuses to start.
 
 No CUDA toolkit is needed: the GPU kernels are compiled for your card when a model loads, with the NVRTC library that
 `pip` installs. Without an NVIDIA card the engine can run on the processor, which works but is very slow.
@@ -83,6 +121,9 @@ pip install https://github.com/Ulycorp/Formic-Nest/releases/download/v0.5.8/form
 
 formic doctor             # checks your card, driver, memory and disk
 ```
+
+The Windows package is still version 0.5.8: it does not read Formic Muse 1.5. To use version 0.6.0 on Windows, install it inside WSL 2 as below
+until its package is published.
 
 If PowerShell refuses to run `activate`, call the command by its path instead: `formic\Scripts\formic.exe doctor`.
 
@@ -118,6 +159,9 @@ formic doctor             # checks the chip, its GPU, memory and disk
 ```
 
 After a `git pull`, run `sh native/build_mac.sh` again.
+
+> **On a Mac, prefer version 0.5.8 for now:** run `git checkout v0.5.8` before the build. The Metal code of version 0.6.0 was generated again and
+> has not been compiled or run on a Mac yet. Formic Muse 1.5 needs an NVIDIA card.
 
 `formic doctor` tells you whether everything is in place and what to expect from your machine.
 
@@ -280,6 +324,7 @@ reads prompts bit-identically (slower).
 | `--parallel N\|auto\|off` | V2 Flash, `serve`: requests decoded at the same time, each in its own conversation state. |
 | `--slots N`, `--slot-ctx N` | V2 Flash, `serve`: conversations kept on the card at once, and the context of each extra one. |
 | `--park-gb N`, `--park-dir DIR` | V2 Flash, `serve`: system memory (then a directory) for the conversations waiting for a place on the card, so they are not read again. |
+| `--think-guard on\|off`, `--think-budget TOKENS` | V2 Flash: a reasoning that goes in circles is closed, and so is one about to reach the output limit, while there is room left to answer (`on` by default; a healthy reasoning is not changed). `--think-budget` sets the longest reasoning of every request (default: 16,384 tokens when it has tools, else none). |
 | `--host`, `--port`, `--api-key` | `serve`: where to listen, and the key required from clients. |
 | `--gpu N` | Use GPU number N (one server uses one GPU; see `docs/API.md` for several). |
 | `--vram-gb N` | Limit the graphics memory the model may use. |
@@ -293,6 +338,7 @@ Problems and their fixes: [`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md).
 ## Current limits
 
 - Formic V1 and V1.5 are not published yet (see [Models](#models)).
+- Formic Muse 1.5 needs an NVIDIA RTX card (RTX 20 or later). It answers one request at a time; the others wait.
 - Formic V2 Flash does not yet serve `logprobs`, repetition / presence / frequency penalties, `logit_bias`, JSON-constrained
   output, video or audio. Such a request is refused with a clear message.
 - On Windows, the engine runs directly or through WSL 2 (tested directly on one PC, an RTX 3060). On macOS, Apple Silicon only.
@@ -301,7 +347,8 @@ Problems and their fixes: [`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md).
 
 The engine is released under the Apache License 2.0 (see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE)). Model weights are
 distributed separately under their own terms, given on each model's page: Formic V2 Flash derives from Qwen4-35B-A3B and
-Formic V1 from Qwen3.8-27B (both Apache 2.0); Formic V1.5 derives from Inkling 2 Mini. The optional DFlash2 drafter is a
+Formic V1 from Qwen3.8-27B (both Apache 2.0); Formic V1.5 derives from Inkling 2 Mini; Formic Muse 1.5
+derives from Muse Glimmer 1.5 30B. The optional DFlash2 drafter is a
 third-party model by RadixArk (Apache 2.0). NVRTC is installed by `pip` under NVIDIA's licence and is not redistributed
 here.
 

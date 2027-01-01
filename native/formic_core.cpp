@@ -1392,6 +1392,8 @@ static void mlp_block(Model& md, Layer& L, const float* Xn, int T, float* Out, s
 #include "gpu_graph.inc"
 static std::string join_path(const std::string& a, const std::string& b);
 #include "fx4.inc"
+#include "fx3.inc"       // F3 view: 3 bits per weight (routed experts of Formic V1.5)
+#include "fx4s.inc"      // F4S view: 4 bits per weight (attention and head of Formic V1.5)
 #include "fxv.inc"      // F1XV view (Apple Silicon plan, addendum H5): CPU build + verification, size report
 
 // ------------------------------------------------------------------------------------------------ public API
@@ -2919,6 +2921,8 @@ static int forward_impl(Model& md, State& S, const int32_t* tokens, int n, float
 // Inkling 2 Mini (inkling2_loop) text graph: separate entry points fm_ink_*, the Qwen3.5 graph above is unchanged
 #include "ink.inc"
 #include "q4.inc"      // Qwen4-35B-A3B (Formic V2): configuration, layers, package loader (5 Dec 2026)
+#include "ink_read_host.inc"   // block reading of Formic V1.5 (after q4.inc: cuBLAS loader)
+#include "muse_cpu.inc"      // Formic Muse: a part of the matrices computed by the processor
 
 // Phase B (Mac): Metal backend = the CudaApi table served by Metal (native/metal_backend.mm) + MSL translations of the
 // kernel sources above (native/metal/msl_gen.inc). Compiled only on macOS with FORMIC_METAL (native/build_mac.sh).

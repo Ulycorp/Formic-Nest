@@ -29,6 +29,7 @@ FM_API int fm_ink_kv_pool(void* p, int npages) {
                 for (size_t q = 0; q < P->k.size(); q++) { if (P->k[q]) G.api.cuMemFree(P->k[q]); if (P->v[q]) G.api.cuMemFree(P->v[q]); }
                 delete P; set_err("KV pool: " + G.err); return -1;
             }
+            G.api.cuMemsetD32(k, 0, b / 4); G.api.cuMemsetD32(v, 0, b / 4);      // ink_attng.inc reads whole groups of 32 rows
             P->bytes += 2 * b;
         }
         P->k.push_back(k); P->v.push_back(v);

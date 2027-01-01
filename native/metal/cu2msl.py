@@ -583,54 +583,14 @@ __device__ void fw_kernel_body(const FXLaunch& Ls) {"""),
         }
     }"""),
     # ---- M10 (Metal only, switch FMM_MSGBF = env FORMIC_METAL_MSGBF): the message-gate matrices (down / forget / message, BF16 in
-    # the package, held as f32 on the GPU) uploaded as their BF16 bits and read through ldw<u16> (exact widening): the same
+    # the package) uploaded as their BF16 bits and read through ldw<u16> (exact widening), as the CUDA side always does: the same
     # values in the same cdot_w order, half the bytes. The host uploads them the same way (ink_gpu_host.inc, same switch).
-    ("INK_KERNEL_SRC", '    const float d = cdot_w<float>(p.down + (size_t)r * 2 * p.H, p.tmp + (size_t)t * 2 * p.H, 2 * p.H, lane);', '#if FMM_MSGBF\n    const float d = cdot_w<u16>((const u16*)p.down + (size_t)r * 2 * p.H, p.tmp + (size_t)t * 2 * p.H, 2 * p.H, lane);\n#else\n    const float d = cdot_w<float>(p.down + (size_t)r * 2 * p.H, p.tmp + (size_t)t * 2 * p.H, 2 * p.H, lane);\n#endif'),
-    ("INK_KERNEL_SRC", '    const float f = ink_tanhf(cdot_w<float>(p.fg + (size_t)i * p.R, gd, p.R, lane)), g = ink_tanhf(cdot_w<float>(p.mg + (size_t)i * p.R, gd, p.R, lane));', '#if FMM_MSGBF\n    const float f = ink_tanhf(cdot_w<u16>((const u16*)p.fg + (size_t)i * p.R, gd, p.R, lane)), g = ink_tanhf(cdot_w<u16>((const u16*)p.mg + (size_t)i * p.R, gd, p.R, lane));\n#else\n    const float f = ink_tanhf(cdot_w<float>(p.fg + (size_t)i * p.R, gd, p.R, lane)), g = ink_tanhf(cdot_w<float>(p.mg + (size_t)i * p.R, gd, p.R, lane));\n#endif'),
-    ("INK_FAST_SRC", '    const float d = cdot_w<float>(p.down + (size_t)r * 2 * p.H, p.tmp + (size_t)t * 2 * p.H, 2 * p.H, lane);', '#if FMM_MSGBF\n    const float d = cdot_w<u16>((const u16*)p.down + (size_t)r * 2 * p.H, p.tmp + (size_t)t * 2 * p.H, 2 * p.H, lane);\n#else\n    const float d = cdot_w<float>(p.down + (size_t)r * 2 * p.H, p.tmp + (size_t)t * 2 * p.H, 2 * p.H, lane);\n#endif'),
-    ("INK_FAST_SRC", '    const float f = ink_tanhf(cdot_w<float>(p.fg + (size_t)i * p.R, gd, p.R, lane)), g = ink_tanhf(cdot_w<float>(p.mg + (size_t)i * p.R, gd, p.R, lane));', '#if FMM_MSGBF\n    const float f = ink_tanhf(cdot_w<u16>((const u16*)p.fg + (size_t)i * p.R, gd, p.R, lane)), g = ink_tanhf(cdot_w<u16>((const u16*)p.mg + (size_t)i * p.R, gd, p.R, lane));\n#else\n    const float f = ink_tanhf(cdot_w<float>(p.fg + (size_t)i * p.R, gd, p.R, lane)), g = ink_tanhf(cdot_w<float>(p.mg + (size_t)i * p.R, gd, p.R, lane));\n#endif'),
+    ("INK_KERNEL_SRC", "typedef unsigned short MGT;", "#if FMM_MSGBF\ntypedef unsigned short MGT;\n#else\ntypedef float MGT;\n#endif\n"),
     # ---- M10 (Metal only): compact lossless view of the Inkling output gates (kernel ink_dense2c; host switch FORMIC_METAL_OGC)
     ("INK_KERNEL_SRC", '    if (k < na) dense_one(q.a, k, lane);\n    else if (k - na < q.b.rows * q.b.T) dense_one(q.b, k - na, lane);\n}', '    if (k < na) dense_one(q.a, k, lane);\n    else if (k - na < q.b.rows * q.b.T) dense_one(q.b, k - na, lane);\n}\n// ---- Metal only (host switch FORMIC_METAL_OGC, ink_gpu_host.inc): o_proj.gate_proj (BF16) in a compact LOSSLESS view: per value\n// one byte (sign | 7 mantissa bits) + a 4-bit exponent code relative to the row\'s largest exponent em (code 0..14: e = em - code;\n// 15: escape, the full BF16 value in the row\'s escape list, as (column << 16) | bits). Lane-interleaved by blocks of 128\n// columns: word / half-word [blk * 32 + lane] holds the values of columns blk * 128 + 32 q + lane, q = 0..3. The host rebuilds\n// and compares every value with the package\'s BF16 bits before use. The products are cdot_w\'s: s = fma(w, x, s) over the\n// columns lane, lane + 32, ... in increasing order, then the same 8-group shuffle sum -> the same bits as ink_dense2.\nstruct DenseCx { const u32* sm; const u16* nb; const unsigned char* em; const u32* eo; const u32* es; };\nstruct DenseP2X { DenseP a, b; DenseCx c; };\n__device__ __forceinline__ u32 cx_escape(const DenseCx& c, int r, int col) {\n    for (u32 k = c.eo[r]; k < c.eo[r + 1]; k++) { const u32 e = c.es[k]; if ((int)(e >> 16) == col) return e & 0xffffu; }\n    return 0u;\n}\n__device__ __forceinline__ float cdot_cx(const DenseCx& c, int r, const float* b, int n, int lane) {\n    const u32* sm = c.sm + (size_t)r * (n / 4); const u16* nb = c.nb + (size_t)r * (n / 4);\n    const int em = (int)c.em[r];\n    float s = 0.f;\n    for (int blk = 0; blk < n / 128; blk++) {\n        const u32 w4 = sm[blk * 32 + lane], e4 = (u32)nb[blk * 32 + lane];\n        float xv[4];\n#pragma unroll\n        for (int q = 0; q < 4; q++) xv[q] = b[blk * 128 + 32 * q + lane];\n#pragma unroll\n        for (int q = 0; q < 4; q++) {\n            const u32 smq = (w4 >> (8 * q)) & 255u, code = (e4 >> (4 * q)) & 15u;\n            const u32 bits = code != 15u ? (((smq & 128u) << 8) | ((u32)(em - (int)code) << 7) | (smq & 127u)) : cx_escape(c, r, blk * 128 + 32 * q + lane);\n            s = __fmaf_rn(__uint_as_float(bits << 16), xv[q], s);\n        }\n    }\n    const int l = lane & 7;\n    const float v0 = __shfl_sync(0xffffffffu, s, l), v1 = __shfl_sync(0xffffffffu, s, 8 + l), v2 = __shfl_sync(0xffffffffu, s, 16 + l), v3 = __shfl_sync(0xffffffffu, s, 24 + l);\n    const float Lv = __fadd_rn(__fadd_rn(v0, v1), __fadd_rn(v2, v3));\n    float L[8];\n#pragma unroll\n    for (int k = 0; k < 8; k++) L[k] = __shfl_sync(0xffffffffu, Lv, k);\n    return hsum8_(L);\n}\nextern "C" __global__ void __launch_bounds__(256) ink_dense2c(DenseP2X q) {\n    const int lane = threadIdx.x & 31, k = blockIdx.x * 8 + (threadIdx.x >> 5), na = q.a.rows * q.a.T;\n    if (k < na) {\n        const int r = k / q.a.T, t = k % q.a.T;\n        const float v = cdot_cx(q.c, r, q.a.X + (size_t)t * q.a.ldx, q.a.n, lane);\n        if (lane == 0) q.a.Y[(size_t)t * q.a.ldy + r] = q.a.round ? rr(v, q.a.flow) : v;\n    }\n    else if (k - na < q.b.rows * q.b.T) dense_one(q.b, k - na, lane);\n}'),
     # FORMIC_INK_BARN (opt-in): ys[3 * 3072] floats = 36 KB > the 32 KB of an Apple threadgroup; the host uses this kernel
     # only for H <= 2688 on Metal (ink_gpu_host.inc), which fits (Inkling: H = 2304). Same operations.
     ("INK_FAST_SRC", "__shared__ float ys[3 * 3072];", "__shared__ float ys[3 * 2688];"),
-    # ---- M10 (Metal only, switch FMM_SMALL = env FORMIC_METAL_SMALL): serial single-thread sections of small kernels spread
-    # over threads, SAME values. ink_topk: thread 0 summed the KK scores (kept: 8 ordered adds) and built the ascending-id
-    # order table with an O(KK^3) loop; here thread k < KK writes its own slot, weight and counter and ord[rank of idx[k]] = k
-    # (ids are distinct: the same table as the serial loop).
-    ("INK_KERNEL_SRC",
-     """    __syncthreads();
-    if (tid == 0) {
-        float sum = 0.f; for (int k = 0; k < p.KK; k++) sum = __fadd_rn(sum, s[idx[k]]);
-        for (int k = 0; k < p.KK; k++) { p.sel[t * p.KK + k] = idx[k]; p.wt[t * p.KK + k] = __fmul_rn(__fdiv_rn(s[idx[k]], __fadd_rn(sum, 1e-20f)), p.scale); if (p.cnt) atomicAdd(p.cnt + idx[k], 1); }
-        for (int r = 0; r < p.KK; r++) {                    // ord[r] = slot of the r-th smallest expert id
-            int bs = -1; for (int k = 0; k < p.KK; k++) { int rank = 0; for (int q = 0; q < p.KK; q++) rank += idx[q] < idx[k]; if (rank == r) bs = k; }
-            p.ord[t * p.KK + r] = bs;
-        }
-    }
-}""",
-     """    __syncthreads();
-#if FMM_SMALL
-    __shared__ float s_sum;
-    if (tid == 0) { float sum = 0.f; for (int k = 0; k < p.KK; k++) sum = __fadd_rn(sum, s[idx[k]]); s_sum = sum; }
-    __syncthreads();
-    if (tid < p.KK) {
-        const int k = tid, e = idx[k];
-        p.sel[t * p.KK + k] = e; p.wt[t * p.KK + k] = __fmul_rn(__fdiv_rn(s[e], __fadd_rn(s_sum, 1e-20f)), p.scale); if (p.cnt) atomicAdd(p.cnt + e, 1);
-        int rank = 0; for (int q = 0; q < p.KK; q++) rank += idx[q] < e;
-        p.ord[t * p.KK + rank] = k;
-    }
-#else
-    if (tid == 0) {
-        float sum = 0.f; for (int k = 0; k < p.KK; k++) sum = __fadd_rn(sum, s[idx[k]]);
-        for (int k = 0; k < p.KK; k++) { p.sel[t * p.KK + k] = idx[k]; p.wt[t * p.KK + k] = __fmul_rn(__fdiv_rn(s[idx[k]], __fadd_rn(sum, 1e-20f)), p.scale); if (p.cnt) atomicAdd(p.cnt + idx[k], 1); }
-        for (int r = 0; r < p.KK; r++) {                    // ord[r] = slot of the r-th smallest expert id
-            int bs = -1; for (int k = 0; k < p.KK; k++) { int rank = 0; for (int q = 0; q < p.KK; q++) rank += idx[q] < idx[k]; if (rank == r) bs = k; }
-            p.ord[t * p.KK + r] = bs;
-        }
-    }
-#endif
-}"""),
     # FMM_SMALL: warp dot products / sums of squares of the small Inkling kernels: the loads of 8 consecutive iterations are
     # issued first, then the SAME FMAs / adds in the same order (one simdgroup per vector cannot hide the memory latency
     # of a load-then-FMA loop on Apple GPUs); the 32-lane partial sums: 32 shuffles first, then the same ordered adds.
@@ -649,24 +609,10 @@ __device__ void fw_kernel_body(const FXLaunch& Ls) {"""),
     for (; i + 32 <= n; i += 32) s = __fmaf_rn(ldw(a, i + lane), b[i + lane], s);
     for (; i < n; i += 8) if (lane < 8) s = __fmaf_rn(ldw(a, i + lane), b[i + lane], s);"""),
     ("INK_KERNEL_SRC",
-     """    float p = 0.f;
-    for (int i = lane; i < n; i += 32) p = __fadd_rn(p, __fmul_rn(x[i], x[i]));
-    float s = 0.f;
+     """    float s = 0.f;
     for (int k = 0; k < 32; k++) { const float pk = __shfl_sync(0xffffffffu, p, k); s = k == 0 ? pk : __fadd_rn(s, pk); }
     return s;""",
-     """    float p = 0.f;
-    int i = lane;
-#if FMM_SMALL
-    for (; i + 224 < n; i += 256) {
-        float v[8];
-#pragma unroll
-        for (int k = 0; k < 8; k++) v[k] = x[i + 32 * k];
-#pragma unroll
-        for (int k = 0; k < 8; k++) p = __fadd_rn(p, __fmul_rn(v[k], v[k]));
-    }
-#endif
-    for (; i < n; i += 32) p = __fadd_rn(p, __fmul_rn(x[i], x[i]));
-    float s = 0.f;
+     """    float s = 0.f;
 #if FMM_SMALL
     float pv[32];
 #pragma unroll

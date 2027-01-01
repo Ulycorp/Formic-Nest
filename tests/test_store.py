@@ -57,11 +57,12 @@ def _flat_package(d, model_type):
 
 def test_catalog_names_and_families(tmp_path, monkeypatch):
     monkeypatch.setenv("FORMIC_HOME", str(tmp_path / "home")); monkeypatch.delenv("FORMIC_MODEL", raising=False)
-    assert list(store.REGISTRY) == ["formic-v2-flash", "formic-v1", "formic-v1.5"]
+    assert list(store.REGISTRY) == ["formic-v2-flash", "formic-v1", "formic-v1.5", "formic-muse-1.5", "formic-muse-1.5-mini"]
     for spec, name in (("flash", "formic-v2-flash"), ("V2", "formic-v2-flash"), ("v1", "formic-v1"), ("Formic-V1", "formic-v1"), ("v1.5", "formic-v1.5"),
-                       ("inkling", "formic-v1.5"), ("formic-v15", "formic-v1.5")):
+                       ("inkling", "formic-v1.5"), ("formic-v15", "formic-v1.5"),
+                       ("muse", "formic-muse-1.5"), ("muse-mini", "formic-muse-1.5-mini")):
         assert store.resolve(spec).name == name
-    assert {store.resolve(n).family for n in store.REGISTRY} == {"q4", "f1", "inkling"}
+    assert {store.resolve(n).family for n in store.REGISTRY} == {"q4", "f1", "inkling", "muse"}
     assert store.resolve().name == "formic-v2-flash"
     store.save_config(default_model="formic-v1"); assert store.resolve().name == "formic-v1"
     m = store.resolve("org/model"); assert m.info["repo"] == "org/model" and m.name == "org--model" and m.package.startswith(str(tmp_path / "home"))
@@ -70,7 +71,8 @@ def test_catalog_names_and_families(tmp_path, monkeypatch):
     # package directories: the family comes from what they hold
     v2 = tmp_path / "pk_v2"; [(v2 / x).mkdir(parents=True) for x in store.PACKAGE_DIRS]
     v1 = _flat_package(tmp_path / "pk_v1", "qwen3_5"); v15 = _flat_package(tmp_path / "pk_v15", "inkling2_loop")
-    for d, fam, served in ((v2, "q4", "formic-v2-flash"), (v1, "f1", "formic-v1"), (v15, "inkling", "formic-v1.5")):
+    muse = tmp_path / "pk_muse"; muse.mkdir(); [(muse / x).write_text("{}") for x in ("index.json", "tables.safetensors")]
+    for d, fam, served in ((v2, "q4", "formic-v2-flash"), (v1, "f1", "formic-v1"), (v15, "inkling", "formic-v1.5"), (muse, "muse", "formic-muse-1.5")):
         m = store.resolve(str(d)); assert m.local and m.family == fam and m.served_as == served and m.downloaded()
     with pytest.raises(store.StoreError): store.resolve(str(_flat_package(tmp_path / "pk_bad", "llama")))
     with pytest.raises(store.StoreError): store.resolve(str(tmp_path))

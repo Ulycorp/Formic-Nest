@@ -407,9 +407,22 @@ inline __attribute__((always_inline)) void renorm(_P0 L, u32 nx, bool active, in
 #define _SHPARAM_s_tc threadgroup u32 (&s_tc) [ 8 ] [ 32 * 4 ]
 
 inline __attribute__((always_inline)) u32 pk2(float lo, float hi) { return (__float_as_uint(lo) >> 16) | (__float_as_uint(hi) & 0xffff0000u); }
+// RTX 20 (TC_HALF, sm_75): Tensor Cores for fp16, not for bf16. The same bf16 values go through them written in fp16, which holds their 8
+// significant bits from 2^-17 to 65504 (smaller values: multiples of 2^-24). tc_h: a value; tc_b2h: a pair of bf16 values
+#ifndef TC_HALF
+#define TC_HALF (__CUDA_ARCH__ >= 750 && __CUDA_ARCH__ < 800)
+#endif
+#if TC_HALF
+inline __attribute__((always_inline)) u32 tc_h(const float v) { unsigned short r; /* asm removed (Metal) */; return (u32)r; }
+inline __attribute__((always_inline)) u32 tc_b2h(const u32 w) { return tc_h(__uint_as_float(w << 16)) | (tc_h(__uint_as_float(w & 0xffff0000u)) << 16); }
+template <typename _P0>
+inline __attribute__((always_inline)) void mma_f16_k8(_P0 d, u32 a0, u32 a1, u32 b0) {
+    /* asm removed (Metal) */;
+}
+#endif
 template <typename _P0, typename _P1, typename _P2>
 inline __attribute__((always_inline)) void ldsm_x2(_P0 r0, _P1 r1, _P2 p) {
-#if __CUDA_ARCH__ >= 800
+#if __CUDA_ARCH__ >= 750
     const u32 a = (u32)__cvta_generic_to_shared(p);
     /* asm removed (Metal) */;
 #else
@@ -418,7 +431,9 @@ inline __attribute__((always_inline)) void ldsm_x2(_P0 r0, _P1 r1, _P2 p) {
 }
 template <typename _P0>
 inline __attribute__((always_inline)) void mma_bf16_k8(_P0 d, u32 a0, u32 a1, u32 b0) {
-#if __CUDA_ARCH__ >= 800
+#if TC_HALF
+    mma_f16_k8(d, tc_b2h(a0), tc_b2h(a1), tc_b2h(b0));
+#elif __CUDA_ARCH__ >= 800
     /* asm removed (Metal) */;
 #else
     __trap();
@@ -449,7 +464,8 @@ inline __attribute__((always_inline)) u32 vstep(_SHPARAM_s_vt, _P0 L, u32 c, boo
 #endif
 }
 
-template <int T, bool ESC, bool TC, typename _P0, typename _P1, typename _P2>
+)MSL"
+R"MSL(template <int T, bool ESC, bool TC, typename _P0, typename _P1, typename _P2>
 
 inline __attribute__((always_inline)) void fk_body(uint3 threadIdx, uint3 blockIdx, uint3 blockDim, uint3 gridDim, _SHPARAM_s_vt, _P0 J, _P1 vt, _P2 err) {
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, sub = lane & 7, gq = lane >> 3, gbase = lane & ~7;
@@ -460,8 +476,7 @@ inline __attribute__((always_inline)) void fk_body(uint3 threadIdx, uint3 blockI
     // job scalars hoisted to registers (no dynamically indexed parameter loads in the loop)
     const u32 cc1 = (*J).c_cum1, cc2 = (*J).c_cum2, cf0 = (*J).c_f0, cf1 = (*J).c_f1, cf2 = (*J).c_f2;
     const int lo1 = (*J).lo[1], lo2 = (*J).lo[2], lo3 = (*J).lo[3], lo4 = (*J).lo[4], lo5 = (*J).lo[5], lo6 = (*J).lo[6];
-)MSL"
-R"MSL(    const u32 es1 = (*J).esc[1], es2 = (*J).esc[2], es3 = (*J).esc[3], es4 = (*J).esc[4], es5 = (*J).esc[5], es6 = (*J).esc[6];
+    const u32 es1 = (*J).esc[1], es2 = (*J).esc[2], es3 = (*J).esc[3], es4 = (*J).esc[4], es5 = (*J).esc[5], es6 = (*J).esc[6];
     auto ksym = (*J).ksym; auto kfc = (*J).kfc; auto Xg = (*J).X;
     const int ldx = (*J).ldx, upw = (*J).upw, nunits = (*J).nunits, nseg = (*J).nseg, sbk = (*J).sbk;
     for (int k = 0; k < upw; k++) {
@@ -668,7 +683,8 @@ void fk_kernel_body(uint3 threadIdx, uint3 blockIdx, uint3 blockDim, uint3 gridD
     auto J = &((*Ls).job[j]);
     auto vt = s_vt;
 #if FK_VT8
-    for (int i = threadIdx.x; i < 2 * 4096; i += blockDim.x) (_pcast<u8>(vt))[i] = (u8)(__ldg((*J).vtab + i) & 255u);
+)MSL"
+R"MSL(    for (int i = threadIdx.x; i < 2 * 4096; i += blockDim.x) (_pcast<u8>(vt))[i] = (u8)(__ldg((*J).vtab + i) & 255u);
     for (int i = threadIdx.x; i < 2 * 4096; i += blockDim.x) { u32 e = __ldg((*J).vtab + i); if ((e >> 20) == 0) vt[2048 + (i >> 12) * 256 + (e & 255u)] = ((e >> 8) & 4095u) | ((u32)(i & 4095) << 16); }
 #else
     for (int i = threadIdx.x; i < 2 * 4096; i += blockDim.x) vt[i] = __ldg((*J).vtab + i);
@@ -676,8 +692,7 @@ void fk_kernel_body(uint3 threadIdx, uint3 blockIdx, uint3 blockDim, uint3 gridD
     __syncthreads();
     fk_body<T, ESC, TC>(threadIdx, blockIdx, blockDim, gridDim, s_vt, &((*J)), vt, err);
 }
-)MSL"
-R"MSL(#define KF(T) struct fk_t##T##_A { FKLaunch L; device int* err; }; kernel void fk_t##T(constant fk_t##T##_A& _A [[buffer(0)]], uint3 threadIdx [[thread_position_in_threadgroup]], uint3 blockIdx [[threadgroup_position_in_grid]], uint3 blockDim [[threads_per_threadgroup]], uint3 gridDim [[threadgroups_per_grid]]) { constant FKLaunch& L = _A.L; device int * err = _A.err; _SHDECL_s_vt;  fk_kernel_body<T, false, false>(threadIdx, blockIdx, blockDim, gridDim, s_vt, &(L), err); } \
+#define KF(T) struct fk_t##T##_A { FKLaunch L; device int* err; }; kernel void fk_t##T(constant fk_t##T##_A& _A [[buffer(0)]], uint3 threadIdx [[thread_position_in_threadgroup]], uint3 blockIdx [[threadgroup_position_in_grid]], uint3 blockDim [[threads_per_threadgroup]], uint3 gridDim [[threadgroups_per_grid]]) { constant FKLaunch& L = _A.L; device int * err = _A.err; _SHDECL_s_vt;  fk_kernel_body<T, false, false>(threadIdx, blockIdx, blockDim, gridDim, s_vt, &(L), err); } \
               struct fk_e##T##_A { FKLaunch L; device int* err; }; kernel void fk_e##T(constant fk_e##T##_A& _A [[buffer(0)]], uint3 threadIdx [[thread_position_in_threadgroup]], uint3 blockIdx [[threadgroup_position_in_grid]], uint3 blockDim [[threads_per_threadgroup]], uint3 gridDim [[threadgroups_per_grid]]) { constant FKLaunch& L = _A.L; device int * err = _A.err; _SHDECL_s_vt;  fk_kernel_body<T, true, false>(threadIdx, blockIdx, blockDim, gridDim, s_vt, &(L), err); }
 KF(1) KF(2) KF(3) KF(4) KF(5) KF(6) KF(7) KF(8)
 #if FK_TC_AVAIL
@@ -829,10 +844,10 @@ void fkp_kernel_body(uint3 threadIdx, uint3 blockIdx, uint3 blockDim, uint3 grid
     fkp_body<ESC>(threadIdx, blockIdx, blockDim, gridDim, _sh_fkp_body_ring, _sh_fkp_body_xs, s_vt, &((*J)), T, err);
 }
 struct fkp_t_A { FKLaunch L; int T; device int* err; };
-kernel void fkp_t(constant fkp_t_A& _A [[buffer(0)]], uint3 threadIdx [[thread_position_in_threadgroup]], uint3 blockIdx [[threadgroup_position_in_grid]], uint3 blockDim [[threads_per_threadgroup]], uint3 gridDim [[threadgroups_per_grid]]) { constant FKLaunch& L = _A.L; int T = _A.T; device int * err = _A.err; threadgroup float _sh_fkp_body_ring [ 2 ] [ FKP_RB ] [ 8 ] [ 32 ]; threadgroup float _sh_fkp_body_xs [ 8 ] [ 8 ] [ FKP_RB * 8 ]; _SHDECL_s_vt;  fkp_kernel_body<false>(threadIdx, blockIdx, blockDim, gridDim, _sh_fkp_body_ring, _sh_fkp_body_xs, s_vt, &(L), T, err); }
-struct fkp_e_A { FKLaunch L; int T; device int* err; };
 )MSL"
-R"MSL(kernel void fkp_e(constant fkp_e_A& _A [[buffer(0)]], uint3 threadIdx [[thread_position_in_threadgroup]], uint3 blockIdx [[threadgroup_position_in_grid]], uint3 blockDim [[threads_per_threadgroup]], uint3 gridDim [[threadgroups_per_grid]]) { constant FKLaunch& L = _A.L; int T = _A.T; device int * err = _A.err; threadgroup float _sh_fkp_body_ring [ 2 ] [ FKP_RB ] [ 8 ] [ 32 ]; threadgroup float _sh_fkp_body_xs [ 8 ] [ 8 ] [ FKP_RB * 8 ]; _SHDECL_s_vt;  fkp_kernel_body<true>(threadIdx, blockIdx, blockDim, gridDim, _sh_fkp_body_ring, _sh_fkp_body_xs, s_vt, &(L), T, err); }
+R"MSL(kernel void fkp_t(constant fkp_t_A& _A [[buffer(0)]], uint3 threadIdx [[thread_position_in_threadgroup]], uint3 blockIdx [[threadgroup_position_in_grid]], uint3 blockDim [[threads_per_threadgroup]], uint3 gridDim [[threadgroups_per_grid]]) { constant FKLaunch& L = _A.L; int T = _A.T; device int * err = _A.err; threadgroup float _sh_fkp_body_ring [ 2 ] [ FKP_RB ] [ 8 ] [ 32 ]; threadgroup float _sh_fkp_body_xs [ 8 ] [ 8 ] [ FKP_RB * 8 ]; _SHDECL_s_vt;  fkp_kernel_body<false>(threadIdx, blockIdx, blockDim, gridDim, _sh_fkp_body_ring, _sh_fkp_body_xs, s_vt, &(L), T, err); }
+struct fkp_e_A { FKLaunch L; int T; device int* err; };
+kernel void fkp_e(constant fkp_e_A& _A [[buffer(0)]], uint3 threadIdx [[thread_position_in_threadgroup]], uint3 blockIdx [[threadgroup_position_in_grid]], uint3 blockDim [[threads_per_threadgroup]], uint3 gridDim [[threadgroups_per_grid]]) { constant FKLaunch& L = _A.L; int T = _A.T; device int * err = _A.err; threadgroup float _sh_fkp_body_ring [ 2 ] [ FKP_RB ] [ 8 ] [ 32 ]; threadgroup float _sh_fkp_body_xs [ 8 ] [ 8 ] [ FKP_RB * 8 ]; _SHDECL_s_vt;  fkp_kernel_body<true>(threadIdx, blockIdx, blockDim, gridDim, _sh_fkp_body_ring, _sh_fkp_body_xs, s_vt, &(L), T, err); }
 
 // ===================================================================================== R0 v3 kernel "f3" (FV3 tANS view)
 // One warp = 32 consecutive rows, lane = row, PRIVATE tANS stream per row (no vote, no shared word stream). Coordinate
@@ -998,20 +1013,34 @@ KF3(1) KF3(2) KF3(3) KF3(4) KF3(5) KF3(6) KF3(7) KF3(8)
 // ordered reduction of the K-segment partials: y = bf16(((p_0 + p_1) + p_2) + ...)
 struct fk_reduce_A { FKLaunch Ls; int T; };
 kernel void fk_reduce(constant fk_reduce_A& _A [[buffer(0)]], uint3 threadIdx [[thread_position_in_threadgroup]], uint3 blockIdx [[threadgroup_position_in_grid]], uint3 blockDim [[threads_per_threadgroup]], uint3 gridDim [[threadgroups_per_grid]]) { constant FKLaunch& Ls = _A.Ls; int T = _A.T; 
-    auto J = &(Ls.job[blockIdx.y]);
+)MSL"
+R"MSL(    auto J = &(Ls.job[blockIdx.y]);
     if ((*J).nseg <= 1) return;
     const int r0 = 8 * (*J).g0, nrow = 8 * (*J).ng;
     for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < T * nrow; idx += gridDim.x * blockDim.x) {
         const int t = idx / nrow, row = r0 + idx % nrow;
-        float s = (*J).P[(size_t)t * (*J).m + row];
-        for (int q = 1; q < (*J).nseg; q++) s = __fadd_rn(s, (*J).P[((size_t)q * T + t) * (*J).m + row]);
+        auto P = (*J).P + (size_t)t * (*J).m + row; const size_t st = (size_t)T * (*J).m;
+        float s = P[0]; int q = 1;
+        for (; q + 8 <= (*J).nseg; q += 8) {                       // 8 partials requested together, added in order
+            float v[8];
+#pragma unroll
+            for (int k = 0; k < 8; k++) v[k] = P[(q + k) * st];
+#pragma unroll
+            for (int k = 0; k < 8; k++) s = __fadd_rn(s, v[k]);
+        }
+        if (q < (*J).nseg) {
+            float v[8]; const int r = (*J).nseg - q;
+#pragma unroll
+            for (int k = 0; k < 8; k++) v[k] = k < r ? P[(q + k) * st] : 0.f;
+#pragma unroll
+            for (int k = 0; k < 8; k++) if (k < r) s = __fadd_rn(s, v[k]);
+        }
         (*J).Y[(size_t)t * (*J).ldy + row] = bf16r(s);
     }
 }
 
 // ===================================================================================== R0 v3 F1X4 view (kernel "fx")
-)MSL"
-R"MSL(// The SAME E8 codes U of F1, stored at fixed width (no entropy decoding): tiles of 32 rows (lane = row), pairs of 64
+// The SAME E8 codes U of F1, stored at fixed width (no entropy decoding): tiles of 32 rows (lane = row), pairs of 64
 // columns; per (tile, pair) 9 words x 32 lanes: words 0..7 = 8 nibbles v - vmin of E8 block w (coordinate i in bits
 // 4i..4i+3), word 8 = meta: vmin of the half 0 (blocks 0-3) bits 0-7, of the half 1 bits 8-15 (int8), coset bit of
 // block w at bit 16 + w, escape flags of the halves at bits 24 / 25. An escaped half (range > 15) keeps its 32 values v
@@ -1173,7 +1202,8 @@ inline __attribute__((always_inline)) void fx8_body(uint3 threadIdx, uint3 block
             }
         }
         if (active) {
-#pragma unroll
+)MSL"
+R"MSL(#pragma unroll
             for (int t = 0; t < T; t++) {
                 const float acc = __fadd_rn(a0[t], a1[t]);
                 if (nseg == 1) (*J).Y[(size_t)t * (*J).ldy + row] = bf16r(acc);
@@ -1191,8 +1221,7 @@ void fx8_kernel_body(uint3 threadIdx, uint3 blockIdx, uint3 blockDim, uint3 grid
 #define KFX8(T) struct fx8_t##T##_A { FXLaunch L; }; kernel void fx8_t##T(constant fx8_t##T##_A& _A [[buffer(0)]], uint3 threadIdx [[thread_position_in_threadgroup]], uint3 blockIdx [[threadgroup_position_in_grid]], uint3 blockDim [[threads_per_threadgroup]], uint3 gridDim [[threadgroups_per_grid]]) { constant FXLaunch& L = _A.L;  fx8_kernel_body<T>(threadIdx, blockIdx, blockDim, gridDim, &(L)); }
 KFX8(1) KFX8(2) KFX8(3) KFX8(4) KFX8(5) KFX8(6) KFX8(7) KFX8(8)
 
-)MSL"
-R"MSL(// ===================================================================================== R0 v3 / 3090 (A9): F1X4 prefill (kernel "fxp")
+// ===================================================================================== R0 v3 / 3090 (A9): F1X4 prefill (kernel "fxp")
 // T = 9..64 tokens in ONE launch. Work item = (unit = tile of 32 rows x segment, group of 8 tokens); consecutive warps of a
 // block take the groups of the same unit, so its codes (a few KB) come from DRAM once and from L1 / L2 for the other
 // groups, instead of one DRAM read per launch of 8 tokens. For every token the operations are EXACTLY those of fx (FFMA
@@ -1362,7 +1391,8 @@ inline __attribute__((always_inline)) void fy_body(uint3 threadIdx, uint3 blockI
                         const int t = t0_ + u_; const float4 xa = xa_[u_], xb = xb_[u_];
                         a0[t] = __fmaf_rn(wv[0], xa.x, a0[t]); a1[t] = __fmaf_rn(wv[1], xa.y, a1[t]);
                         a0[t] = __fmaf_rn(wv[2], xa.z, a0[t]); a1[t] = __fmaf_rn(wv[3], xa.w, a1[t]);
-                        a0[t] = __fmaf_rn(wv[4], xb.x, a0[t]); a1[t] = __fmaf_rn(wv[5], xb.y, a1[t]);
+)MSL"
+R"MSL(                        a0[t] = __fmaf_rn(wv[4], xb.x, a0[t]); a1[t] = __fmaf_rn(wv[5], xb.y, a1[t]);
                         a0[t] = __fmaf_rn(wv[6], xb.z, a0[t]); a1[t] = __fmaf_rn(wv[7], xb.w, a1[t]);
                     }
                 }
@@ -1384,8 +1414,7 @@ void fy_kernel_body(uint3 threadIdx, uint3 blockIdx, uint3 blockDim, uint3 gridD
     int j = 0; while (j + 1 < (*Ls).njobs && (int)blockIdx.x >= (*Ls).job[j + 1].block0) j++;
     fy_body<T, TC>(threadIdx, blockIdx, blockDim, gridDim, &((*Ls).job[j]));
 }
-)MSL"
-R"MSL(#define KFY(T) struct fy_t##T##_A { FXLaunch L; }; kernel void fy_t##T(constant fy_t##T##_A& _A [[buffer(0)]], uint3 threadIdx [[thread_position_in_threadgroup]], uint3 blockIdx [[threadgroup_position_in_grid]], uint3 blockDim [[threads_per_threadgroup]], uint3 gridDim [[threadgroups_per_grid]]) { constant FXLaunch& L = _A.L;  fy_kernel_body<T, false>(threadIdx, blockIdx, blockDim, gridDim, &(L)); }
+#define KFY(T) struct fy_t##T##_A { FXLaunch L; }; kernel void fy_t##T(constant fy_t##T##_A& _A [[buffer(0)]], uint3 threadIdx [[thread_position_in_threadgroup]], uint3 blockIdx [[threadgroup_position_in_grid]], uint3 blockDim [[threads_per_threadgroup]], uint3 gridDim [[threadgroups_per_grid]]) { constant FXLaunch& L = _A.L;  fy_kernel_body<T, false>(threadIdx, blockIdx, blockDim, gridDim, &(L)); }
 KFY(1) KFY(2) KFY(3) KFY(4) KFY(5) KFY(6) KFY(7) KFY(8) KFY(9) KFY(10) KFY(11) KFY(12) KFY(13) KFY(14) KFY(15) KFY(16)
 #if FK_TC_AVAIL
 #define KFYC(T) struct fy_ct##T##_A { FXLaunch L; }; kernel void fy_ct##T(constant fy_ct##T##_A& _A [[buffer(0)]], uint3 threadIdx [[thread_position_in_threadgroup]], uint3 blockIdx [[threadgroup_position_in_grid]], uint3 blockDim [[threads_per_threadgroup]], uint3 gridDim [[threadgroups_per_grid]]) { constant FXLaunch& L = _A.L;  fy_kernel_body<T, true>(threadIdx, blockIdx, blockDim, gridDim, &(L)); }
@@ -1556,7 +1585,8 @@ inline __attribute__((always_inline)) void fw_unit(_P0 J, const int u, const int
         if (!__any_sync(0xffffffffu, ((meta >> 24) & 3u) != 0u)) {     // no escaped half in the pair for any lane
             for (int w = 0; w < 8; w++) {
                 const int off = 2 * (int)(signed char)((meta >> (8 * (w >> 2))) & 255u) + (int)((meta >> (16 + w)) & 1u);
-                float wv[8];
+)MSL"
+R"MSL(                float wv[8];
 #pragma unroll
                 for (int i = 0; i < 8; i++) wv[i] = FMM_W(2 * (int)((cw[w] >> (4 * i)) & 15u) + off);
                 FMM_FW_FMA8(T)
@@ -1574,8 +1604,7 @@ inline __attribute__((always_inline)) void fw_unit(_P0 J, const int u, const int
                     const int w = 4 * h + q, off = 2 * vmin + (int)((meta >> (16 + w)) & 1u);
                     float wv[8];
 #pragma unroll
-)MSL"
-R"MSL(                    for (int i = 0; i < 8; i++) wv[i] = FMM_W(2 * (int)((cw[w] >> (4 * i)) & 15u) + off);
+                    for (int i = 0; i < 8; i++) wv[i] = FMM_W(2 * (int)((cw[w] >> (4 * i)) & 15u) + off);
                     FMM_FW_FMA8(T)
                 }
                 continue;
@@ -1800,7 +1829,8 @@ void fw_kernel_body(uint3 threadIdx, uint3 blockIdx, uint3 blockDim, uint3 gridD
         // groups (job, segment, 8 consecutive tiles); the whole threadgroup walks the same group (uniform barriers)
         int totg = 0;
         for (int k = 0; k < (*Ls).njobs; k++) totg += ((((*Ls).job[k].m + 31) / 32 + 7) / 8) * (*Ls).job[k].nseg;
-        for (int g = blockIdx.x; g < totg; g += gridDim.x) {
+)MSL"
+R"MSL(        for (int g = blockIdx.x; g < totg; g += gridDim.x) {
             int k = 0, gg = g;
             while (gg >= ((((*Ls).job[k].m + 31) / 32 + 7) / 8) * (*Ls).job[k].nseg) { gg -= ((((*Ls).job[k].m + 31) / 32 + 7) / 8) * (*Ls).job[k].nseg; k++; }
             const int grp = gg / (*Ls).job[k].nseg, seg = gg - grp * (*Ls).job[k].nseg;
@@ -1818,8 +1848,7 @@ void fw_kernel_body(uint3 threadIdx, uint3 blockIdx, uint3 blockDim, uint3 gridD
 #else
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     int tot = 0;
-)MSL"
-R"MSL(    for (int k = 0; k < (*Ls).njobs; k++) tot += (*Ls).job[k].nunits;
+    for (int k = 0; k < (*Ls).njobs; k++) tot += (*Ls).job[k].nunits;
     const int nwb = blockDim.x >> 5;                      // warps per block: chosen by the launch (8 for 256 threads)
     for (int g = blockIdx.x * nwb + warp; g < tot; g += gridDim.x * nwb) {
         int j = 0, u = g;
@@ -1978,15 +2007,15 @@ struct g_prune_cand_A { device const float* L; int ld; int n; device const float
     const int t = blockIdx.x, tid = threadIdx.x;
     if (tid == 0) { count[t] = 0; atomicOr(flag, 1); }
 }
-// exact logit of candidate (t, row): the FFMA operations of fx for one row and one token (a0 / a1 in block order, segment
+)MSL"
+R"MSL(// exact logit of candidate (t, row): the FFMA operations of fx for one row and one token (a0 / a1 in block order, segment
 // partials reduced in the order of fk_reduce, bf16) -> overwrites the cheap value in L
 struct g_exact_rows_A { FXJob J; device const float* X; int H; device float* L; int ld; device const int* cand; device const int* count; int cap; int nt; };
 kernel void g_exact_rows(constant g_exact_rows_A& _A [[buffer(0)]], uint3 threadIdx [[thread_position_in_threadgroup]], uint3 blockIdx [[threadgroup_position_in_grid]], uint3 blockDim [[threads_per_threadgroup]], uint3 gridDim [[threadgroups_per_grid]]) { constant FXJob& J = _A.J; device const float * X = _A.X; int H = _A.H; device float * L = _A.L; int ld = _A.ld; device const int * cand = _A.cand; device const int * count = _A.count; int cap = _A.cap; int nt = _A.nt; 
     const int k = blockIdx.x * blockDim.x + threadIdx.x, t = k / cap, slot = k - t * cap;
     if (t >= nt || slot >= count[t]) return;
     const int r = cand[(size_t)t * cap + slot];
-)MSL"
-R"MSL(    const int nb = J.n / 8, nseg = J.nseg, sbk = J.sbk, tile = r >> 5, lane = r & 31;
+    const int nb = J.n / 8, nseg = J.nseg, sbk = J.sbk, tile = r >> 5, lane = r & 31;
     auto base = J.data + (size_t)tile * J.npairs * 9 * 32 + lane;
     const float hs = J.hs[r]; auto xr = X + (size_t)t * H;
     float red = 0.f;
@@ -2593,6 +2622,13 @@ template <typename TW, typename _P0, typename _P1>
 float cdot_w(_P0 a, _P1 b, int n, int lane) {
     if (n & 7) { float s = 0.f; for (int i = 0; i < n; i++) s = __fadd_rn(s, __fmul_rn(ldw(a, i), b[i])); return s; }
     float s = 0.f; int i = 0;
+    for (; i + 384 <= n; i += 384) {                             // 12 pairs requested together, accumulated in order
+        float va[12], vb[12];
+#pragma unroll
+        for (int k = 0; k < 12; k++) { va[k] = ldw(a, i + 32 * k + lane); vb[k] = b[i + 32 * k + lane]; }
+#pragma unroll
+        for (int k = 0; k < 12; k++) s = __fmaf_rn(va[k], vb[k], s);
+    }
 #if FMM_SMALL
     for (; i + 256 <= n; i += 256) {
         float va[8], vb[8];
@@ -2612,20 +2648,26 @@ float cdot_w(_P0 a, _P1 b, int n, int lane) {
     for (int k = 0; k < 8; k++) L[k] = __shfl_sync(0xffffffffu, Lv, k);
     return hsum8_(L);
 }
+// the horizontal sum of cdot_w
+inline __attribute__((always_inline)) float warp_hsum(const float s, const int lane) {
+    const int l = lane & 7;
+    const float v0 = __shfl_sync(0xffffffffu, s, l), v1 = __shfl_sync(0xffffffffu, s, 8 + l), v2 = __shfl_sync(0xffffffffu, s, 16 + l), v3 = __shfl_sync(0xffffffffu, s, 24 + l);
+    const float Lv = __fadd_rn(__fadd_rn(v0, v1), __fadd_rn(v2, v3)); float L[8];
+#pragma unroll
+    for (int k = 0; k < 8; k++) L[k] = __shfl_sync(0xffffffffu, Lv, k);
+    return hsum8_(L);
+}
 // CPU sumsq32: 32 interleaved partials (x_i^2 to partial i % 32), combined in ascending order; one warp, all lanes get it
 template <typename _P0>
 float wss32(_P0 x, int n, int lane) {
-    float p = 0.f;
-    int i = lane;
-#if FMM_SMALL
-    for (; i + 224 < n; i += 256) {
-        float v[8];
+    float p = 0.f; int i = lane;
+    for (; i + 16 * 32 <= n; i += 16 * 32) {
+        float v[16];
 #pragma unroll
-        for (int k = 0; k < 8; k++) v[k] = x[i + 32 * k];
+        for (int k = 0; k < 16; k++) v[k] = x[i + 32 * k];
 #pragma unroll
-        for (int k = 0; k < 8; k++) p = __fadd_rn(p, __fmul_rn(v[k], v[k]));
+        for (int k = 0; k < 16; k++) p = __fadd_rn(p, __fmul_rn(v[k], v[k]));
     }
-#endif
     for (; i < n; i += 32) p = __fadd_rn(p, __fmul_rn(x[i], x[i]));
     float s = 0.f;
 #if FMM_SMALL
@@ -2648,6 +2690,17 @@ float ss32_serial(_P0 x, int n) {
     float s = p[0]; for (int k = 1; k < 32; k++) s = __fadd_rn(s, p[k]);
     return s;
 }
+// x[0 .. H) -> shared memory by every thread of the block, up to 12 values per thread requested together
+template <typename _P0, typename _P1>
+inline __attribute__((always_inline)) void ld_sh(uint3 threadIdx, uint3 blockIdx, uint3 blockDim, uint3 gridDim, _P0 x, _P1 xs, const int H) {
+    for (int i = threadIdx.x; i < H; i += 12 * blockDim.x) {
+        float v[12];
+#pragma unroll
+        for (int k = 0; k < 12; k++) v[k] = i + k * blockDim.x < H ? x[i + k * blockDim.x] : 0.f;
+#pragma unroll
+        for (int k = 0; k < 12; k++) if (i + k * blockDim.x < H) xs[i + k * blockDim.x] = v[k];
+    }
+}
 inline __attribute__((always_inline)) float rinv(float ss, int n, float eps) { return __fdiv_rn(1.0f, __fsqrt_rn(__fadd_rn(__fdiv_rn(ss, (float)n), eps))); }
 inline __attribute__((always_inline)) float softcap_(float x, float c) { return __fmul_rn(ink_tanhf(__fdiv_rn(x, c)), c); }
 
@@ -2659,12 +2712,18 @@ kernel void ink_rmsr(constant ink_rmsr_A& _A [[buffer(0)]], uint3 threadIdx [[th
     const int t = blockIdx.x, k = blockIdx.y;
     auto x = p.x[k] + (size_t)t * p.H; auto y = p.y[k] + (size_t)t * p.H; auto w = p.w[k];
     threadgroup float xs [ 4096 ]; threadgroup float rs;
-    for (int i = threadIdx.x; i < p.H; i += blockDim.x) xs[i] = x[i];
+    ld_sh(threadIdx, blockIdx, blockDim, gridDim, x, xs, p.H);
     __syncthreads();
     if (threadIdx.x < 32) { const float r = rinv(wss32(xs, p.H, threadIdx.x), p.H, p.eps); if (threadIdx.x == 0) rs = r; }
     __syncthreads();
     const float r = rs;
-    for (int i = threadIdx.x; i < p.H; i += blockDim.x) y[i] = rr(__fmul_rn(w[i], __fmul_rn(xs[i], r)), p.flow);
+    for (int i = threadIdx.x; i < p.H; i += 12 * blockDim.x) {
+        float v[12];
+#pragma unroll
+        for (int k = 0; k < 12; k++) v[k] = i + k * blockDim.x < p.H ? w[i + k * blockDim.x] : 0.f;
+#pragma unroll
+        for (int k = 0; k < 12; k++) { const int j = i + k * blockDim.x; if (j < p.H) y[j] = rr(__fmul_rn(v[k], __fmul_rn(xs[j], r)), p.flow); }
+    }
 }
 // ---- block attention residual of each token (grid T, 256 threads); tmp: [T][8][H] scratch
 struct BarP { device const float* st[8]; int ns; device const float* part; device const float* Q; int nq; device float* out[4]; int H; float sc; device float* tmp; };
@@ -2675,8 +2734,15 @@ struct ink_bar_A { BarP p; };
     threadgroup float sc [ 4 ] [ 8 ];
     for (int j = warp; j < n; j += nw) {
         auto x = (j < p.ns ? p.st[j] : p.part) + (size_t)t * H;
-        const float r = rinv(wss32(x, H, lane), H, 1e-6f);
-        for (int i = lane; i < H; i += 32) tmp[(size_t)j * H + i] = __fmul_rn(x[i], r);
+        const float r = rinv(wss32(x, H, lane), H, 1e-6f); int i = lane;
+        for (; i + 8 * 32 <= H; i += 8 * 32) {
+            float v[8];
+#pragma unroll
+            for (int k = 0; k < 8; k++) v[k] = x[i + 32 * k];
+#pragma unroll
+            for (int k = 0; k < 8; k++) tmp[(size_t)j * H + i + 32 * k] = __fmul_rn(v[k], r);
+        }
+        for (; i < H; i += 32) tmp[(size_t)j * H + i] = __fmul_rn(x[i], r);
     }
     __syncthreads();
     for (int k = warp; k < p.nq * n; k += nw) {
@@ -2693,22 +2759,33 @@ struct ink_bar_A { BarP p; };
         for (int j = 0; j < n; j++) sc[q][j] = __fdiv_rn(sc[q][j], den);
     }
     __syncthreads();
-    for (int i = threadIdx.x; i < H; i += blockDim.x)
+    for (int i = threadIdx.x; i < H; i += blockDim.x) {
+        float v[8];
+#pragma unroll
+        for (int j = 0; j < 8; j++) v[j] = j < n ? tmp[(size_t)j * H + i] : 0.f;
         for (int q = 0; q < p.nq; q++) {
             float o = 0.f;
-            for (int j = 0; j < n; j++) o = __fadd_rn(o, __fmul_rn(sc[q][j], tmp[(size_t)j * H + i]));
+#pragma unroll
+            for (int j = 0; j < 8; j++) if (j < n) o = __fadd_rn(o, __fmul_rn(sc[q][j], v[j]));
             p.out[q][(size_t)t * H + i] = o;
         }
+    }
 }
 // ---- message gate of each token: (1 - tanh(F g)) h + tanh(M g) m, g = round(down(round([unw(h), unw(m)]))); three
 // kernels so that the 64 down rows and the H outputs run on many SMs (same operations as the CPU, same order)
-struct MsgP { device const float* h; device const float* m; device float* out; device const float* down; device const float* fg; device const float* mg; int H, R; float eps; int flow; device float* tmp; device float* gd; };
+#if FMM_MSGBF
+typedef unsigned short MGT;
+#else
+typedef float MGT;
+#endif
+                    // the gates are BF16 values, read as their bits (checked at the upload)
+struct MsgP { device const float* h; device const float* m; device float* out; device const MGT* down; device const MGT* fg; device const MGT* mg; int H, R; float eps; int flow; device float* tmp; device float* gd; };
 struct ink_msg_a_A { MsgP p; };
 kernel void ink_msg_a(constant ink_msg_a_A& _A [[buffer(0)]], uint3 threadIdx [[thread_position_in_threadgroup]], uint3 blockIdx [[threadgroup_position_in_grid]], uint3 blockDim [[threads_per_threadgroup]], uint3 gridDim [[threadgroups_per_grid]]) { constant MsgP& p = _A.p;    // grid (T, 2), 256 threads: the two normed, rounded halves of g
     const int t = blockIdx.x, half_ = blockIdx.y, H = p.H;
     auto x = (half_ == 0 ? p.h : p.m) + (size_t)t * H;
     threadgroup float xs [ 4096 ]; threadgroup float rs;
-    for (int i = threadIdx.x; i < H; i += blockDim.x) xs[i] = x[i];
+    ld_sh(threadIdx, blockIdx, blockDim, gridDim, x, xs, H);
     __syncthreads();
     if (threadIdx.x < 32) { const float r = rinv(wss32(xs, H, threadIdx.x), H, p.eps); if (threadIdx.x == 0) rs = r; }
     __syncthreads();
@@ -2719,30 +2796,43 @@ struct ink_msg_b_A { MsgP p; };
 kernel void ink_msg_b(constant ink_msg_b_A& _A [[buffer(0)]], uint3 threadIdx [[thread_position_in_threadgroup]], uint3 blockIdx [[threadgroup_position_in_grid]], uint3 blockDim [[threads_per_threadgroup]], uint3 gridDim [[threadgroups_per_grid]]) { constant MsgP& p = _A.p;    // grid (T, R / 8): one warp per down row
     const int t = blockIdx.x, lane = threadIdx.x & 31, r = blockIdx.y * 8 + (threadIdx.x >> 5);
     if (r >= p.R) return;
-#if FMM_MSGBF
-    const float d = cdot_w<u16>(_pcast<const u16>(p.down) + (size_t)r * 2 * p.H, p.tmp + (size_t)t * 2 * p.H, 2 * p.H, lane);
-#else
-    const float d = cdot_w<float>(p.down + (size_t)r * 2 * p.H, p.tmp + (size_t)t * 2 * p.H, 2 * p.H, lane);
-#endif
+    const float d = cdot_w<MGT>(p.down + (size_t)r * 2 * p.H, p.tmp + (size_t)t * 2 * p.H, 2 * p.H, lane);
     if (lane == 0) p.gd[(size_t)t * p.R + r] = rr(d, p.flow);
 }
 // grid (T, H / 8): one warp per output (cdot_w = the same 4 x 8 lanes as cdot_s, coalesced row reads)
-struct ink_msg_c_A { MsgP p; };
-kernel void ink_msg_c(constant ink_msg_c_A& _A [[buffer(0)]], uint3 threadIdx [[thread_position_in_threadgroup]], uint3 blockIdx [[threadgroup_position_in_grid]], uint3 blockDim [[threads_per_threadgroup]], uint3 gridDim [[threadgroups_per_grid]]) { constant MsgP& p = _A.p; 
-    const int t = blockIdx.x, H = p.H, lane = threadIdx.x & 31;
-    threadgroup float gd [ 128 ];
-    for (int r = threadIdx.x; r < p.R; r += blockDim.x) gd[r] = p.gd[(size_t)t * p.R + r];
+)MSL"
+R"MSL(// rows [r0, r0 + 128) of token t: one warp per 16 rows for the two products, then one thread per row (same operations per row)
+template <typename _P0>
+inline __attribute__((always_inline)) void msg_c_body(uint3 threadIdx, uint3 blockIdx, uint3 blockDim, uint3 gridDim, threadgroup float (&fs) [ 128 ], threadgroup float (&gd) [ 128 ], threadgroup float (&gs) [ 128 ], _P0 p, const int t, const int r0) {
+    const int H = (*p).H, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    /* __shared__ hoisted to the kernels */
+    if (r0 >= H) return;
+    for (int r = threadIdx.x; r < (*p).R; r += blockDim.x) gd[r] = (*p).gd[(size_t)t * (*p).R + r];
     __syncthreads();
-    const int i = blockIdx.y * 8 + (threadIdx.x >> 5); if (i >= H) return;
-#if FMM_MSGBF
-    const float f = ink_tanhf(cdot_w<u16>(_pcast<const u16>(p.fg) + (size_t)i * p.R, gd, p.R, lane)), g = ink_tanhf(cdot_w<u16>(_pcast<const u16>(p.mg) + (size_t)i * p.R, gd, p.R, lane));
-#else
-    const float f = ink_tanhf(cdot_w<float>(p.fg + (size_t)i * p.R, gd, p.R, lane)), g = ink_tanhf(cdot_w<float>(p.mg + (size_t)i * p.R, gd, p.R, lane));
-#endif
-    if (lane) return;
-    const float hv = p.h[(size_t)t * H + i], mv = p.m[(size_t)t * H + i];
-    p.out[(size_t)t * H + i] = __fadd_rn(__fmul_rn(__fsub_rn(1.0f, f), hv), __fmul_rn(g, mv));
+    if ((*p).R == 64) {
+        for (int a = 16 * warp; a < 16 * warp + 16; a += 4) {
+            float vf[4][2], vm[4][2]; const float g0 = gd[lane], g1 = gd[32 + lane];
+#pragma unroll
+            for (int k = 0; k < 4; k++) { const int i = min(r0 + a + k, H - 1); auto f = (*p).fg + (size_t)i * 64 + lane; auto m = (*p).mg + (size_t)i * 64 + lane; vf[k][0] = ldw(f, 0); vf[k][1] = ldw(f, 32); vm[k][0] = ldw(m, 0); vm[k][1] = ldw(m, 32); }
+#pragma unroll
+            for (int k = 0; k < 4; k++) {
+                const float f = warp_hsum(__fmaf_rn(vf[k][1], g1, __fmaf_rn(vf[k][0], g0, 0.f)), lane), m = warp_hsum(__fmaf_rn(vm[k][1], g1, __fmaf_rn(vm[k][0], g0, 0.f)), lane);
+                if (lane == 0) { fs[a + k] = f; gs[a + k] = m; }
+            }
+        }
+    } else
+        for (int a = 16 * warp; a < 16 * warp + 16; a++) {
+            const int i = min(r0 + a, H - 1); const float f = cdot_w<MGT>((*p).fg + (size_t)i * (*p).R, gd, (*p).R, lane), m = cdot_w<MGT>((*p).mg + (size_t)i * (*p).R, gd, (*p).R, lane);
+            if (lane == 0) { fs[a] = f; gs[a] = m; }
+        }
+    __syncthreads();
+    const int k = threadIdx.x, i = r0 + k; if (k >= 128 || i >= H) return;
+    const float f = ink_tanhf(fs[k]), g = ink_tanhf(gs[k]);
+    const float hv = (*p).h[(size_t)t * H + i], mv = (*p).m[(size_t)t * H + i];
+    (*p).out[(size_t)t * H + i] = __fadd_rn(__fmul_rn(__fsub_rn(1.0f, f), hv), __fmul_rn(g, mv));
 }
+struct ink_msg_c_A { MsgP p; };
+kernel void ink_msg_c(constant ink_msg_c_A& _A [[buffer(0)]], uint3 threadIdx [[thread_position_in_threadgroup]], uint3 blockIdx [[threadgroup_position_in_grid]], uint3 blockDim [[threads_per_threadgroup]], uint3 gridDim [[threadgroups_per_grid]]) { constant MsgP& p = _A.p; threadgroup float _sh_msg_c_body_fs [ 128 ]; threadgroup float _sh_msg_c_body_gd [ 128 ]; threadgroup float _sh_msg_c_body_gs [ 128 ];  msg_c_body(threadIdx, blockIdx, blockDim, gridDim, _sh_msg_c_body_fs, _sh_msg_c_body_gd, _sh_msg_c_body_gs, &(p), blockIdx.x, blockIdx.y * 128); }
 // ---- small dense products: Y[t * ldy + r] = round?(W_r . X_t), W f32 or bf16 bits; one warp per (row, token)
 struct DenseP { device const void* W; int bf; int rows, n; device const float* X; int ldx, T; device float* Y; int ldy, round, flow; };
 template <typename _P0>
@@ -2753,8 +2843,7 @@ inline __attribute__((always_inline)) void dense_one(_P0 p, int k, int lane) {
     if (lane == 0) (*p).Y[(size_t)t * (*p).ldy + r] = (*p).round ? rr(v, (*p).flow) : v;
 }
 struct ink_dense_A { DenseP p; };
-)MSL"
-R"MSL(kernel void ink_dense(constant ink_dense_A& _A [[buffer(0)]], uint3 threadIdx [[thread_position_in_threadgroup]], uint3 blockIdx [[threadgroup_position_in_grid]], uint3 blockDim [[threads_per_threadgroup]], uint3 gridDim [[threadgroups_per_grid]]) { constant DenseP& p = _A.p; 
+kernel void ink_dense(constant ink_dense_A& _A [[buffer(0)]], uint3 threadIdx [[thread_position_in_threadgroup]], uint3 blockIdx [[threadgroup_position_in_grid]], uint3 blockDim [[threads_per_threadgroup]], uint3 gridDim [[threadgroups_per_grid]]) { constant DenseP& p = _A.p; 
     const int lane = threadIdx.x & 31, k = blockIdx.x * 8 + (threadIdx.x >> 5);
     if (k >= p.rows * p.T) return;
     dense_one(&(p), k, lane);
@@ -2857,8 +2946,37 @@ struct ink_kv_A { KVP p; };
     const int g = blockIdx.x, i = threadIdx.x, c = g * p.hd + i, K = p.K, C = p.KD;
     threadgroup float sk [ 512 ];threadgroup float sv [ 512 ];threadgroup float sf [ 2 ];
     if (p.klog) for (int j = 0; j < K - 1; j++) { p.klog[(size_t)j * C + c] = p.kh[(size_t)j * C + c]; p.vlog[(size_t)j * C + c] = p.vh[(size_t)j * C + c]; }
+    const bool k4 = K == 4;                                 // K = 4: weights and history requested together, history kept in registers
+    float hh[2][3], ww[2][4];
+    if (k4) {
+#pragma unroll
+        for (int j = 0; j < 3; j++) { hh[0][j] = p.kh[(size_t)j * C + c]; hh[1][j] = p.vh[(size_t)j * C + c]; }
+#pragma unroll
+)MSL"
+R"MSL(        for (int j = 0; j < 4; j++) { const size_t o = p.dyn ? (size_t)j * C + c : (size_t)c * 4 + j; ww[0][j] = p.kw[o]; ww[1][j] = p.vw[o]; }
+    }
     for (int t = 0; t < p.T; t++) {
         float out[2];
+        if (k4) {
+            const float x0 = p.Kp[(size_t)t * C + c], x1 = p.Vp[(size_t)t * C + c]; float dy[2][4];
+            if (p.dyn) {
+                const size_t o = (size_t)t * p.nkv * 4 + (size_t)g * 4;
+#pragma unroll
+                for (int j = 0; j < 4; j++) { dy[0][j] = p.DK[o + j]; dy[1][j] = p.DV[o + j]; }
+            }
+            if (p.klog) { p.klog[(size_t)(3 + t) * C + c] = x0; p.vlog[(size_t)(3 + t) * C + c] = x1; }
+#pragma unroll
+            for (int u = 0; u < 2; u++) {
+                const float x = u ? x1 : x0; auto h = hh[u]; auto w = ww[u]; float s;
+                if (!p.dyn) s = __fadd_rn(__fadd_rn(__fadd_rn(__fadd_rn(0.f, __fmul_rn(w[0], h[0])), __fmul_rn(w[1], h[1])), __fmul_rn(w[2], h[2])), __fmul_rn(w[3], x));
+                else { auto d = dy[u]; s = __fadd_rn(__fadd_rn(__fadd_rn(__fadd_rn(0.f, __fmul_rn(x, __fadd_rn(w[0], d[0]))), __fmul_rn(h[2], __fadd_rn(w[1], d[1]))), __fmul_rn(h[1], __fadd_rn(w[2], d[2]))), __fmul_rn(h[0], __fadd_rn(w[3], d[3]))); }
+                out[u] = rr(__fdiv_rn(__fadd_rn(s, x), p.dv), p.flow);
+                hh[u][0] = hh[u][1]; hh[u][1] = hh[u][2]; hh[u][2] = x;
+            }
+            if (t == p.T - 1)
+#pragma unroll
+                for (int j = 0; j < 3; j++) { p.kh[(size_t)j * C + c] = hh[0][j]; p.vh[(size_t)j * C + c] = hh[1][j]; }
+        } else
         for (int u = 0; u < 2; u++) {
             const float x = (u ? p.Vp : p.Kp)[(size_t)t * C + c]; auto w = u ? p.vw : p.kw; auto hist = u ? p.vh : p.kh;
             if (p.klog) (u ? p.vlog : p.klog)[(size_t)(K - 1 + t) * C + c] = x;
@@ -2910,8 +3028,7 @@ struct ink_attn_A { AttnP p; };
     float mx = sink;
     for (int j = threadIdx.x; j < nk; j += blockDim.x) {
         const int kp = lo + j, d = pp - kp;
-)MSL"
-R"MSL(        const size_t ko = kv_row(p.pt, p.psh, p.cap, kp) * KD + (size_t)g * p.hd;
+        const size_t ko = kv_row(p.pt, p.psh, p.cap, kp) * KD + (size_t)g * p.hd;
         const float dq = p.kv16 ? cdot_s<u16>(qsh, _pcast<const u16>(p.kc) + ko, p.hd) : cdot_s<float>(qsh, p.kc + ko, p.hd);
         float s = rr(__fmul_rn(rr(dq, p.flow), p.scale), p.flow);
         if (d < p.E) { float bb = 0.f; for (int r = 0; r < p.dr; r++) bb = __fadd_rn(bb, __fmul_rn(rs[r], p.proj[(size_t)r * p.E + d])); s = rr(__fadd_rn(s, rr(bb, p.flow)), p.flow); }
@@ -2964,6 +3081,15 @@ kernel void ink_pconv(constant ink_pconv_A& _A [[buffer(0)]], uint3 threadIdx [[
     const int c = blockIdx.x * blockDim.x + threadIdx.x; if (c >= p.C) return;
     const int K = p.K;
     if (p.log) for (int j = 0; j < K - 1; j++) p.log[(size_t)j * p.C + c] = p.hist[(size_t)j * p.C + c];     // same log as ink_kv
+    if (K == 4 && p.T == 1) {
+        const float h0 = p.hist[c], h1 = p.hist[p.C + c], h2 = p.hist[2 * p.C + c], x = p.x[c], base = p.mode == 0 ? (p.boundary ? 0.f : p.h[c]) : p.res[c]; const float4 w = *_pcast<const float4>((p.w + (size_t)c * 4));
+        const float s = __fadd_rn(__fadd_rn(__fadd_rn(__fadd_rn(0.f, __fmul_rn(w.x, h0)), __fmul_rn(w.y, h1)), __fmul_rn(w.z, h2)), __fmul_rn(w.w, x));
+        const float v = rr(__fdiv_rn(__fadd_rn(s, x), p.dv), p.flow);
+        if (p.log) p.log[3 * (size_t)p.C + c] = x;
+        p.hist[c] = h1; p.hist[p.C + c] = h2; p.hist[2 * p.C + c] = x;
+        p.out[c] = p.mode == 0 ? (p.boundary ? v : __fadd_rn(base, v)) : rr(__fadd_rn(base, v), p.flow);
+        return;
+    }
     for (int t = 0; t < p.T; t++) {
         const float x = p.x[(size_t)t * p.C + c]; float s = 0.f;
         if (p.log) p.log[(size_t)(K - 1 + t) * p.C + c] = x;
@@ -2988,35 +3114,25 @@ kernel void ink_topk(constant ink_topk_A& _A [[buffer(0)]], uint3 threadIdx [[th
     threadgroup float s [ 512 ];threadgroup float bb [ 512 ]; threadgroup float rv [ 128 ]; threadgroup int ri [ 128 ]; threadgroup int idx [ 64 ];
     for (int e = tid; e < p.NE; e += blockDim.x) { s[e] = fm_sigmoidf(l[e]); bb[e] = __fadd_rn(s[e], p.eb[e]); }
     __syncthreads();
-    // one pass: the rank of expert e in the strict order (score + bias descending, then lower id) is its round number in the
+)MSL"
+R"MSL(    // one pass: the rank of expert e in the strict order (score + bias descending, then lower id) is its round number in the
     // round-by-round selection above, so idx[rank] = e gives the same list
-    (void)rv; (void)ri;
+    (void)ri;
     for (int e = tid; e < p.NE; e += blockDim.x) {
         const float v = bb[e]; int rank = 0;
         for (int f = 0; f < p.NE; f++) { const float w = bb[f]; rank += (w > v) || (w == v && f < e); }
         if (rank < p.KK) idx[rank] = e;
     }
     __syncthreads();
-#if FMM_SMALL
-    threadgroup float s_sum;
-    if (tid == 0) { float sum = 0.f; for (int k = 0; k < p.KK; k++) sum = __fadd_rn(sum, s[idx[k]]); s_sum = sum; }
+    if (tid == 0) { float sum = 0.f; for (int k = 0; k < p.KK; k++) sum = __fadd_rn(sum, s[idx[k]]); rv[0] = sum; }
     __syncthreads();
-    if (tid < p.KK) {
+    if (tid < p.KK) {                                       // ord[r] = slot of the r-th smallest expert id
         const int k = tid, e = idx[k];
-        p.sel[t * p.KK + k] = e; p.wt[t * p.KK + k] = __fmul_rn(__fdiv_rn(s[e], __fadd_rn(s_sum, 1e-20f)), p.scale); if (p.cnt) atomicAdd(p.cnt + e, 1);
-        int rank = 0; for (int q = 0; q < p.KK; q++) rank += idx[q] < e;
+        p.sel[t * p.KK + k] = e; p.wt[t * p.KK + k] = __fmul_rn(__fdiv_rn(s[e], __fadd_rn(rv[0], 1e-20f)), p.scale);
+        if (p.cnt) atomicAdd(p.cnt + e, 1);
+        int rank = 0; for (int j = 0; j < p.KK; j++) rank += idx[j] < e;
         p.ord[t * p.KK + rank] = k;
     }
-#else
-    if (tid == 0) {
-        float sum = 0.f; for (int k = 0; k < p.KK; k++) sum = __fadd_rn(sum, s[idx[k]]);
-        for (int k = 0; k < p.KK; k++) { p.sel[t * p.KK + k] = idx[k]; p.wt[t * p.KK + k] = __fmul_rn(__fdiv_rn(s[idx[k]], __fadd_rn(sum, 1e-20f)), p.scale); if (p.cnt) atomicAdd(p.cnt + idx[k], 1); }
-        for (int r = 0; r < p.KK; r++) {                    // ord[r] = slot of the r-th smallest expert id
-            int bs = -1; for (int k = 0; k < p.KK; k++) { int rank = 0; for (int q = 0; q < p.KK; q++) rank += idx[q] < idx[k]; if (rank == r) bs = k; }
-            p.ord[t * p.KK + r] = bs;
-        }
-    }
-#endif
 }
 // sampling on the device: max, then the candidates with (x - max) / T >= -cut (index, logit; order of arrival) and the
 // probability mass of the others relative to the max (sum of exp in double); out = [count, max, tail mass, idx[cap], val[cap]]
@@ -3051,8 +3167,7 @@ inline __attribute__((always_inline)) void samp_body(uint3 threadIdx, uint3 bloc
 }
 // greedy decoding on the device: first index of the largest logit (numpy argmax), one block of 1024 threads
 template <typename _P0, typename _P2>
-)MSL"
-R"MSL(inline __attribute__((always_inline)) void argmax_body(uint3 threadIdx, uint3 blockIdx, uint3 blockDim, uint3 gridDim, threadgroup int (&ix) [ 1024 ], threadgroup float (&v) [ 1024 ], _P0 x, int n, _P2 out);
+inline __attribute__((always_inline)) void argmax_body(uint3 threadIdx, uint3 blockIdx, uint3 blockDim, uint3 gridDim, threadgroup int (&ix) [ 1024 ], threadgroup float (&v) [ 1024 ], _P0 x, int n, _P2 out);
 struct ink_argmax_A { device const float* x; int n; device int* out; };
 [[max_total_threads_per_threadgroup(1024)]] kernel void ink_argmax(constant ink_argmax_A& _A [[buffer(0)]], uint3 threadIdx [[thread_position_in_threadgroup]], uint3 blockIdx [[threadgroup_position_in_grid]], uint3 blockDim [[threads_per_threadgroup]], uint3 gridDim [[threadgroups_per_grid]]) { device const float * x = _A.x; int n = _A.n; device int * out = _A.out; threadgroup int _sh_argmax_body_ix [ 1024 ]; threadgroup float _sh_argmax_body_v [ 1024 ];  argmax_body(threadIdx, blockIdx, blockDim, gridDim, _sh_argmax_body_ix, _sh_argmax_body_v, x, n, out); }
 struct ink_argmax_rows_A { device const float* x; int ld; int n; device int* out; };
@@ -3116,10 +3231,17 @@ kernel void ink_fwm(constant ink_fwm_A& _A [[buffer(0)]], uint3 threadIdx [[thre
 // value of row i of pair k: the fx output, or the ordered reduction of its K-segment partials (= ink_red)
 template <typename _P0>
 inline __attribute__((always_inline)) float pair_row(_P0 p, int k, int i) {
-    const int nseg = (*p).tmpl[(*p).sel[k]].nseg;
-    if (nseg <= 1 || !(*p).P) return (*p).Y[(size_t)k * (*p).m + i];
-    auto P = (*p).P + (size_t)k * (*p).pstride; float s = P[i];
-    for (int q = 1; q < nseg; q++) s = __fadd_rn(s, P[(size_t)q * (*p).m + i]);
+    if (!(*p).P) return (*p).Y[(size_t)k * (*p).m + i];
+    const int nseg = (*p).pstride / (*p).m;                      // every expert of a layer has the same K segments
+    auto P = (*p).P + (size_t)k * (*p).pstride + i; float s = 0.f;
+    for (int q = 0; q < nseg; q += 12) {
+        float v[12];
+#pragma unroll
+        for (int u = 0; u < 12; u++) v[u] = q + u < nseg ? P[(size_t)(q + u) * (*p).m] : 0.f;
+#pragma unroll
+)MSL"
+R"MSL(        for (int u = 0; u < 12; u++) if (q + u < nseg) s = q + u ? __fadd_rn(s, v[u]) : v[u];
+    }
     return bf16r(s);
 }
 // w13 reduction + softcapped SwiGLU (= ink_red then ink_act); grid ((I + 255) / 256, npair)
@@ -3132,12 +3254,35 @@ kernel void ink_red_act(constant ink_red_act_A& _A [[buffer(0)]], uint3 threadId
 }
 // w2 reduction + combine of the pairs of each token in ascending expert order (= ink_red then ink_combine); grid ((H + 255) / 256, T)
 struct RedCombP { MkP p; device const float* wt; device const int* ord; int KK, H; device float* out; int flow; };
+template <typename _P0>
+inline __attribute__((always_inline)) float comb_row(_P0 q, const int t, const int i) {
+    float acc = 0.f; const int nseg = (*q).p.P ? (*q).p.pstride / (*q).p.m : 0;
+    if ((*q).KK == 8 && nseg > 0) {                           // the 8 experts of the token advance together, segment by segment
+        int od[8]; float w[8], s[8], v[8];
+#pragma unroll
+        for (int r = 0; r < 8; r++) od[r] = (*q).ord[t * 8 + r];
+#pragma unroll
+        for (int r = 0; r < 8; r++) w[r] = (*q).wt[t * 8 + od[r]];
+        auto P = (*q).p.P + (size_t)t * 8 * (*q).p.pstride + i;
+#pragma unroll
+        for (int r = 0; r < 8; r++) s[r] = P[(size_t)od[r] * (*q).p.pstride];
+        for (int g = 1; g < nseg; g++) {
+#pragma unroll
+            for (int r = 0; r < 8; r++) v[r] = P[(size_t)od[r] * (*q).p.pstride + (size_t)g * (*q).p.m];
+#pragma unroll
+            for (int r = 0; r < 8; r++) s[r] = __fadd_rn(s[r], v[r]);
+        }
+#pragma unroll
+        for (int r = 0; r < 8; r++) acc = __fadd_rn(acc, __fmul_rn(bf16r(s[r]), w[r]));
+        return acc;
+    }
+    for (int r = 0; r < (*q).KK; r++) { const int s = (*q).ord[t * (*q).KK + r], k = t * (*q).KK + s; acc = __fadd_rn(acc, __fmul_rn(pair_row(&((*q).p), k, i), (*q).wt[k])); }
+    return acc;
+}
 struct ink_red_comb_A { RedCombP q; };
 kernel void ink_red_comb(constant ink_red_comb_A& _A [[buffer(0)]], uint3 threadIdx [[thread_position_in_threadgroup]], uint3 blockIdx [[threadgroup_position_in_grid]], uint3 blockDim [[threads_per_threadgroup]], uint3 gridDim [[threadgroups_per_grid]]) { constant RedCombP& q = _A.q; 
     const int t = blockIdx.y, i = blockIdx.x * blockDim.x + threadIdx.x; if (i >= q.H) return;
-    float acc = 0.f;
-    for (int r = 0; r < q.KK; r++) { const int s = q.ord[t * q.KK + r], k = t * q.KK + s; acc = __fadd_rn(acc, __fmul_rn(pair_row(&(q.p), k, i), q.wt[k])); }
-    q.out[(size_t)t * q.H + i] = rr(acc, q.flow);
+    q.out[(size_t)t * q.H + i] = rr(comb_row(&(q), t, i), q.flow);
 }
 // ordered reduction of the K-segment partials of each pair (T = 1): y = bf16(((p_0 + p_1) + p_2) + ...), fk_reduce order
 struct ink_red_A { device const FXJob* jobs; int nj; };
@@ -3180,8 +3325,7 @@ kernel void ink_fkd(constant ink_fkd_A& _A [[buffer(0)]], uint3 threadIdx [[thre
 struct MkMP { device const FXJob* tx; device const FKJob* tk; device const int* kind; device const int* sel; int npair, KK; device const float* X; int ldx, xpair; device float* Y; int m;
               int bpjx, upwx, nux, bpjk, upwk, nuk; device FXJob* jx; device FKJob* jk; device int* cnt; };
 struct ink_mkjobs_mix_A { MkMP p; };
-)MSL"
-R"MSL([[max_total_threads_per_threadgroup(512)]] kernel void ink_mkjobs_mix(constant ink_mkjobs_mix_A& _A [[buffer(0)]], uint3 threadIdx [[thread_position_in_threadgroup]], uint3 blockIdx [[threadgroup_position_in_grid]], uint3 blockDim [[threads_per_threadgroup]], uint3 gridDim [[threadgroups_per_grid]]) { constant MkMP& p = _A.p; 
+[[max_total_threads_per_threadgroup(512)]] kernel void ink_mkjobs_mix(constant ink_mkjobs_mix_A& _A [[buffer(0)]], uint3 threadIdx [[thread_position_in_threadgroup]], uint3 blockIdx [[threadgroup_position_in_grid]], uint3 blockDim [[threads_per_threadgroup]], uint3 gridDim [[threadgroups_per_grid]]) { constant MkMP& p = _A.p; 
     threadgroup int kd [ 512 ];
     const int k = threadIdx.x;
     if (k < p.npair) kd[k] = p.kind[p.sel[k]];
@@ -3233,7 +3377,8 @@ kernel void ink_combine(constant ink_combine_A& _A [[buffer(0)]], uint3 threadId
     for (int r = 0; r < KK; r++) { const int s = ord[t * KK + r]; acc = __fadd_rn(acc, __fmul_rn(dn[((size_t)t * KK + s) * H + i], wt[t * KK + s])); }
     out[k] = rr(acc, flow);
 }
-struct ink_softcap_A { device const float* in; int ldi; device float* out; int V; int T; float cap; };
+)MSL"
+R"MSL(struct ink_softcap_A { device const float* in; int ldi; device float* out; int V; int T; float cap; };
 kernel void ink_softcap(constant ink_softcap_A& _A [[buffer(0)]], uint3 threadIdx [[thread_position_in_threadgroup]], uint3 blockIdx [[threadgroup_position_in_grid]], uint3 blockDim [[threads_per_threadgroup]], uint3 gridDim [[threadgroups_per_grid]]) { device const float * in = _A.in; int ldi = _A.ldi; device float * out = _A.out; int V = _A.V; int T = _A.T; float cap = _A.cap; 
     const size_t k = (size_t)blockIdx.x * blockDim.x + threadIdx.x; if (k >= (size_t)T * V) return;
     const size_t t = k / V, v = k % V; out[k] = softcap_(in[t * ldi + v], cap);
@@ -3248,7 +3393,7 @@ kernel void ink_msg3_a(constant ink_msg3_a_A& _A [[buffer(0)]], uint3 threadIdx 
     const int t = blockIdx.x, half_ = blockIdx.y, H = (*p).H;
     auto x = (half_ == 0 ? (*p).h : (*p).m) + (size_t)t * H;
     threadgroup float xs [ 4096 ]; threadgroup float rs;
-    for (int i = threadIdx.x; i < H; i += blockDim.x) xs[i] = x[i];
+    ld_sh(threadIdx, blockIdx, blockDim, gridDim, x, xs, H);
     __syncthreads();
     if (threadIdx.x < 32) { const float r = rinv(wss32(xs, H, threadIdx.x), H, (*p).eps); if (threadIdx.x == 0) rs = r; }
     __syncthreads();
@@ -3260,30 +3405,11 @@ kernel void ink_msg3_b(constant ink_msg3_b_A& _A [[buffer(0)]], uint3 threadIdx 
     auto p = &(q.g[blockIdx.z]);
     const int t = blockIdx.x, lane = threadIdx.x & 31, r = blockIdx.y * 8 + (threadIdx.x >> 5);
     if (r >= (*p).R) return;
-#if FMM_MSGBF
-    const float d = cdot_w<u16>(_pcast<const u16>((*p).down) + (size_t)r * 2 * (*p).H, (*p).tmp + (size_t)t * 2 * (*p).H, 2 * (*p).H, lane);
-#else
-    const float d = cdot_w<float>((*p).down + (size_t)r * 2 * (*p).H, (*p).tmp + (size_t)t * 2 * (*p).H, 2 * (*p).H, lane);
-#endif
+    const float d = cdot_w<MGT>((*p).down + (size_t)r * 2 * (*p).H, (*p).tmp + (size_t)t * 2 * (*p).H, 2 * (*p).H, lane);
     if (lane == 0) (*p).gd[(size_t)t * (*p).R + r] = rr(d, (*p).flow);
 }
 struct ink_msg3_c_A { MsgP3 q; };
-kernel void ink_msg3_c(constant ink_msg3_c_A& _A [[buffer(0)]], uint3 threadIdx [[thread_position_in_threadgroup]], uint3 blockIdx [[threadgroup_position_in_grid]], uint3 blockDim [[threads_per_threadgroup]], uint3 gridDim [[threadgroups_per_grid]]) { constant MsgP3& q = _A.q; 
-    auto p = &(q.g[blockIdx.z]);
-    const int t = blockIdx.x, H = (*p).H, lane = threadIdx.x & 31;
-    threadgroup float gd [ 128 ];
-    for (int r = threadIdx.x; r < (*p).R; r += blockDim.x) gd[r] = (*p).gd[(size_t)t * (*p).R + r];
-    __syncthreads();
-    const int i = blockIdx.y * 8 + (threadIdx.x >> 5); if (i >= H) return;
-#if FMM_MSGBF
-    const float f = ink_tanhf(cdot_w<u16>(_pcast<const u16>((*p).fg) + (size_t)i * (*p).R, gd, (*p).R, lane)), g = ink_tanhf(cdot_w<u16>(_pcast<const u16>((*p).mg) + (size_t)i * (*p).R, gd, (*p).R, lane));
-#else
-    const float f = ink_tanhf(cdot_w<float>((*p).fg + (size_t)i * (*p).R, gd, (*p).R, lane)), g = ink_tanhf(cdot_w<float>((*p).mg + (size_t)i * (*p).R, gd, (*p).R, lane));
-#endif
-    if (lane) return;
-    const float hv = (*p).h[(size_t)t * H + i], mv = (*p).m[(size_t)t * H + i];
-    (*p).out[(size_t)t * H + i] = __fadd_rn(__fmul_rn(__fsub_rn(1.0f, f), hv), __fmul_rn(g, mv));
-}
+kernel void ink_msg3_c(constant ink_msg3_c_A& _A [[buffer(0)]], uint3 threadIdx [[thread_position_in_threadgroup]], uint3 blockIdx [[threadgroup_position_in_grid]], uint3 blockDim [[threads_per_threadgroup]], uint3 gridDim [[threadgroups_per_grid]]) { constant MsgP3& q = _A.q; threadgroup float _sh_msg_c_body_fs [ 128 ]; threadgroup float _sh_msg_c_body_gd [ 128 ]; threadgroup float _sh_msg_c_body_gs [ 128 ];  msg_c_body(threadIdx, blockIdx, blockDim, gridDim, _sh_msg_c_body_fs, _sh_msg_c_body_gd, _sh_msg_c_body_gs, &(q.g[blockIdx.z]), blockIdx.x, blockIdx.y * 128); }
 
 // ---- block residual body shared by A2 / A4 (= ink_bar): normed states in tmp, scores, softmax; the caller writes the outputs
 template <typename _P0, typename _P1, typename _P3, typename _P4>
@@ -3291,8 +3417,15 @@ inline __attribute__((always_inline)) void bar_scores(uint3 threadIdx, uint3 blo
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nw = blockDim.x >> 5, n = (*p).ns + 1, H = (*p).H;
     for (int j = warp; j < n; j += nw) {
         auto x = (j < (*p).ns ? (*p).st[j] : (*p).part) + (size_t)t * H;
-        const float r = rinv(wss32(x, H, lane), H, 1e-6f);
-        for (int i = lane; i < H; i += 32) tmp[(size_t)j * H + i] = __fmul_rn(x[i], r);
+        const float r = rinv(wss32(x, H, lane), H, 1e-6f); int i = lane;
+        for (; i + 8 * 32 <= H; i += 8 * 32) {
+            float v[8];
+#pragma unroll
+            for (int k = 0; k < 8; k++) v[k] = x[i + 32 * k];
+#pragma unroll
+            for (int k = 0; k < 8; k++) tmp[(size_t)j * H + i + 32 * k] = __fmul_rn(v[k], r);
+        }
+        for (; i < H; i += 32) tmp[(size_t)j * H + i] = __fmul_rn(x[i], r);
     }
     __syncthreads();
     for (int k = warp; k < (*p).nq * n; k += nw) {
@@ -3319,12 +3452,17 @@ struct ink_bar_m_A { BarMP m; };
     auto tmp = (*p).tmp + ((size_t)l * gridDim.x + t) * 8 * H;
     threadgroup float sc [ 4 ] [ 16 ];
     bar_scores(threadIdx, blockIdx, blockDim, gridDim, &((*p)), (*p).Q + (size_t)l * 4 * H, t, tmp, sc);
-    for (int i = threadIdx.x; i < H; i += blockDim.x)
+    for (int i = threadIdx.x; i < H; i += blockDim.x) {
+        float v[8];
+#pragma unroll
+        for (int j = 0; j < 8; j++) v[j] = j < n ? tmp[(size_t)j * H + i] : 0.f;
         for (int q = 0; q < (*p).nq; q++) {
             float o = 0.f;
-            for (int j = 0; j < n; j++) o = __fadd_rn(o, __fmul_rn(sc[q][j], tmp[(size_t)j * H + i]));
+#pragma unroll
+            for (int j = 0; j < 8; j++) if (j < n) o = __fadd_rn(o, __fmul_rn(sc[q][j], v[j]));
             (*p).out[0][(size_t)(l * 4 + q) * m.ostride + (size_t)t * H + i] = o;
         }
+    }
 }
 // ---- A4: block residual (nq <= 3) + RMSNorm of each output (= ink_bar then ink_rmsr); H <= 3072. A5a (T = 1 only):
 // cx != 0 -> first the post-attention short conv (= ink_pconv mode 0), its output written to cres = the partial state
@@ -3406,8 +3544,7 @@ kernel void ink_red_comb_pc(constant ink_red_comb_pc_A& _A [[buffer(0)]], uint3 
         if (q.log) q.log[(size_t)(K - 1 + t) * H + i] = x;
         for (int j = 0; j < K - 1; j++) s = __fadd_rn(s, __fmul_rn(q.w[(size_t)i * K + j], q.hist[(size_t)j * H + i]));
         s = __fadd_rn(s, __fmul_rn(q.w[(size_t)i * K + K - 1], x));
-)MSL"
-R"MSL(        const float v = rr(__fdiv_rn(__fadd_rn(s, x), q.dv), (*r).flow);
+        const float v = rr(__fdiv_rn(__fadd_rn(s, x), q.dv), (*r).flow);
         for (int j = 0; j + 1 < K - 1; j++) q.hist[(size_t)j * H + i] = q.hist[(size_t)(j + 1) * H + i];
         if (K > 1) q.hist[(size_t)(K - 2) * H + i] = x;
         const size_t o = (size_t)t * H + i;
@@ -3416,7 +3553,8 @@ R"MSL(        const float v = rr(__fdiv_rn(__fadd_rn(s, x), q.dv), (*r).flow);
 }
 
 // ---- B: attention. Key dot = cdot_s with 16-byte loads (8 bf16 or 4 f32 per load; same lanes, same order)
-template <typename _P0, typename _P1>
+)MSL"
+R"MSL(template <typename _P0, typename _P1>
 inline __attribute__((always_inline)) float cdot_kv(_P0 a, _P1 kp, int n, int kv16) {
     float s[4][8];
 #pragma unroll
@@ -3449,7 +3587,17 @@ inline __attribute__((always_inline)) float attn_score(_P0 p, _P1 qsh, _P2 rs, i
     const size_t ko = kv_row((*p).pt, (*p).psh, (*p).cap, kp) * KD + (size_t)g * (*p).hd;
     const float dq = (*p).kv16 ? cdot_kv(qsh, _pcast<const u16>((*p).kc) + ko, (*p).hd, 1) : cdot_kv(qsh, (*p).kc + ko, (*p).hd, 0);
     float s = rr(__fmul_rn(rr(dq, (*p).flow), (*p).scale), (*p).flow);
-    if (d < (*p).E) { float bb = 0.f; for (int r = 0; r < (*p).dr; r++) bb = __fadd_rn(bb, __fmul_rn(rs[r], (*p).proj[(size_t)r * (*p).E + d])); s = rr(__fadd_rn(s, rr(bb, (*p).flow)), (*p).flow); }
+    if (d < (*p).E) {
+        float bb = 0.f;
+        if ((*p).dr == 16) {
+            float a[16], b[16];
+#pragma unroll
+            for (int r = 0; r < 16; r++) { a[r] = rs[r]; b[r] = (*p).proj[(size_t)r * (*p).E + d]; }
+#pragma unroll
+            for (int r = 0; r < 16; r++) bb = __fadd_rn(bb, __fmul_rn(a[r], b[r]));
+        } else for (int r = 0; r < (*p).dr; r++) bb = __fadd_rn(bb, __fmul_rn(rs[r], (*p).proj[(size_t)r * (*p).E + d]));
+        s = rr(__fadd_rn(s, rr(bb, (*p).flow)), (*p).flow);
+    }
     return s;
 }
 // value block kb (keys kb*128 .. +127 of the query's range) of channel i: sum in key order, 8 values read ahead
@@ -3476,15 +3624,15 @@ inline __attribute__((always_inline)) float attn_vblock(_P0 p, _P1 S, int g, int
         }
         return s;
     }
-    for (; j + 8 <= j1; j += 8) {
-        float v[8], pr[8];
+    for (; j + 16 <= j1; j += 16) {
+        float v[16], pr[16];
 #pragma unroll
-        for (int u = 0; u < 8; u++) {
+        for (int u = 0; u < 16; u++) {
             v[u] = (*p).kv16 ? ldw(_pcast<const u16>((*p).vc) + vo, (int)((size_t)slot * KD)) : (*p).vc[vo + (size_t)slot * KD];
             pr[u] = S[j + u]; if (++slot == (*p).cap) slot = 0;
         }
 #pragma unroll
-        for (int u = 0; u < 8; u++) s = __fadd_rn(s, __fmul_rn(pr[u], v[u]));
+        for (int u = 0; u < 16; u++) s = __fadd_rn(s, __fmul_rn(pr[u], v[u]));
     }
     for (; j < j1; j++) {
         const float v = (*p).kv16 ? ldw(_pcast<const u16>((*p).vc) + vo, (int)((size_t)slot * KD)) : (*p).vc[vo + (size_t)slot * KD];
@@ -3512,7 +3660,15 @@ struct ink_attn_v_A { AttnP p; };
     __syncthreads();
     if (threadIdx.x < 32) {
         const int lane = threadIdx.x; float pl = 0.f;
-        for (int j = lane; j < nk; j += 32) pl = __fadd_rn(pl, S[j]);
+        int j = lane;
+        for (; j + 16 * 32 <= ((nk + 31) & ~31) && j + 15 * 32 < nk; j += 16 * 32) {
+            float v[16];
+#pragma unroll
+            for (int k = 0; k < 16; k++) v[k] = S[j + 32 * k];
+#pragma unroll
+            for (int k = 0; k < 16; k++) pl = __fadd_rn(pl, v[k]);
+        }
+        for (; j < nk; j += 32) pl = __fadd_rn(pl, S[j]);
         float den = 0.f;
         for (int k = 0; k < 32; k++) { const float v = __shfl_sync(0xffffffffu, pl, k); den = k == 0 ? v : __fadd_rn(den, v); }
         if (lane == 0) sden = __fadd_rn(den, fm_expf(__fsub_rn(sink, mx)));
@@ -3586,9 +3742,9 @@ struct ink_attn_val_A { AttnSP s; };
 [[max_total_threads_per_threadgroup(512)]] kernel void ink_attn_val(constant ink_attn_val_A& _A [[buffer(0)]], uint3 threadIdx [[thread_position_in_threadgroup]], uint3 blockIdx [[threadgroup_position_in_grid]], uint3 blockDim [[threads_per_threadgroup]], uint3 gridDim [[threadgroups_per_grid]]) { constant AttnSP& s = _A.s; 
     auto p = &(s.a); const int b = blockIdx.x, t = b / (*p).nh, h = b % (*p).nh, g = h / ((*p).nh / (*p).nkv);
     const int pp = (*p).pos[0] + t, lo = (*p).sl ? max(0, pp - (*p).window + 1) : 0, nk = pp - lo + 1, nb = (nk + 127) / 128;
-    const int ng = blockDim.x / (*p).hd, kb = blockIdx.y * ng + threadIdx.x / (*p).hd, i = threadIdx.x % (*p).hd;
 )MSL"
-R"MSL(    if (threadIdx.x >= ng * (*p).hd || kb >= nb) return;
+R"MSL(    const int ng = blockDim.x / (*p).hd, kb = blockIdx.y * ng + threadIdx.x / (*p).hd, i = threadIdx.x % (*p).hd;
+    if (threadIdx.x >= ng * (*p).hd || kb >= nb) return;
     (*p).part[(size_t)b * (*p).nbmax * (*p).hd + (size_t)kb * (*p).hd + i] = attn_vblock(&((*p)), (*p).sc + (size_t)b * (*p).maxk, g, lo, nk, kb, i);
 }
 // 4) block sums in block order, output gate (grid T * nh, hd threads)
@@ -3699,6 +3855,7 @@ kernel void ink_red_comb_g(constant ink_red_comb_g_A& _A [[buffer(0)]], uint3 th
 // fw_dec_esc, fw_prod<1, false> are called unchanged, blocks in ascending order, same escape bookkeeping as its `one`)
 // -> bit-identical. What changes: each warp streams the 1 152-byte pairs of its units (whole pairs, 16-byte cp.async)
 // through an S-deep ring in shared memory, S pairs ahead, across unit boundaries, so many more loads are in flight.
+#if __CUDA_ARCH__ >= 800
 template <typename _P0, typename _P1>
 inline __attribute__((always_inline)) void cpa4(_P0 dst, _P1 src) {
     const unsigned s = (unsigned)__cvta_generic_to_shared(dst);
@@ -3707,6 +3864,13 @@ inline __attribute__((always_inline)) void cpa4(_P0 dst, _P1 src) {
 inline __attribute__((always_inline)) void cpa_commit() { /* asm removed (Metal) */; }
 template <int N>
  inline __attribute__((always_inline)) void cpa_wait() { /* asm removed (Metal) */; }
+#else                                                      // RTX 20 and GTX 16: no cp.async, the same words by ordinary loads
+template <typename _P0, typename _P1>
+inline __attribute__((always_inline)) void cpa4(_P0 dst, _P1 src) { *_pcast<u32>(dst) = *_pcast<const u32>(src); }
+inline __attribute__((always_inline)) void cpa_commit() {}
+template <int N>
+ inline __attribute__((always_inline)) void cpa_wait() {}
+#endif
 struct FwpCur { device const u32* tb; int pp, pe; };              // producer cursor: tile base, next pair, end pair (exclusive)
 template <typename _P0, typename _P2, typename _P3, typename _P4>
 inline __attribute__((always_inline)) void fwp_unit_range(_P0 p, int g, _P2 tb, _P3 j0, _P4 j1) {
@@ -4800,6 +4964,126 @@ kernel void q4_gdo(constant q4_gdo_A& _A [[buffer(0)]], uint3 threadIdx [[thread
         for (int q = 0; q < K - 1; q++) { p.conv[(size_t)q * CH + ov] = nvv[q]; if (qk) { p.conv[(size_t)q * CH + oq] = nq[q]; p.conv[(size_t)q * CH + ok] = nkk[q]; } }
     }
 }
+#if __CUDA_ARCH__ > 0 && Q4_SREG == 128
+// ---- q4_gda + q4_gdb: the Gated DeltaNet of a decoding pass of up to 8 tokens in two launches, same bits as q4_gdn (modes 0 and 1; the
+// commit of a part of the pass, mode 2, stays q4_gdn: it finds the same trace and the same saved state). q4_gdn does everything token
+// after token, one block per head: 38 us for one token and 14 more for each further one on an RTX 3060, as much on a larger card (nothing
+// there follows the number of multiprocessors); here 24 and 4. Only the delta rule depends on the token before: q4_gda prepares every (token, head) at
+// once, q4_gdb runs the rule with the column of the state in registers, then the output norms of the T tokens together.
+struct GdaP { GdnP g; device float* gv; device float* gz; device float* gq; device float* gk; device float* gg; };
+struct q4_gda_A { GdaP a; };
+kernel void q4_gda(constant q4_gda_A& _A [[buffer(0)]], uint3 threadIdx [[thread_position_in_threadgroup]], uint3 blockIdx [[threadgroup_position_in_grid]], uint3 blockDim [[threads_per_threadgroup]], uint3 gridDim [[threadgroups_per_grid]]) { constant GdaP& a = _A.a;               // grid (T, value heads), vd threads: as q4_gdp, and the trace of the inputs
+    auto p = &(a.g); const int t = blockIdx.x, h = blockIdx.y, j = threadIdx.x, lane = j & 31, warp = j >> 5;
+    const int vd = (*p).vd, kd = (*p).kd, nk = (*p).nk, nv = (*p).nv, rep = nv / nk, K = (*p).K, H = (*p).H;
+    const int kh = h / rep, KD = nk * kd, C = 2 * KD + nv * vd, CH = 2 * nv * kd + nv * vd;
+    const bool qk = j < kd, own = h == kh * rep;
+    const int cv = 2 * KD + h * vd + j, cq = kh * kd + j, ck = KD + kh * kd + j;
+    const int ov = 2 * nv * kd + h * vd + j, oq = h * kd + j, ok = nv * kd + h * kd + j;
+    threadgroup float qs [ 128 ];threadgroup float ks [ 128 ];threadgroup float sc [ 2 ];threadgroup float ab [ 2 ];
+    auto wv = (*p).cw + (size_t)cv * K; auto wq = (*p).cw + (size_t)cq * K; auto wk = (*p).cw + (size_t)ck * K;
+    float xv, xq = 0.f, xk = 0.f, zg, cwv[8], cwq[8], cwk[8], hv[8], hq[8], hk[8];
+    // everything that comes from the device memory is requested before anything waits for it
+#pragma unroll
+    for (int q = 0; q < 8; q++) if (q < K) { cwv[q] = wv[q]; if (qk) { cwq[q] = wq[q]; cwk[q] = wk[q]; } }
+#pragma unroll
+    for (int q = 0; q < 7; q++) if (q < K - 1 && t + q < K - 1) { const size_t o = (size_t)(t + q) * CH; hv[q] = (*p).conv[o + ov]; if (qk) { hq[q] = (*p).conv[o + oq]; hk[q] = (*p).conv[o + ok]; } }
+    if ((*p).q.nseg <= 16 && (*p).z.nseg <= 16) {
+        float va[16], vb[16], vc[16], vz[16];
+        qred_ld16(&((*p).q), t, cv, va); if (qk) { qred_ld16(&((*p).q), t, cq, vb); qred_ld16(&((*p).q), t, ck, vc); }
+        qred_ld16(&((*p).z), t, h * vd + j, vz);
+        xv = qred_sum16(&((*p).q), va); if (qk) { xq = qred_sum16(&((*p).q), vb); xk = qred_sum16(&((*p).q), vc); }
+        zg = qred_sum16(&((*p).z), vz);
+    } else { xv = qred(&((*p).q), t, cv); if (qk) { xq = qred(&((*p).q), t, cq); xk = qred(&((*p).q), t, ck); } zg = qred(&((*p).z), t, h * vd + j); }
+    (*p).trx[(size_t)t * C + cv] = xv; if (qk && own) { (*p).trx[(size_t)t * C + cq] = xq; (*p).trx[(size_t)t * C + ck] = xk; }
+    if (warp < 2) {
+        const float d = bf16r(q4_cdot((warp ? (*p).in_b : (*p).in_a) + (size_t)h * H, (*p).X + (size_t)t * (*p).ldx, H, lane));
+        if (lane == 0) { ab[warp] = d; (warp ? (*p).trb : (*p).tra)[(size_t)t * nv + h] = d; }
+    }
+#pragma unroll
+    for (int q = 0; q < 7; q++) if (q < K - 1 && t + q >= K - 1) { const int u = t + q - (K - 1); hv[q] = qred(&((*p).q), u, cv); if (qk) { hq[q] = qred(&((*p).q), u, cq); hk[q] = qred(&((*p).q), u, ck); } }
+    float sv = 0.f, sq = 0.f, sk = 0.f;
+#pragma unroll
+    for (int q = 0; q < 7; q++) if (q < K - 1) { sv = __fadd_rn(sv, __fmul_rn(cwv[q], hv[q])); if (qk) { sq = __fadd_rn(sq, __fmul_rn(cwq[q], hq[q])); sk = __fadd_rn(sk, __fmul_rn(cwk[q], hk[q])); } }
+    sv = __fadd_rn(sv, __fmul_rn(cwv[K - 1], xv));
+    const float av = bf16r(fm_siluf(bf16r(sv)));
+    if (qk) {
+        sq = __fadd_rn(sq, __fmul_rn(cwq[K - 1], xq)); sk = __fadd_rn(sk, __fmul_rn(cwk[K - 1], xk));
+        qs[j] = bf16r(fm_siluf(bf16r(sq))); ks[j] = bf16r(fm_siluf(bf16r(sk)));
+    }
+    a.gv[(size_t)t * nv * vd + h * vd + j] = av; a.gz[(size_t)t * nv * vd + h * vd + j] = zg;
+    __syncthreads();
+    if (warp == 0) {
+        const float s0 = q4_wss(qs, kd, lane), s1 = q4_wss(ks, kd, lane);
+        if (lane == 0) { sc[0] = __fdiv_rn(1.0f, __fsqrt_rn(__fadd_rn(s0, 1e-6f))); sc[1] = __fdiv_rn(1.0f, __fsqrt_rn(__fadd_rn(s1, 1e-6f))); }
+    }
+    if (j == 32) {
+        const float bt = bf16r(fm_sigmoidf(ab[1]));
+        const float g = __fmul_rn(-fm_expf((*p).A_log[h]), fm_softplusf(__fadd_rn(ab[0], (*p).dt_bias[h])));
+        a.gg[((size_t)t * nv + h) * 2] = fm_expf(g); a.gg[((size_t)t * nv + h) * 2 + 1] = bt;
+    }
+    __syncthreads();
+    const float qscale = __fdiv_rn(1.0f, __fsqrt_rn((float)kd));
+)MSL"
+R"MSL(    if (qk && own) { a.gq[(size_t)t * KD + kh * kd + j] = __fmul_rn(__fmul_rn(qs[j], sc[0]), qscale); a.gk[(size_t)t * KD + kh * kd + j] = __fmul_rn(ks[j], sc[1]); }
+}
+struct q4_gdb_A { GdaP a; };
+kernel void q4_gdb(constant q4_gdb_A& _A [[buffer(0)]], uint3 threadIdx [[thread_position_in_threadgroup]], uint3 blockIdx [[threadgroup_position_in_grid]], uint3 blockDim [[threads_per_threadgroup]], uint3 gridDim [[threadgroups_per_grid]]) { constant GdaP& a = _A.a;               // grid (value heads), vd threads: thread j = column j of the state of the head
+    auto p = &(a.g); const int h = blockIdx.x, j = threadIdx.x, vd = (*p).vd, kd = (*p).kd, nk = (*p).nk, nv = (*p).nv, rep = nv / nk, K = (*p).K, T = (*p).T;
+    const int kh = h / rep, KD = nk * kd, NV = nv * vd, C = 2 * KD + NV, CH = 2 * nv * kd + NV;
+    const bool qk = j < kd;
+    const int cv = 2 * KD + h * vd + j, cq = kh * kd + j, ck = KD + kh * kd + j, ov = 2 * nv * kd + h * vd + j, oq = h * kd + j, ok = nv * kd + h * kd + j;
+    threadgroup float qs [ 8 * 128 ];threadgroup float ks [ 8 * 128 ];threadgroup float av [ 8 * 128 ];threadgroup float gg [ 16 ];threadgroup float tq [ 8 * 128 ];threadgroup float red [ 8 * 32 ];threadgroup float rn [ 8 ];
+    auto Sg = (*p).ssm + (size_t)h * kd * vd + j; float Sr[128], hvv[8], hq[8], hk[8];
+#pragma unroll
+    for (int i = 0; i < 128; i++) Sr[i] = Sg[(size_t)i * vd];
+#pragma unroll
+    for (int q = 0; q < 7; q++) if (q < K - 1) { hvv[q] = (*p).conv[(size_t)q * CH + ov]; if (qk) { hq[q] = (*p).conv[(size_t)q * CH + oq]; hk[q] = (*p).conv[(size_t)q * CH + ok]; } }
+    {   float a0[8], b0[8], c0[8];
+#pragma unroll
+        for (int t = 0; t < 8; t++) if (t < T) { a0[t] = a.gv[(size_t)t * NV + h * vd + j]; if (qk) { b0[t] = a.gq[(size_t)t * KD + kh * kd + j]; c0[t] = a.gk[(size_t)t * KD + kh * kd + j]; } }
+#pragma unroll
+        for (int t = 0; t < 8; t++) if (t < T) { av[t * 128 + j] = a0[t]; if (qk) { qs[t * 128 + j] = b0[t]; ks[t * 128 + j] = c0[t]; } }
+        if (j < 2 * T) gg[j] = a.gg[((size_t)(j >> 1) * nv + h) * 2 + (j & 1)];
+    }
+    if ((*p).mode == 1) {                                      // the state and the history before the pass, for a commit of a part of it
+        auto Sb = (*p).bssm + (size_t)h * kd * vd + j;
+#pragma unroll
+        for (int i = 0; i < 128; i++) Sb[(size_t)i * vd] = Sr[i];
+        for (int q = 0; q < K - 1; q++) { (*p).bconv[(size_t)q * CH + ov] = hvv[q]; if (qk) { (*p).bconv[(size_t)q * CH + oq] = hq[q]; (*p).bconv[(size_t)q * CH + ok] = hk[q]; } }
+    }
+    __syncthreads();
+    for (int t = 0; t < T; t++) {
+        const float dec = gg[2 * t], bt = gg[2 * t + 1]; auto kk = ks + t * 128; auto qq = qs + t * 128; float kv = 0.f, oo = 0.f;
+#pragma unroll
+        for (int i = 0; i < 128; i++) kv = __fadd_rn(kv, __fmul_rn(__fmul_rn(Sr[i], dec), kk[i]));
+        const float dl = __fmul_rn(__fsub_rn(av[t * 128 + j], kv), bt);
+#pragma unroll
+        for (int i = 0; i < 128; i++) { const float sn_ = __fadd_rn(__fmul_rn(Sr[i], dec), __fmul_rn(kk[i], dl)); Sr[i] = sn_; oo = __fadd_rn(oo, __fmul_rn(sn_, qq[i])); }
+        av[t * 128 + j] = bf16r(oo);                        // this thread's own cell: read above
+    }
+#pragma unroll
+    for (int i = 0; i < 128; i++) Sg[(size_t)i * vd] = Sr[i];
+    // the conv history after the pass: its last K - 1 inputs
+    for (int q = 0; q < K - 1; q++) {
+        const int i = T + q; float xv, xq = 0.f, xk = 0.f;
+        if (i < K - 1) { xv = hvv[i]; if (qk) { xq = hq[i]; xk = hk[i]; } }
+        else { const size_t o = (size_t)(i - (K - 1)) * C; xv = (*p).trx[o + cv]; if (qk) { xq = (*p).trx[o + cq]; xk = (*p).trx[o + ck]; } }
+        (*p).conv[(size_t)q * CH + ov] = xv; if (qk) { (*p).conv[(size_t)q * CH + oq] = xq; (*p).conv[(size_t)q * CH + ok] = xk; }
+    }
+    // RMSNormGated of the T outputs
+    for (int t = 0; t < T; t++) { const float tmp = av[t * 128 + j]; tq[t * 128 + j] = __fmul_rn(tmp, tmp); }
+    __syncthreads();
+    if (j < 32) for (int t = 0; t < T; t++) { float pp = 0.f; for (int q = j; q < vd; q += 32) pp = __fadd_rn(pp, tq[t * 128 + q]); red[t * 32 + j] = pp; }
+    __syncthreads();
+    if (j < T) { auto rr = red + j * 32; float s = rr[0]; for (int k = 1; k < 32; k++) s = __fadd_rn(s, rr[k]); rn[j] = q4_rinv(s, vd, (*p).eps); }
+    __syncthreads();
+    const float gw = (*p).gw[j];
+    for (int t = 0; t < T; t++) {
+        const float hn = bf16r(__fmul_rn(av[t * 128 + j], rn[t])), whh = bf16r(__fmul_rn(gw, hn)), zg = a.gz[(size_t)t * NV + h * vd + j];
+        (*p).core[(size_t)t * NV + (size_t)h * vd + j] = bf16r(__fmul_rn(whh, (*p).sig ? fm_sigmoidf(zg) : fm_siluf(zg)));
+    }
+}
+#endif
 #endif
 
 // ---- QSA: preparation of the tokens of the pass. Grid (T, nh + nkv + ih + 1), one warp per vector:
@@ -4875,8 +5159,7 @@ kernel void q4_qprep(constant q4_qprep_A& _A [[buffer(0)]], uint3 threadIdx [[th
         }
         __syncwarp();
         q4_nrope(tmp, p.ikn, ihd, rd, p.eps, cs + 2 * rd, cs + 3 * rd, lane);
-)MSL"
-R"MSL(        for (int i = lane; i < ihd; i += 32) p.kg[(size_t)g * ihd + i] = tmp[i];
+        for (int i = lane; i < ihd; i += 32) p.kg[(size_t)g * ihd + i] = tmp[i];
     }
 }
 // ---- QSA indexer selection (launched only when a query of the pass has more complete groups than the budget): per query
@@ -4910,7 +5193,8 @@ struct q4_qsc_A { QselP p; };
         const float d = q4_cred(a, lane);
         sm = __fadd_rn(sm, d > 0.f ? d : 0.f);
     }
-    if (lane == 0) p.scg[(size_t)to * p.ldscg + g] = __fdiv_rn(sm, dv);
+)MSL"
+R"MSL(    if (lane == 0) p.scg[(size_t)to * p.ldscg + g] = __fdiv_rn(sm, dv);
 }
 // the indexer scores of a stage from a GEMM (block reading with cuBLAS): C [(row, head)][group of the tile] = the dot products,
 // then score = sum over the heads of relu / sqrt(hd), as q4_qsc, for the complete groups of each row. grid (rows, chunks of 256)
@@ -5051,8 +5335,7 @@ struct q4_asm_A { AttnP p; };
     for (int r = tid; r < nk; r += blockDim.x) S[r] = bf16r(__fdiv_rn(ex[r], den));           // probabilities, once
 }
 struct q4_aval_A { AttnP p; };
-)MSL"
-R"MSL([[max_total_threads_per_threadgroup(512)]] kernel void q4_aval(constant q4_aval_A& _A [[buffer(0)]], uint3 threadIdx [[thread_position_in_threadgroup]], uint3 blockIdx [[threadgroup_position_in_grid]], uint3 blockDim [[threads_per_threadgroup]], uint3 gridDim [[threadgroups_per_grid]]) { constant AttnP& p = _A.p; 
+[[max_total_threads_per_threadgroup(512)]] kernel void q4_aval(constant q4_aval_A& _A [[buffer(0)]], uint3 threadIdx [[thread_position_in_threadgroup]], uint3 blockIdx [[threadgroup_position_in_grid]], uint3 blockDim [[threads_per_threadgroup]], uint3 gridDim [[threadgroups_per_grid]]) { constant AttnP& p = _A.p; 
     const int b = blockIdx.x, kb = blockIdx.y, to = b / p.nh, h = b % p.nh, g = h / (p.nh / p.nkv), hd = p.hd, tid = threadIdx.x, t = p.t_out + to;
     const int e = p.pos[0] + t; auto vis = p.vis ? p.vis + (size_t)to * p.ldvis : 0; const int nk = vis ? p.nvis[to] : e + 1;
     const int r0 = kb * 128, n = min(nk - r0, 128);
@@ -5085,7 +5368,8 @@ struct q4_aout_A { AttnP p; };
 #pragma unroll
         for (int u = 0; u < 8; u++) acc = __fadd_rn(acc, v[u]);
     }
-    for (; kb < nb; kb++) acc = __fadd_rn(acc, P[(size_t)kb * hd]);
+)MSL"
+R"MSL(    for (; kb < nb; kb++) acc = __fadd_rn(acc, P[(size_t)kb * hd]);
     const float gate = qred(&(p.q), to, h * 2 * hd + hd + i);              // the q product holds the query tokens only
     p.core[(size_t)to * p.ldcore + (size_t)h * hd + i] = bf16r(__fmul_rn(bf16r(acc), bf16r(fm_sigmoidf(gate))));
 }
@@ -5098,7 +5382,19 @@ struct q4_aout_A { AttnP p; };
 // bf16 queries, unnormalised bf16 probabilities, fp32 sums in the order of the instructions: NOT bit-identical to the four
 // kernels. Head dim 256 and 8 query heads per kv head only (the host checks; other shapes keep the four kernels). The gate
 // rows of a wide q product: p.q is the window of row 0 (T = launch width W), row `to` is in window to / W.
-#if __CUDA_ARCH__ >= 800
+#if __CUDA_ARCH__ >= 750
+// operands of the attention: bf16, or fp16 on RTX 20 (tc_h, FV2_KERNEL_SRC), where the probabilities (at most 1) are taken 1024 times larger
+#if TC_HALF
+#define ATC_PS 1024.f
+#define ATC_MMA mma_f16_k8
+inline __attribute__((always_inline)) u16 atc_h(const float v) { return (u16)tc_h(v); }
+inline __attribute__((always_inline)) uint4 atc_h4(const uint4 v) { return make_uint4(tc_b2h(v.x), tc_b2h(v.y), tc_b2h(v.z), tc_b2h(v.w)); }
+#else
+#define ATC_PS 1.f
+#define ATC_MMA mma_bf16_k8
+inline __attribute__((always_inline)) u16 atc_h(const float v) { return (u16)(__float_as_uint(v) >> 16); }
+inline __attribute__((always_inline)) uint4 atc_h4(const uint4 v) { return v; }
+#endif
 struct q4_atc_A { AttnP p; };
 kernel void q4_atc(constant q4_atc_A& _A [[buffer(0)]], uint3 threadIdx [[thread_position_in_threadgroup]], uint3 blockIdx [[threadgroup_position_in_grid]], uint3 blockDim [[threads_per_threadgroup]], uint3 gridDim [[threadgroups_per_grid]]) { constant AttnP& p = _A.p; 
     constexpr int HD = 256, KS = HD / 8, RQ = 8, CK = 16;
@@ -5109,7 +5405,7 @@ kernel void q4_atc(constant q4_atc_A& _A [[buffer(0)]], uint3 threadIdx [[thread
     threadgroup u16 sp [ 4 ] [ CK * RQ ];              // per warp: P^T of the chunk, bf16 [key][head]
     threadgroup float smx [ 4 ] [ RQ ];threadgroup float ssm [ 4 ] [ RQ ];
     auto qq = p.Qr + ((size_t)to * p.nh + (size_t)g * RQ) * HD;
-    for (int i = tid; i < RQ * HD; i += blockDim.x) sq[i] = (u16)(__float_as_uint(bf16r(qq[i])) >> 16);
+    for (int i = tid; i < RQ * HD; i += blockDim.x) sq[i] = atc_h(bf16r(qq[i]));
     __syncthreads();
     u32 qb[KS];                                               // B fragments of Q^T: dims 8 ks + 2 ti (+1) of head gi
 #pragma unroll
@@ -5131,14 +5427,14 @@ kernel void q4_atc(constant q4_atc_A& _A [[buffer(0)]], uint3 threadIdx [[thread
             const int kk = c0 + u; uint4 v = make_uint4(0u, 0u, 0u, 0u), w = make_uint4(0u, 0u, 0u, 0u);
             if (kk < nk) { const size_t o = (size_t)(vis ? vis[kk] : kk) * kst + (size_t)g * HD;
                            v = *(_pcast<const uint4>((p.kc + o)) + lane); w = *(_pcast<const uint4>((p.vc + o)) + lane); }
-            *(_pcast<uint4>(kv) + u * (HD / 8) + lane) = v; vr[u] = w;
+            *(_pcast<uint4>(kv) + u * (HD / 8) + lane) = atc_h4(v); vr[u] = w;
         }
         __syncwarp();
         float s[4] = { 0.f, 0.f, 0.f, 0.f };
 #pragma unroll
         for (int ks = 0; ks < KS; ks++) {
             const u32 a0 = *_pcast<const u32>((kv + gi * HD + ks * 8 + 2 * ti)), a1 = *_pcast<const u32>((kv + (gi + 8) * HD + ks * 8 + 2 * ti));
-            mma_bf16_k8(s, a0, a1, qb[ks]);
+            ATC_MMA(s, a0, a1, qb[ks]);
         }
         const bool v0 = c0 + gi < nk, v1 = c0 + gi + 8 < nk;   // s[0], s[1]: key gi, heads 2 ti, 2 ti + 1; s[2], s[3]: key gi + 8
         s[0] = v0 ? s[0] * p.scale : NEG; s[1] = v0 ? s[1] * p.scale : NEG; s[2] = v1 ? s[2] * p.scale : NEG; s[3] = v1 ? s[3] * p.scale : NEG;
@@ -5148,9 +5444,8 @@ kernel void q4_atc(constant q4_atc_A& _A [[buffer(0)]], uint3 threadIdx [[thread
         const float mn0 = fmaxf(mr0, mx0), mn1 = fmaxf(mr1, mx1);             // key c0 is visible: the maxima are finite
         const float al0 = mr0 == NEG ? 0.f : fm_expf(mr0 - mn0), al1 = mr1 == NEG ? 0.f : fm_expf(mr1 - mn1);
         const float p00 = v0 ? fm_expf(s[0] - mn0) : 0.f, p01 = v0 ? fm_expf(s[1] - mn1) : 0.f, p10 = v1 ? fm_expf(s[2] - mn0) : 0.f, p11 = v1 ? fm_expf(s[3] - mn1) : 0.f;
-        const u16 b00 = (u16)(__float_as_uint(bf16r(p00)) >> 16), b01 = (u16)(__float_as_uint(bf16r(p01)) >> 16);
-        const u16 b10 = (u16)(__float_as_uint(bf16r(p10)) >> 16), b11 = (u16)(__float_as_uint(bf16r(p11)) >> 16);
-        float ps0 = __uint_as_float((u32)b00 << 16) + __uint_as_float((u32)b10 << 16), ps1 = __uint_as_float((u32)b01 << 16) + __uint_as_float((u32)b11 << 16);
+        const float r00 = bf16r(p00), r01 = bf16r(p01), r10 = bf16r(p10), r11 = bf16r(p11); float ps0 = r00 + r10, ps1 = r01 + r11;
+        const u16 b00 = atc_h(r00 * ATC_PS), b01 = atc_h(r01 * ATC_PS), b10 = atc_h(r10 * ATC_PS), b11 = atc_h(r11 * ATC_PS);
 #pragma unroll
         for (int x = 4; x < 32; x <<= 1) { ps0 += __shfl_xor_sync(0xffffffffu, ps0, x); ps1 += __shfl_xor_sync(0xffffffffu, ps1, x); }
         lr0 = lr0 * al0 + ps0; lr1 = lr1 * al1 + ps1; mr0 = mn0; mr1 = mn1;
@@ -5159,7 +5454,7 @@ kernel void q4_atc(constant q4_atc_A& _A [[buffer(0)]], uint3 threadIdx [[thread
         pp[gi * RQ + 2 * ti] = b00; pp[gi * RQ + 2 * ti + 1] = b01; pp[(gi + 8) * RQ + 2 * ti] = b10; pp[(gi + 8) * RQ + 2 * ti + 1] = b11;
         __syncwarp();                                         // every lane is done with the keys: the values take their place
 #pragma unroll
-        for (int u = 0; u < CK; u++) *(_pcast<uint4>(kv) + u * (HD / 8) + lane) = vr[u];
+        for (int u = 0; u < CK; u++) *(_pcast<uint4>(kv) + u * (HD / 8) + lane) = atc_h4(vr[u]);
         __syncwarp();
 #pragma unroll
         for (int kb = 0; kb < CK / 8; kb++) {                 // keys 8 kb .. 8 kb + 7: B = P^T (keys x heads), A = V^T (dims x keys)
@@ -5170,7 +5465,7 @@ kernel void q4_atc(constant q4_atc_A& _A [[buffer(0)]], uint3 threadIdx [[thread
                 const int d0 = mt * 16 + gi;
                 const u32 a0 = (u32)kv[k0 * HD + d0] | ((u32)kv[(k0 + 1) * HD + d0] << 16);
                 const u32 a1 = (u32)kv[k0 * HD + d0 + 8] | ((u32)kv[(k0 + 1) * HD + d0 + 8] << 16);
-                mma_bf16_k8(o[mt], a0, a1, b0);
+                ATC_MMA(o[mt], a0, a1, b0);
             }
         }
         __syncwarp();
@@ -5193,7 +5488,7 @@ kernel void q4_atc(constant q4_atc_A& _A [[buffer(0)]], uint3 threadIdx [[thread
         for (int w = 0; w < 4; w++) M = fmaxf(M, smx[w][n]);
         float num = 0.f, den = 0.f;
         for (int w = 0; w < 4; w++) if (smx[w][n] != NEG) { const float f = fm_expf(smx[w][n] - M); num += f * ob[((size_t)w * HD + i) * RQ + n]; den += f * ssm[w][n]; }
-        const float acc = den > 0.f ? num / den : 0.f;
+        const float acc = den > 0.f ? num / (den * ATC_PS) : 0.f;
         const float gate = qred(&(gq), tl, h * 2 * HD + HD + i);
         p.core[(size_t)to * p.ldcore + (size_t)h * HD + i] = bf16r(__fmul_rn(bf16r(acc), bf16r(fm_sigmoidf(gate))));
     }
@@ -5204,12 +5499,16 @@ kernel void q4_atc(constant q4_atc_A& _A [[buffer(0)]], uint3 threadIdx [[thread
 // The values are the bf16 weights the other kernels decode (U = 2 v + c, weight = bf16(f32(U) * half_step)); one warp per
 // (tile of 32 rows, segment of columns), lane = row, 8 columns per step. X of a product: fp32 rows -> bf16 (q4_tobf).
 // (Metal builds too since 2026-12-16: the products then run on the simdgroup matrices of the backend; q4_unpack2 stays CUDA-only)
+#if TC_HALF
+#define Q4_PAIR(a, b) (tc_h(bf16r(a)) | (tc_h(bf16r(b)) << 16))          // RTX 20: the products of cuBLAS take fp16
+#else
+#define Q4_PAIR(a, b) ((__float_as_uint(bf16r(a)) >> 16) | (__float_as_uint(bf16r(b)) & 0xffff0000u))
+#endif
 template <typename _P0, typename _P1>
 inline __attribute__((always_inline)) void q4_unpack_u(_P0 J, _P1 W, const int u, const int lane) {
     const int nb = (*J).n / 8, nseg = (*J).nseg, sbk = (*J).sbk, fmt = (*J).pad0, tiles = ((*J).m + 31) / 32;
     if (u >= tiles * nseg) return;
-)MSL"
-R"MSL(    const int tile = u / nseg, seg = u - tile * nseg, row = 32 * tile + lane; const bool active = row < (*J).m;
+    const int tile = u / nseg, seg = u - tile * nseg, row = 32 * tile + lane; const bool active = row < (*J).m;
     const float hs = active ? (*J).hs[row] : 0.f;
     int ei = active ? (int)(*J).excb[(size_t)row * nseg + seg] : 0, rec = 0;
     const int j0 = seg * sbk, j1 = min(nb, j0 + sbk), wpp = fmt == 0 ? 9 : fmt == 1 ? 18 : 13;
@@ -5232,7 +5531,8 @@ R"MSL(    const int tile = u / nseg, seg = u - tile * nseg, row = 32 * tile + la
 #pragma unroll
                 for (int i = 0; i < 8; i++) uf[i] = __fmul_rn(__int2float_rn(2 * (int)e[i] + c), hs);
             }
-        } else if (fmt == 1) {                              // FX8: 8-bit codes, 18 words per pair
+)MSL"
+R"MSL(        } else if (fmt == 1) {                              // FX8: 8-bit codes, 18 words per pair
             if (p != cur) { m0 = __ldg(base + ((size_t)p * 18 + 16) * 32); m1 = __ldg(base + ((size_t)p * 18 + 17) * 32); cur = p; }
             if (j == j0 || (j & 3) == 0) { esc = (m1 >> (8 + h)) & 1u; if (esc) { rec = ei; ei++; } }
             c = (int)((m1 >> w) & 1u);
@@ -5269,7 +5569,7 @@ R"MSL(    const int tile = u / nseg, seg = u - tile * nseg, row = 32 * tile + la
         if (active) {
             u32 o[4];
 #pragma unroll
-            for (int i = 0; i < 4; i++) o[i] = (__float_as_uint(bf16r(uf[2 * i])) >> 16) | (__float_as_uint(bf16r(uf[2 * i + 1])) & 0xffff0000u);
+            for (int i = 0; i < 4; i++) o[i] = Q4_PAIR(uf[2 * i], uf[2 * i + 1]);
             *_pcast<uint4>((wr + 8 * j)) = make_uint4(o[0], o[1], o[2], o[3]);
         }
     }
@@ -5378,10 +5678,9 @@ kernel void q4_unpack2(constant q4_unpack2_A& _A [[buffer(0)]], uint3 threadIdx 
         if (active) {
             u32 o[4];
 #pragma unroll
-            for (int i = 0; i < 4; i++) o[i] = (__float_as_uint(bf16r(uf[2 * i])) >> 16) | (__float_as_uint(bf16r(uf[2 * i + 1])) & 0xffff0000u);
+            for (int i = 0; i < 4; i++) o[i] = Q4_PAIR(uf[2 * i], uf[2 * i + 1]);
             *_pcast<uint4>((wr + 8 * w)) = make_uint4(o[0], o[1], o[2], o[3]);
-)MSL"
-R"MSL(        }
+        }
     }
 }
 #endif
@@ -5397,7 +5696,8 @@ struct q4_pleg_A { device const float* aux; ulong bs1f; int auxrec; int PE; int 
 kernel void q4_pleg(constant q4_pleg_A& _A [[buffer(0)]], uint3 threadIdx [[thread_position_in_threadgroup]], uint3 blockIdx [[threadgroup_position_in_grid]], uint3 blockDim [[threads_per_threadgroup]], uint3 gridDim [[threadgroups_per_grid]]) { device const float * aux = _A.aux; ulong bs1f = _A.bs1f; int auxrec = _A.auxrec; int PE = _A.PE; int rows = _A.rows; device float * dst = _A.dst; 
     for (ulong k = (ulong)blockIdx.x * blockDim.x + threadIdx.x; k < (ulong)rows * PE; k += (ulong)gridDim.x * blockDim.x) {
         const int r = (int)(k / PE), j = (int)(k % PE);
-        dst[k] = aux[(ulong)(r >> 3) * bs1f + 4 + (ulong)(r & 7) * auxrec + j];
+)MSL"
+R"MSL(        dst[k] = aux[(ulong)(r >> 3) * bs1f + 4 + (ulong)(r & 7) * auxrec + j];
     }
 }
 struct q4_w8sim_A { device u16* W; int n; };
@@ -5531,8 +5831,7 @@ struct q4_route_A { RouteP p; };
     }
 }
 // ---- FX6: the E8 codes at 6 bits. The dense families of Qwen4 (4.8 to 5.4 bits per weight: Gated DeltaNet, QSA, shared
-)MSL"
-R"MSL(// expert, lm_head, MTP experts) have a range of v inside a 32-column half <= 63 for 97 to 99.9 % of the halves (measured on
+// expert, lm_head, MTP experts) have a range of v inside a 32-column half <= 63 for 97 to 99.9 % of the halves (measured on
 // the package): 6.5 bits per weight against 9 in FX8. Per (tile of 32 rows, pair of 64 columns) 13 words x 32 lanes: words
 // 6 h .. 6 h + 5 = the 32 codes v - vmin of half h (value i of the half at bits 6 i .. 6 i + 5 of the 192-bit string, so
 // block q holds bits 48 q .. 48 q + 47); word 12 = coset bit of block w at bit w, escape flag of half h at bit 8 + h, vmin of
@@ -5548,7 +5847,8 @@ R"MSL(// expert, lm_head, MTP experts) have a range of v inside a 32-column half
             const u32 f0_ = (q_ & 1) ? (((LO) >> 16) | ((HI) << 16)) : (LO), f1_ = (q_ & 1) ? ((HI) >> 16) : ((HI) & 0xffffu); \
             wv[0] = FMM_WB(mb_ + ((f0_ << 1) & 126u)); wv[1] = FMM_WB(mb_ + ((f0_ >> 5) & 126u)); wv[2] = FMM_WB(mb_ + ((f0_ >> 11) & 126u)); \
             wv[3] = FMM_WB(mb_ + ((f0_ >> 17) & 126u)); wv[4] = FMM_WB(mb_ + ((f0_ >> 23) & 126u)); \
-            wv[5] = FMM_WB(mb_ + (((f0_ >> 29) & 6u) | ((f1_ & 15u) << 3))); wv[6] = FMM_WB(mb_ + ((f1_ >> 3) & 126u)); wv[7] = FMM_WB(mb_ + ((f1_ >> 9) & 126u)); \
+)MSL"
+R"MSL(            wv[5] = FMM_WB(mb_ + (((f0_ >> 29) & 6u) | ((f1_ & 15u) << 3))); wv[6] = FMM_WB(mb_ + ((f1_ >> 3) & 126u)); wv[7] = FMM_WB(mb_ + ((f1_ >> 9) & 126u)); \
         } else { \
             auto e_ = _pcast<const short>((jexc + (size_t)rec * 16)) + q_ * 8; \
             _Pragma("unroll") for (int i = 0; i < 8; i++) wv[i] = FMM_W(2 * (int)e_[i] + c_); \
@@ -5740,8 +6040,7 @@ kernel void q4_fwm(constant q4_fwm_A& _A [[buffer(0)]], uint3 threadIdx [[thread
         if (p.kind && p.kind[p.sel[k]]) continue;           // FV2 expert (q4_fkm) or F1XV expert (q4_fvm)
         if (k != kc) { J = mk_job(&(p), k); kc = k; }
         if (p.pad && J.pad0 == 0) continue;                 // block reading: the F1X4 pairs are computed grouped by expert (q4_fwg)
-)MSL"
-R"MSL(        if (J.pad0 == 2) fw6_unit<1>(&(J), u, lane); else if (J.pad0) fw8_unit<1>(&(J), u, lane); else fw_unit<1, false>(&(J), u, lane, warp);
+        if (J.pad0 == 2) fw6_unit<1>(&(J), u, lane); else if (J.pad0) fw8_unit<1>(&(J), u, lane); else fw_unit<1, false>(&(J), u, lane, warp);
     }
 }
 // ---- F1XV experts: the E8 codes at 3 or 4 bits per value, read directly (no entropy decoding). Layout of fxv.inc: per
@@ -5759,7 +6058,8 @@ R"MSL(        if (J.pad0 == 2) fw6_unit<1>(&(J), u, lane); else if (J.pad0) fw8_
 #endif
 template <typename _P0>
 inline __attribute__((always_inline)) void fwv_unit(_P0 J, const int u, const int lane) {
-    const int nseg = (*J).nseg, npairs = (*J).npairs, spp = (*J).sbk >> 3;
+)MSL"
+R"MSL(    const int nseg = (*J).nseg, npairs = (*J).npairs, spp = (*J).sbk >> 3;
     const int tile = u / nseg, seg = u - tile * nseg;
     const int row = 32 * tile + lane; const bool active = row < (*J).m;
     const float hs = active ? (*J).hs[row] : 0.f;
@@ -5867,7 +6167,7 @@ Q4_WIDE(16) Q4_WIDE(32)
 // inputs), their sum is rounded in the order of the instruction, not in the order of the reference: the result may differ
 // from the reference in the last bit of an fp32 sum. NOT bit-identical: used by the block reading only (its default on the
 // cards that have them, FORMIC_Q4_READ_TC=0 for the exact products), never by the decoding.
-#if __CUDA_ARCH__ >= 800
+#if __CUDA_ARCH__ >= 750
 #define Q4_WIDEC(T) \
     struct q4_wc4_t##T##_A { FXLaunch L; }; kernel void q4_wc4_t##T(constant q4_wc4_t##T##_A& _A [[buffer(0)]], uint3 threadIdx [[thread_position_in_threadgroup]], uint3 blockIdx [[threadgroup_position_in_grid]], uint3 blockDim [[threads_per_threadgroup]], uint3 gridDim [[threadgroups_per_grid]]) { constant FXLaunch& L = _A.L; threadgroup float4 _sh_fmm_fwt_unit_fmm_xs [ ( FMM_FWT && T >= 2 ) ? T * 64 : 1 ];  fw_kernel_body<T, true>(threadIdx, blockIdx, blockDim, gridDim, _sh_fmm_fwt_unit_fmm_xs, &(L)); } \
     struct q4_wc8_t##T##_A { FXLaunch L; }; kernel void q4_wc8_t##T(constant q4_wc8_t##T##_A& _A [[buffer(0)]], uint3 threadIdx [[thread_position_in_threadgroup]], uint3 blockIdx [[threadgroup_position_in_grid]], uint3 blockDim [[threads_per_threadgroup]], uint3 gridDim [[threadgroups_per_grid]]) { constant FXLaunch& L = _A.L;  fw8_kernel_body<T, true>(threadIdx, blockIdx, blockDim, gridDim, &(L)); } \
@@ -5887,8 +6187,7 @@ Q4_WIDEC(16) Q4_WIDEC(32) Q4_WIDEC(64)
 // advanced as the narrow kernels do
 template <int FMT, typename _P0, typename _P1, typename _P4, typename _P5>
 
-)MSL"
-R"MSL(inline __attribute__((always_inline)) void wx_half(_P0 cw, _P1 J, const float hs, const int h, _P4 ei, _P5 out) {
+inline __attribute__((always_inline)) void wx_half(_P0 cw, _P1 J, const float hs, const int h, _P4 ei, _P5 out) {
     if constexpr (FMT == 0) {                                      // F1X4: fw_unit
         const u32 meta = cw[8];
         const bool esc = (meta >> (24 + h)) & 1u; const int rec = (*ei); if (esc) (*ei)++;
@@ -5919,7 +6218,8 @@ R"MSL(inline __attribute__((always_inline)) void wx_half(_P0 cw, _P1 J, const fl
                 const u32 c0 = cw[2 * w], c1 = cw[2 * w + 1];
 #pragma unroll
                 for (int i = 0; i < 4; i++) {
-                    uf[i] = __fmul_rn(__int2float_rn(2 * (vmin + (int)((c0 >> (8 * i)) & 255u)) + c), hs);
+)MSL"
+R"MSL(                    uf[i] = __fmul_rn(__int2float_rn(2 * (vmin + (int)((c0 >> (8 * i)) & 255u)) + c), hs);
                     uf[4 + i] = __fmul_rn(__int2float_rn(2 * (vmin + (int)((c1 >> (8 * i)) & 255u)) + c), hs);
                 }
             } else {
@@ -6063,8 +6363,7 @@ struct Q4GrpP { device const int* sel; device const int* kind; device const FXJo
 // expert (increasing pair index inside an expert). A group holds at most GS tokens of one expert: 8 for the products without
 // Tensor Cores (8 tokens = 16 accumulators), 64 with them (8 groups of 8 tokens per decode).
 struct q4_grp_A { Q4GrpP p; };
-)MSL"
-R"MSL(kernel void q4_grp(constant q4_grp_A& _A [[buffer(0)]], uint3 threadIdx [[thread_position_in_threadgroup]], uint3 blockIdx [[threadgroup_position_in_grid]], uint3 blockDim [[threads_per_threadgroup]], uint3 gridDim [[threadgroups_per_grid]]) { constant Q4GrpP& p = _A.p; 
+kernel void q4_grp(constant q4_grp_A& _A [[buffer(0)]], uint3 threadIdx [[thread_position_in_threadgroup]], uint3 blockIdx [[threadgroup_position_in_grid]], uint3 blockDim [[threads_per_threadgroup]], uint3 gridDim [[threadgroups_per_grid]]) { constant Q4GrpP& p = _A.p; 
     threadgroup int cnt [ 1024 ]; threadgroup int gb [ 1024 ]; threadgroup int pb [ 1024 ]; threadgroup unsigned char okx [ 1024 ];
     threadgroup int wc [ 8 ] [ 256 ];
     const int tid = threadIdx.x, GS = p.GS, lane = tid & 31, warp = tid >> 5;
@@ -6083,7 +6382,8 @@ R"MSL(kernel void q4_grp(constant q4_grp_A& _A [[buffer(0)]], uint3 threadIdx [[
         int g0 = 0, q0 = 0;
         for (int w = 0; w < warp; w++) { g0 += wc[0][w]; q0 += wc[1][w]; }
         if (e < p.E) { gb[e] = g0 + gs - gq; pb[e] = q0 + cs - cq; }
-        if (tid == (int)blockDim.x - 1) p.grp[0] = g0 + gs;
+)MSL"
+R"MSL(        if (tid == (int)blockDim.x - 1) p.grp[0] = g0 + gs;
     } else if (tid == 0) { int g = 0, q = 0; for (int e = 0; e < p.E; e++) { gb[e] = g; pb[e] = q; g += (cnt[e] + GS - 1) / GS; q += cnt[e]; } p.grp[0] = g; }
     __syncthreads();
     auto G = _pcast<Q4GrpE>((p.grp + 16)); auto pairs = p.grp + 16 + 3 * p.np;
@@ -6251,8 +6551,7 @@ inline __attribute__((always_inline)) void fvg_unit(_P0 J, _P1 p, _P2 ge, _P3 pa
 #pragma unroll
                 for (int i = 0; i < 8; i += 2) bf16x2(uf[i], uf[i + 1], &(wv[i]), &(wv[i + 1]));
                 grp_prod<T, TC>((*p).X, wv, lane, warp, (*ge).c, xo, a0, a1, dacc);
-)MSL"
-R"MSL(            }
+            }
         }
     }
     }
@@ -6275,7 +6574,8 @@ R"MSL(            }
 // fw_unit (F1X4) for the tokens of one group
 template <int T, bool TC, typename _P0, typename _P1, typename _P2, typename _P3>
 
-inline __attribute__((always_inline)) void fwg_unit(_P0 J, _P1 p, _P2 ge, _P3 pairs, const int u, const int lane, const int warp) {
+)MSL"
+R"MSL(inline __attribute__((always_inline)) void fwg_unit(_P0 J, _P1 p, _P2 ge, _P3 pairs, const int u, const int lane, const int warp) {
 #if FMM_FWG
     const int nb = (*J).n / 8, nseg = (*J).nseg, sbk = (*J).sbk;
     const int tile = u / nseg, seg = u - tile * nseg;        // (the merged units belong to the Tensor Cores)
@@ -6465,35 +6765,42 @@ inline __attribute__((always_inline)) void grp_body(uint3 threadIdx, uint3 block
         grp_unit<WANT, TC>(&(J), &((*a).p), &(ge), pairs, u, lane, warp);
     }
 }
-)MSL"
-R"MSL(struct q4_fvg_A { MkG a; };
+struct q4_fvg_A { MkG a; };
 kernel void q4_fvg(constant q4_fvg_A& _A [[buffer(0)]], uint3 threadIdx [[thread_position_in_threadgroup]], uint3 blockIdx [[threadgroup_position_in_grid]], uint3 blockDim [[threads_per_threadgroup]], uint3 gridDim [[threadgroups_per_grid]]) { constant MkG& a = _A.a;  grp_body<2, false>(threadIdx, blockIdx, blockDim, gridDim, &(a)); }
 struct q4_fwg_A { MkG a; };
 kernel void q4_fwg(constant q4_fwg_A& _A [[buffer(0)]], uint3 threadIdx [[thread_position_in_threadgroup]], uint3 blockIdx [[threadgroup_position_in_grid]], uint3 blockDim [[threads_per_threadgroup]], uint3 gridDim [[threadgroups_per_grid]]) { constant MkG& a = _A.a;  grp_body<0, false>(threadIdx, blockIdx, blockDim, gridDim, &(a)); }
-#if __CUDA_ARCH__ >= 800
+#if __CUDA_ARCH__ >= 750
 // the same groups on the Tensor Cores, up to 64 tokens of an expert per decode (not bit-identical: see Q4_WIDEC)
 struct q4_fvc_A { MkG a; };
 kernel void q4_fvc(constant q4_fvc_A& _A [[buffer(0)]], uint3 threadIdx [[thread_position_in_threadgroup]], uint3 blockIdx [[threadgroup_position_in_grid]], uint3 blockDim [[threads_per_threadgroup]], uint3 gridDim [[threadgroups_per_grid]]) { constant MkG& a = _A.a;  grp_body<2, true>(threadIdx, blockIdx, blockDim, gridDim, &(a)); }
 struct q4_fwc_A { MkG a; };
 kernel void q4_fwc(constant q4_fwc_A& _A [[buffer(0)]], uint3 threadIdx [[thread_position_in_threadgroup]], uint3 blockIdx [[threadgroup_position_in_grid]], uint3 blockDim [[threads_per_threadgroup]], uint3 gridDim [[threadgroups_per_grid]]) { constant MkG& a = _A.a;  grp_body<0, true>(threadIdx, blockIdx, blockDim, gridDim, &(a)); }
 #endif
-// ---- Grouped experts by tiles on the Tensor Cores (block reading, merged units; FORMIC_Q4_READ_XGT=0: the units above).
+)MSL"
+R"MSL(// ---- Grouped experts by tiles on the Tensor Cores (block reading, merged units; FORMIC_Q4_READ_XGT=0: the units above).
 // One block of 4 warps per (group, tile of 64 rows). Per pair of 64 columns: the 64 rows' weights decoded into shared memory
 // (warp w: rows 32 (w >> 1) .. + 31, columns of half w & 1 of the pair; decode, exceptions and order of fwg_unit / fvg_unit),
 // the group's inputs (up to 64 tokens) staged as bf16 by all the threads; then warp w multiplies rows 16 w .. 16 w + 15 by the
 // tokens with m16n8k16 (ldmatrix x4 / x2). Not bit-identical (order of the fp32 sums), like the units. Before: one warp per
 // (group, 32 rows), each 8 columns staged then one m16n8k8 per 8 tokens, the inputs read from device memory every 8 columns.
-#if __CUDA_ARCH__ >= 800
+#if __CUDA_ARCH__ >= 750
 #define XGT_LD 72                                              // bf16 per shared row: 64 + 8 (ldmatrix rows on distinct banks)
 template <typename _P0, typename _P1, typename _P2, typename _P3, typename _P4>
 inline __attribute__((always_inline)) void ldsm_x4(_P0 r0, _P1 r1, _P2 r2, _P3 r3, _P4 p) {
     const u32 a = (u32)__cvta_generic_to_shared(p);
     /* asm removed (Metal) */;
 }
+#if TC_HALF
+#define XGT_PAIRS(v) atc_h4(v)
+template <typename _P0>
+inline __attribute__((always_inline)) void mma_bf16_k16(_P0 d, u32 a0, u32 a1, u32 a2, u32 a3, u32 b0, u32 b1) { mma_f16_k8(d, a0, a1, b0); mma_f16_k8(d, a2, a3, b1); }   // operands already in fp16
+#else
+#define XGT_PAIRS(v) (v)
 template <typename _P0>
 inline __attribute__((always_inline)) void mma_bf16_k16(_P0 d, u32 a0, u32 a1, u32 a2, u32 a3, u32 b0, u32 b1) {
     /* asm removed (Metal) */;
 }
+#endif
 struct q4_xgt_A { MkG a; };
 kernel void q4_xgt(constant q4_xgt_A& _A [[buffer(0)]], uint3 threadIdx [[thread_position_in_threadgroup]], uint3 blockIdx [[threadgroup_position_in_grid]], uint3 blockDim [[threads_per_threadgroup]], uint3 gridDim [[threadgroups_per_grid]]) { constant MkG& a = _A.a; 
     threadgroup u16 Ws [ 64 * XGT_LD ];
@@ -6583,8 +6890,8 @@ kernel void q4_xgt(constant q4_xgt_A& _A [[buffer(0)]], uint3 threadIdx [[thread
             __syncthreads();                                      // the previous pair's products are done with Ws / Xs
 #pragma unroll
             for (int i = 0; i < 4; i++) {
-                (_pcast<uint4>(wrow))[i] = make_uint4(o[4 * i], o[4 * i + 1], o[4 * i + 2], o[4 * i + 3]);
-                (_pcast<uint4>(xw))[i] = make_uint4(fy_pk(xv[2 * i].x, xv[2 * i].y), fy_pk(xv[2 * i].z, xv[2 * i].w), fy_pk(xv[2 * i + 1].x, xv[2 * i + 1].y), fy_pk(xv[2 * i + 1].z, xv[2 * i + 1].w));
+                (_pcast<uint4>(wrow))[i] = XGT_PAIRS(make_uint4(o[4 * i], o[4 * i + 1], o[4 * i + 2], o[4 * i + 3]));
+                (_pcast<uint4>(xw))[i] = XGT_PAIRS(make_uint4(fy_pk(xv[2 * i].x, xv[2 * i].y), fy_pk(xv[2 * i].z, xv[2 * i].w), fy_pk(xv[2 * i + 1].x, xv[2 * i + 1].y), fy_pk(xv[2 * i + 1].z, xv[2 * i + 1].w)));
             }
             __syncthreads();
             if (sok && pp + 1 < npairs) {                         // the next pair's inputs, in flight during the products
@@ -6626,8 +6933,7 @@ kernel void q4_xgt(constant q4_xgt_A& _A [[buffer(0)]], uint3 threadIdx [[thread
 // a resume index: the accumulators restart at each segment boundary and the partial of the segment is written -- the same
 // values in the same order as fw_unit on the F1X4 view of the same matrix. The matrix (tables | half steps | group offsets |
 // data) lives in VRAM or in page-locked host memory read over the bus (unified addressing).
-)MSL"
-R"MSL(struct FKV { device const u32* tab; device const u8* data; device const u64* grpoff; device const float* hs; u64 base;
+struct FKV { device const u32* tab; device const u8* data; device const u64* grpoff; device const float* hs; u64 base;
              int lo[8]; u32 esc[8]; u32 c_cum1, c_cum2, c_f0, c_f1, c_f2; int n, m, nseg, sbk, pad; };
 #define _SHDECL_s_kt threadgroup u32 s_kt [ 4096 + 1024 ]
 #define _SHPARAM_s_kt threadgroup u32 (&s_kt) [ 4096 + 1024 ]
@@ -6640,7 +6946,8 @@ struct q4_fkm_A { MkK p; };
     const int e = p.sel[k];
     if (p.kind[e] != 1) return;
     auto J = &(p.tmpl[e]);
-    {   auto src = (*J).tab;                             // [vsym 8192 B | vfc 512 words | ksym 16384 B | kfc 1024 words]
+)MSL"
+R"MSL(    {   auto src = (*J).tab;                             // [vsym 8192 B | vfc 512 words | ksym 16384 B | kfc 1024 words]
         for (int i = threadIdx.x; i < 2560; i += blockDim.x) s_vt[i] = src[i];
         for (int i = threadIdx.x; i < 5120; i += blockDim.x) s_kt[i] = src[2560 + i]; }
     __syncthreads();
@@ -6780,8 +7087,7 @@ kernel void q4_mtp_in(constant q4_mtp_in_A& _A [[buffer(0)]], uint3 threadIdx [[
     __syncthreads();
     for (int j = tid; j < H; j += blockDim.x) y[j] = bf16r(__fmul_rn(__fmul_rn(x[j], rs), __fadd_rn(1.0f, w[j])));
 }
-)MSL"
-R"MSL(// X[t][s][j] = bf16(fc_hidden(stream s)[j] + fc_embedding[j]); hp rows are (position, stream)
+// X[t][s][j] = bf16(fc_hidden(stream s)[j] + fc_embedding[j]); hp rows are (position, stream)
 struct MtpAddP { QRed hp, e; device float* X; int H, hc, n; };
 struct q4_mtp_add_A { MtpAddP p; };
 kernel void q4_mtp_add(constant q4_mtp_add_A& _A [[buffer(0)]], uint3 threadIdx [[thread_position_in_threadgroup]], uint3 blockIdx [[threadgroup_position_in_grid]], uint3 blockDim [[threads_per_threadgroup]], uint3 gridDim [[threadgroups_per_grid]]) { constant MtpAddP& p = _A.p; 
@@ -6794,7 +7100,8 @@ kernel void q4_mtp_add(constant q4_mtp_add_A& _A [[buffer(0)]], uint3 threadIdx 
 // ---- outputs: first index of the largest logit of each row (numpy argmax); block of 1024 threads per row. pmax (may be
 // null): the softmax probability of that logit, a confidence used only to choose how many drafts to chain (heuristic).
 // ---- argmax of the logit rows (ties: lowest index) and, on request, the probability of the maximum. The megabyte of a row
-// goes through the whole card instead of one block: q4_amax_a, grid (row, 128 chunks): the best (value, index) of each chunk
+)MSL"
+R"MSL(// goes through the whole card instead of one block: q4_amax_a, grid (row, 128 chunks): the best (value, index) of each chunk
 // -> cv / ci [row][128]; q4_amax_b, one block per row: the best candidate -> out[row], its value -> mx[row]. With pmax:
 // q4_amax_c, the same grid: partial sums of exp(x - max) per chunk (threads, then lanes, then warps: a fixed order) -> cv;
 // q4_amax_d: their sum in a fixed tree -> pmax[row] = 1 / sum (a confidence for the drafts, not a quantity of the contract).
@@ -6923,11 +7230,12 @@ struct q4_topk_b_A { TopkP p; };
 // miss of a launch (a pool smaller than the experts of one layer), the experts left over are read from host memory where
 // they are, by the same kernels: slower, the same bits. No host step: the pass stays one graph.
 // ctl: [0] epoch (one per launch) [1] clock hand [2] blobs queued by the last launch [3] slots in use [4] launch
-// whose copies are under way on another stream (0: none): its slots are not taken; cnt: [0] selections found resident
+// whose copies are under way on another stream (0: none): its slots are not taken [5] while a prompt is read layer by layer: the
+// ctl[5] slots from ctl[7] on only take the experts it brings, the others only those of the writing (a reading goes through every expert once:
+// it would push out all the ones the answers being written use) [6] the clock hand of the former; cnt: [0] selections found resident
 // [1] blobs copied [2] experts read from host memory (pool full) [3] bytes copied.
 // CUDA only: the cache moves blobs between host and device addresses held as integers, which a unified-memory machine has no
-)MSL"
-R"MSL(// use for (the planner never gives tier 5 there) and Metal cannot express; the host treats the two kernels as optional.
+// use for (the planner never gives tier 5 there) and Metal cannot express; the host treats the two kernels as optional.
 #if __CUDA_ARCH__ > 0
 struct XcP {
     device const int* sel; int np, row, E, nslots; device int* cmap; device int* owner; device unsigned* stamp; device unsigned char* ref; device unsigned* ctl;
@@ -6936,7 +7244,8 @@ struct XcP {
     int prot, pad; device unsigned* nq;                                // prot 1: the slots of the launch before are not taken either; 2: ctl[4] = this launch; nq: [2] = blobs queued, too
     device const ulong* addr;                             // address of each slot (the pool, then the room lent by the context); nslots 0: ctl[3] slots
 };
-#define XC_HELD 0xffffffffu                                     // stamp of a slot that must not be taken (its room is used by the prompt reading)
+)MSL"
+R"MSL(#define XC_HELD 0xffffffffu                                     // stamp of a slot that must not be taken (its room is used by the prompt reading)
 inline __attribute__((always_inline)) FXJob xc_at(FXJob J, ulong b) {   // offsets of a blob -> addresses
     J.data = _pcast<const u32>((b + (ulong)J.data)); J.exc = _pcast<const u32>((b + (ulong)J.exc));
     J.excb = _pcast<const u32>((b + (ulong)J.excb)); J.hs = _pcast<const float>((b + (ulong)J.hs));
@@ -6953,16 +7262,17 @@ kernel void q4_xcm(constant q4_xcm_A& _A [[buffer(0)]], uint3 threadIdx [[thread
         if (p.src[key] == 0ull) continue;                       // not a tier-5 expert
         const int s = atomicCAS(&p.cmap[key], -1, -2);          // -2: queued by this launch
         if (s == -1) { const int i = atomicAdd(&nmiss, 1); miss[i] = e; }
-        else { if (s >= 0) { p.stamp[s] = ep; p.ref[s] = 1; } atomicAdd(&nhit, 1ull); }
+        else { if (s >= 0) { p.stamp[s] = ep; if (!(p.prot & 4)) p.ref[s] = 1; } atomicAdd(&nhit, 1ull); }
     }
     __syncthreads();
     if (tid >= 32) return;
-    const int lane = tid, n = p.nslots > 0 ? p.nslots : (int)p.ctl[3], nm = nmiss;
-    unsigned hand = p.ctl[1]; int done = 0; const unsigned fly = p.ctl[4];
+    const unsigned rs = p.ctl[5]; const bool inr = rs && (p.prot & 4);      // prot 4: the reading of whole layers
+    const int lane = tid, tot = p.nslots > 0 ? p.nslots : (int)p.ctl[3], r0 = (int)p.ctl[7], n = inr ? (int)rs : tot - (int)rs, nm = nmiss;
+    unsigned hand = p.ctl[inr ? 6 : 1]; int done = 0; const unsigned fly = p.ctl[4];
     const int max_steps = 2 * (n / 32 + 2) + 2;                 // two sweeps clear every second chance
     for (int step = 0; done < nm && step < max_steps; step++) {
         const bool valid = lane < n;                            // a pool of fewer than 32 slots (tests): no slot twice in a step
-        const int s = valid ? (int)((hand + (unsigned)lane) % (unsigned)n) : 0;
+        const int i0 = valid ? (int)((hand + (unsigned)lane) % (unsigned)n) : 0, s = inr ? r0 + i0 : i0 < r0 ? i0 : i0 + (int)rs;
         const unsigned st = valid ? p.stamp[s] : ep; const unsigned char rf = valid ? p.ref[s] : (unsigned char)0;
         const bool fr = st != ep && st != XC_HELD && !(fly && st == fly) && !((p.prot & 1) && st + 1u == ep), cand = fr && !rf;
         const unsigned b = __ballot_sync(0xffffffffu, cand);
@@ -6991,7 +7301,7 @@ kernel void q4_xcm(constant q4_xcm_A& _A [[buffer(0)]], uint3 threadIdx [[thread
         ulong bytes = 0ull;
         for (int q = 0; q < done; q++) bytes += p.cq[3 * q + 2];
         if (p.prot & 2) p.ctl[4] = ep;
-        p.ctl[1] = hand; p.ctl[2] = (unsigned)done; if (p.nq) p.nq[2] = (unsigned)done;
+        p.ctl[inr ? 6 : 1] = hand; p.ctl[2] = (unsigned)done; if (p.nq) p.nq[2] = (unsigned)done;
         p.cnt[0] += nhit; p.cnt[1] += (ulong)done; p.cnt[2] += (ulong)(nm - done); p.cnt[3] += bytes;
     }
 }
@@ -7281,4 +7591,4 @@ static const MslFragment g_msl_fragments[] = {
     { &Q4_KERNEL_SRC, MSL_Q4_KERNEL_SRC, "Q4_KERNEL_SRC" },
     { &Q4DF_KERNEL_SRC, MSL_Q4DF_KERNEL_SRC, "Q4DF_KERNEL_SRC" },
 };
-static const char* MSL_GEN_HASH = "69a48e22b06357ef";
+static const char* MSL_GEN_HASH = "482a1c3e77c97ab4";

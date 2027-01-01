@@ -52,3 +52,10 @@ def test_cache_share_moves_vram_from_static_to_the_pool(share):
     s, u = sizes_uses(4)
     t, summ = pl.plan_cached(s, u, 200 * 1.7e6, L, (1.0, 4.0, 7.0, 1.0, pl.COST_CACHED), 1e12, xc_share=share)
     assert summ["xc_bytes"] <= max(share * 200 * 1.7e6, pl.XC_MIN_SLOTS * 1.7e6) + 1e6
+
+
+def test_drafts_per_pass_follow_the_card():
+    from formic.q4.tune import depth_for
+    assert depth_for(28, 0.0) == (1, 0.0)                         # RTX 3060
+    assert depth_for(68, 0.13) == depth_for(170, 0.2) == (1, 0.0)  # experts in host memory: a further draft costs more than it brings
+    assert depth_for(82, 0.0) == (3, 0.75) and depth_for(170, 0.0) == (3, 0.5)
