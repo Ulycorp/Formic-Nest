@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "formic-nest"
 version = "0.6.0"
-description = "Formic Nest: run the Formic models (V2 Flash, V1, V1.5) on your own GPU, with an OpenAI-compatible server"
+description = "Formic Nest: run the Formic models (V2 Flash, V1, V1.5, Muse 1.5) on your own GPU, with an OpenAI-compatible server"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "Apache-2.0"
@@ -43,7 +43,7 @@ Homepage = "https://ulycorp.com"
 formic = "formic.app:main"
 
 [tool.setuptools]
-packages = ["formic", "formic.api", "formic.q4", "formic.ink", "formic.conformance", "formic._codec"]
+packages = ["formic", "formic.api", "formic.q4", "formic.ink", "formic.muse", "formic.conformance", "formic._codec"]
 
 [tool.setuptools.package-data]
 formic = ["*.dll", "*.so", "*.json"]
